@@ -203,11 +203,11 @@ const program = Effect.flatMap(SqlClient.SqlClient, (sql) =>
 | `statementTimeout` | Snowflake's (two days by default) | Session `STATEMENT_TIMEOUT_IN_SECONDS`, set on every connection when it opens. Rounded up to whole seconds, at most 604800. |
 | `exposeRawCause` | `false` | Put the raw native error on `SqlError` reasons instead of the sanitized `SnowflakeError`. Not applied to `driver.load` and `database.open` failures, which `AdbcDriver.open` returns already sanitized. |
 | `typeMapping` | — | Per-kind result decoding hooks (`SnowflakeTypes.DecodeOptions`). |
-| `spanAttributes` | — | Extra attributes on every statement and transaction span. |
+| `spanAttributes` | — | Extra attributes on every statement, Arrow and transaction span. |
 | `transformResultNames` | — | Rename result columns. |
 | `transformQueryNames` | — | Rename identifiers in statements. |
 
-Spans carry `db.system.name = "snowflake"`, `db.namespace` when `database` is set, and, as in every Effect driver, the compiled SQL with `?` placeholders as `db.query.text` (see [The sanitized cause](#the-sanitized-cause): errors are sanitized, statement spans are not). Bind values and credentials never appear on spans. `SnowflakeArrow` spans carry no SQL text.
+Spans carry `db.system.name = "snowflake"`, `db.namespace` when `database` is set, and, as in every Effect driver, the compiled SQL with `?` placeholders as `db.query.text` (see [Tracing](#tracing): errors are sanitized, spans are not). Bind values and credentials never appear on spans.
 
 ## Connection pool
 
@@ -263,9 +263,20 @@ const program = Effect.gen(function* () {
 
 No native message, SQL text, bind value, account detail or native error object appears on any error, its `cause`, its `toString`, its JSON, or `util.inspect` output. Only these validated fields are read from the native error, and each is dropped unless it matches its shape. Bind and decode errors name a parameter or column position and a value kind (fields above), never the value. No native failure is ever left as an unhandled promise rejection (which would print the raw message and, by default, end the process). This guarantee covers errors and the driver's own log lines only; logging configured inside the native driver is outside it.
 
-**Spans are not sanitized.** As in every Effect SQL driver, each statement span carries the compiled SQL text as `db.query.text`: the statement with `?` placeholders, and **anything spliced into it with `sql.literal`, `sql.unsafe` or identifier helpers**, verbatim. Bind values passed as `?` parameters never appear. If SQL text must not reach your tracing backend, filter `db.query.text` in your exporter. `SnowflakeArrow` spans carry no SQL text. (0.3.x spans carried no SQL.)
+**Spans are not sanitized**; see [Tracing](#tracing).
 
 `exposeRawCause: true` replaces the cause with the raw native error. Raw errors contain SQL text, bind values and account details, so use it for local debugging only.
+
+### Tracing
+
+Spans follow Effect's SQL drivers, and `SnowflakeArrow` calls are traced exactly like statements:
+
+- one `client` span per statement, `.stream` or `SnowflakeArrow` call, named by upstream `Statement.spanName`: `db.namespace` (the `database` option), else a `server.address[:server.port]` you set in `spanAttributes`, else `snowflake`;
+- attributes: your `spanAttributes`, `db.system.name = "snowflake"`, `db.namespace`, `effect.sql.method` (`execute`, `executeStream`, … for statements; `arrow.query`, `arrow.execute` or `arrow.stream`), and the SQL text as `db.query.text`;
+- with `Statement.SpanPropagationEnabled`, native work is parented under the span and the wait for a connection is recorded as `db.client.connection.wait_time_ms`;
+- `withTransaction` adds the upstream `sql.transaction` span with `BEGIN <database>`, `COMMIT <database>` and `ROLLBACK <database>` children.
+
+`db.query.text` is the statement with `?` placeholders, or the text passed to `SnowflakeArrow`, **including anything spliced in with `sql.literal`, `sql.unsafe` or identifier helpers**, verbatim. Bind values (`?` parameters and Arrow parameter tables) never appear on a span. A failed span ends with the same sanitized `SqlError` the caller gets, so its SQL text is on the span's attributes only, never in the error. If SQL text must not reach your tracing backend, filter `db.query.text` in your exporter. (0.3.x spans carried no SQL.)
 
 ### Classification
 
@@ -595,7 +606,7 @@ The suite runs when `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USERNAME`, `SNOWFLAKE_DATABA
 | Interruption during a successful COMMIT could be observed as an interruption | COMMIT finishes, and `withTransaction` returns its result |
 | One connection: session state (`USE`, `ALTER SESSION`, session variables, temporary tables) carried across operations | Statements may run on different pooled connections. Use `sql.reserve` or `withTransaction` for one connection, `databaseOptions` for session settings, and regular or transient tables instead of temporary ones |
 | Operations on one client were serialized | Statements run concurrently on up to `maxConnections` connections |
-| Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, including text spliced with `sql.literal`/`sql.unsafe`; never bind values), as in every Effect driver. `SnowflakeArrow` spans still carry none |
+| Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, including text spliced with `sql.literal`/`sql.unsafe`; never bind values), as in every Effect driver; so do `SnowflakeArrow` spans (the SQL text passed to them) |
 | Subpath `@rc312/effect-snowflake/adbc-driver` | Unchanged; also available as `@rc312/effect-snowflake/AdbcDriver`. New subpaths: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes` |
 | `AdbcDriver` `Statement` and `Connection` seam types | Unchanged, plus an optional `cancel` |
 

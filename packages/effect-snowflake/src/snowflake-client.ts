@@ -367,7 +367,7 @@ export interface SnowflakeClientConfig {
   /** Per-kind result decoding overrides; see `SnowflakeTypes.DecodeOptions`. */
   readonly typeMapping?: DecodeOptions | undefined;
 
-  /** Extra attributes for every statement and transaction span. */
+  /** Extra attributes for every statement, Arrow and transaction span. */
   readonly spanAttributes?:
     | Readonly<Record<string, string | number | boolean>>
     | undefined;

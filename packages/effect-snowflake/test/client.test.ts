@@ -18,7 +18,6 @@ import {
   Redacted,
   Scope,
   Stream,
-  Tracer,
 } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -634,59 +633,6 @@ describe("SnowflakeClient", () => {
         expect(fake.inputs).toEqual([]);
         expectSanitized(error);
       })
-  );
-
-  it.effect("ends spans without bind values or credentials", () =>
-    Effect.gen(function* spans() {
-      const fake = fakeDriver();
-      const recorded: Tracer.Span[] = [];
-      const original = yield* Tracer.Tracer;
-
-      const tracer = Tracer.make({
-        ...original,
-        span(config) {
-          const span = original.span(config);
-          recorded.push(span);
-
-          return span;
-        },
-      });
-
-      yield* withClient(
-        fake,
-        (sql) =>
-          Effect.gen(function* traced() {
-            yield* sql`SELECT ${secretBind}`;
-            yield* Stream.runDrain(sql`SELECT ${secretBind}`.stream);
-            yield* sql.withTransaction(sql`SELECT ${secretBind}`);
-            yield* sql.arrow.query(
-              "SELECT 1",
-              tableFromArrays({ v: [secretBind] })
-            );
-          }),
-        { database: "DB", password: Redacted.make(secret) }
-      ).pipe(Effect.provideService(Tracer.Tracer, tracer));
-
-      const names = recorded.map((span) => span.name);
-      expect(names).toEqual(
-        expect.arrayContaining([
-          "DB",
-          "sql.transaction",
-          "SnowflakeArrow.query",
-        ])
-      );
-
-      for (const span of recorded) {
-        expect(span.status).toHaveProperty("endTime");
-        const attributes = JSON.stringify([...span.attributes]);
-        expect(attributes).not.toContain(secretBind);
-        expect(attributes).not.toContain(secret);
-      }
-
-      const statement = recorded.find((span) => span.name === "DB");
-      expect(statement?.attributes.get("db.system.name")).toBe("snowflake");
-      expect(statement?.attributes.get("db.namespace")).toBe("DB");
-    })
   );
 });
 

@@ -7,7 +7,9 @@
  *
  * Each call leases a pooled connection, or joins the connection of the active
  * `sql.withTransaction` of the same client. Failures are `SqlError`s with the
- * same classification and sanitization as statements.
+ * same classification and sanitization as statements. Each call is traced like
+ * a statement, with its SQL text as `db.query.text`; parameter values are never
+ * recorded.
  *
  * @since 0.4.0
  */
