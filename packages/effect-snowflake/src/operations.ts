@@ -2,6 +2,7 @@
 export const SnowflakeOperation = Object.freeze({
   Closed: "closed",
   Connect: "connect",
+  ConnectionBusy: "connection.busy",
   ConnectionClose: "connection.close",
   ConnectionValidate: "connection.validate",
   DatabaseClose: "database.close",

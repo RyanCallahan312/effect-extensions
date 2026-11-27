@@ -7,8 +7,11 @@
         "namespaceImportPackages": ["effect", "@effect/*"],
         "allowedUnstableApis": [
           "effect/Pool",
+          "effect/reactivity/Reactivity",
+          "effect/sql/SqlClient",
           "effect/sql/SqlConnection",
-          "effect/sql/SqlError"
+          "effect/sql/SqlError",
+          "effect/sql/Statement"
         ]
       }
     ]

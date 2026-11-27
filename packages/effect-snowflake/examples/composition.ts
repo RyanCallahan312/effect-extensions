@@ -1,24 +1,28 @@
-import * as Snowflake from "@rc312/effect-snowflake";
-import { tableFromArrays } from "apache-arrow";
-import { Effect, flow, Schema } from "effect";
+import { Effect, flow, pipe, Schema } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { runProgram } from "./run.ts";
 
+const withTransaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  pipe(
+    SqlClient.SqlClient,
+    Effect.flatMap((sql) => sql.withTransaction(effect))
+  );
+
 // Build a reusable workflow, add decoding, then wrap the whole Effect in a
-// transaction. No connection or callback needs to be threaded through its steps.
+// transaction. Statements inside it find the transaction's connection
+// themselves; nothing is threaded through the steps.
 const lookup = flow(
   (id: bigint) =>
-    Snowflake.query(
-      'select ?::number(38, 0)::varchar as "id"',
-      tableFromArrays({ id: new BigInt64Array([id]) })
+    pipe(
+      SqlClient.SqlClient,
+      Effect.flatMap((sql) => sql`select ${id}::number(38, 0)::varchar as "id"`)
     ),
-  Effect.flatMap((table) =>
-    Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }))(
-      table.get(0)?.toJSON()
-    )
+  Effect.flatMap(([row]) =>
+    Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }))(row)
   ),
   Effect.map((row) => row.id),
-  Snowflake.withTransaction
+  withTransaction
 );
 
 await runProgram(lookup(9_007_199_254_740_993n));

@@ -1,13 +1,17 @@
 import { it } from "@effect/vitest";
-import { makeWithDriver } from "@rc312/effect-snowflake";
-import { AdbcDriver } from "@rc312/effect-snowflake/adbc-driver";
-import { Type, tableFromArrays } from "apache-arrow";
+import { AdbcDriver, SnowflakeClient } from "@rc312/effect-snowflake";
+import { tableFromArrays, Type } from "apache-arrow";
 import { ConfigProvider, Effect, Layer, Redacted } from "effect";
 import { describe, expect } from "vitest";
 
 import { optionsFromEnv } from "../examples/options.ts";
-import { queryExample, streamExample } from "../examples/scenarios.ts";
-import { fixture, options } from "./fixture.ts";
+import {
+  arrowExample,
+  queryExample,
+  streamExample,
+  transactionExample,
+} from "../examples/scenarios.ts";
+import { batches, fakeDriver, options, textTable } from "./pool-fixture.ts";
 
 const environment = {
   SNOWFLAKE_ACCOUNT: "org-account",
@@ -16,6 +20,21 @@ const environment = {
   SNOWFLAKE_USERNAME: "user",
   SNOWFLAKE_WAREHOUSE: "WH",
 };
+
+type Fake = ReturnType<typeof fakeDriver>;
+
+// The examples import the built package, whose `AdbcDriver` service is a
+// different class from the source one the fixture provides.
+const client = (fake: Fake) =>
+  Effect.provide(
+    SnowflakeClient.layerWithDriver(options).pipe(
+      Layer.provide(
+        Layer.succeed(AdbcDriver.AdbcDriver, {
+          open: () => Effect.succeed(fake.database),
+        })
+      )
+    )
+  );
 
 describe("runnable example configuration", () => {
   it.effect("loads JWT defaults without inventing optional credentials", () =>
@@ -111,69 +130,131 @@ describe("runnable example configuration", () => {
         expect(String(error)).toContain("SNOWFLAKE_ACCOUNT");
       })
   );
+});
 
-  it.effect(
-    "keeps example Arrow columns in SQL placeholder order and uses a typed null",
-    () =>
-      Effect.gen(function* bindExampleParameters() {
-        const f = fixture();
-        f.result = tableFromArrays({
+describe("runnable example scenarios (fake driver)", () => {
+  it.effect("binds the query example's values in placeholder order", () =>
+    Effect.gen(function* runQueryExample() {
+      const fake = fakeDriver();
+
+      const text =
+        'select ?::boolean as "enabled", ?::number(38, 0)::varchar as "id", ?::varchar as "label", ?::varchar as "optional"';
+
+      fake.results.set(
+        text,
+        tableFromArrays({
           enabled: [true],
           id: ["9007199254740993"],
           label: ["hello ? -- Snowflake"],
           optional: [null],
-        });
+        })
+      );
 
-        const result = yield* Effect.scoped(
-          Effect.gen(function* runExampleQuery() {
-            const client = yield* makeWithDriver(options);
+      const result = yield* queryExample().pipe(client(fake));
 
-            return yield* queryExample(client);
-          })
-        ).pipe(
-          Effect.provide(Layer.succeed(AdbcDriver, AdbcDriver.of(f.driver)))
-        );
+      expect(result).toEqual({
+        enabled: true,
+        id: "9007199254740993",
+        label: "hello ? -- Snowflake",
+        optional: null,
+      });
+      expect(fake.connections[0]?.sql).toContain(text);
 
-        expect(result).toEqual({
-          enabled: true,
-          id: "9007199254740993",
-          label: "hello ? -- Snowflake",
-          optional: null,
-        });
-        expect(f.bound?.schema.fields.map((field) => field.name)).toEqual([
-          "enabled",
-          "id",
-          "label",
-          "optional",
-        ]);
-        expect(f.bound?.getChild("id")?.get(0)).toBe(9_007_199_254_740_993n);
-        expect(f.bound?.getChild("optional")?.type.typeId).toBe(Type.Utf8);
-      })
+      const [bound] = fake.bound;
+      expect(bound?.schema.fields.map((field) => field.name)).toEqual([
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+      ]);
+      expect(bound?.getChild("p1")?.type.typeId).toBe(Type.Bool);
+      expect(bound?.getChild("p2")?.get(0)).toBe(9_007_199_254_740_993n);
+      expect(bound?.getChild("p3")?.get(0)).toBe("hello ? -- Snowflake");
+      expect(bound?.getChild("p4")?.type.typeId).toBe(Type.Utf8);
+      expect(bound?.getChild("p4")?.get(0)).toBeNull();
+    })
   );
 
-  it.effect(
-    "counts batches and runs a follow-up query in the streaming example",
-    () =>
-      Effect.gen(function* runStreamExample() {
-        const f = fixture();
-        f.result = tableFromArrays({ status: ["ok"] });
+  it.effect("counts rows and reuses the pool in the streaming example", () =>
+    Effect.gen(function* runStreamExample() {
+      const fake = fakeDriver();
+      fake.results.set(
+        'select seq4() as "n" from table(generator(rowcount => 1000))',
+        batches(4)
+      );
+      fake.results.set(
+        'select seq4() as "n" from table(generator(rowcount => 100000))',
+        batches(20)
+      );
+      fake.results.set(
+        "select 'ok' as \"status\"",
+        textTable("status", ["ok"])
+      );
 
-        const result = yield* Effect.scoped(
-          Effect.gen(function* streamExampleClient() {
-            return yield* streamExample(yield* makeWithDriver(options));
-          })
-        ).pipe(
-          Effect.provide(Layer.succeed(AdbcDriver, AdbcDriver.of(f.driver)))
-        );
+      const result = yield* streamExample().pipe(client(fake));
 
-        expect(result).toEqual({
-          firstBatchRows: 1,
-          status: "ok",
-          totalRows: 1,
-        });
-        expect(
-          f.events.filter((event) => event === "statement.close")
-        ).toHaveLength(3);
-      })
+      expect(result).toEqual({ firstRows: 10, status: "ok", totalRows: 4 });
+      // The abandoned stream's connection was revalidated before reuse.
+      expect(fake.connections[0]?.sql).toContain(
+        "SELECT CURRENT_TRANSACTION()"
+      );
+    })
+  );
+
+  it.effect("commits, rolls back, and drops in the transaction example", () =>
+    Effect.gen(function* runTransactionExample() {
+      const fake = fakeDriver();
+      fake.results.set(
+        'select ID::varchar as "id" from "EFFECT_SNOWFLAKE_EXAMPLE" order by ID',
+        textTable("id", ["1", "2"])
+      );
+
+      const result = yield* transactionExample().pipe(client(fake));
+
+      const statements = fake.connections.flatMap(
+        (connection) => connection.sql
+      );
+
+      expect(result).toEqual([{ id: "1" }, { id: "2" }]);
+      expect(statements).toEqual(
+        expect.arrayContaining([
+          'create or replace transient table "EFFECT_SNOWFLAKE_EXAMPLE" (ID number(38, 0))',
+          'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?),(?)',
+          'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?)',
+          'drop table if exists "EFFECT_SNOWFLAKE_EXAMPLE"',
+        ])
+      );
+      expect(
+        fake.events.filter((event) => event.endsWith(":commit"))
+      ).toHaveLength(1);
+      expect(
+        fake.events.filter((event) => event.endsWith(":rollback"))
+      ).toHaveLength(1);
+    })
+  );
+
+  it.effect("reads Arrow tables in the Arrow example", () =>
+    Effect.gen(function* runArrowExample() {
+      const fake = fakeDriver();
+      fake.results.set(
+        'select ?::varchar as "id"',
+        textTable("id", ["9007199254740993"])
+      );
+      fake.results.set(
+        'select 1::varchar as "id" where false',
+        textTable("id", [])
+      );
+
+      const result = yield* arrowExample().pipe(client(fake));
+
+      expect(result).toEqual({
+        emptyColumns: ["id"],
+        emptyRows: 0,
+        id: "9007199254740993",
+      });
+      expect(fake.bound[0]?.getChild("id")?.get(0)).toBe(
+        9_007_199_254_740_993n
+      );
+    })
   );
 });

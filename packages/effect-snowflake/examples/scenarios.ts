@@ -1,13 +1,7 @@
-import type { SnowflakeClient } from "@rc312/effect-snowflake";
-import {
-  Bool,
-  Int64,
-  Table,
-  tableFromArrays,
-  Utf8,
-  vectorFromArray,
-} from "apache-arrow";
+import { SnowflakeArrow } from "@rc312/effect-snowflake";
+import { tableFromArrays } from "apache-arrow";
 import { Data, Effect, Schema, Stream } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
 const queryRow = Schema.Struct({
   enabled: Schema.Boolean,
@@ -16,99 +10,104 @@ const queryRow = Schema.Struct({
   optional: Schema.Null,
 });
 
-/** Bind Arrow int64, text, boolean, and a typed null, then decode a result. */
+/** Bind a boolean, an unsafe int64, text with SQL punctuation, and a null. */
 export const queryExample = Effect.fn("Snowflake.Example.query")(
-  function* query(client: SnowflakeClient) {
-    const parameters = new Table({
-      enabled: vectorFromArray([true], new Bool()),
-      id: vectorFromArray([9_007_199_254_740_993n], new Int64()),
-      label: vectorFromArray(["hello ? -- Snowflake"], new Utf8()),
-      optional: vectorFromArray([null], new Utf8()),
-    });
+  function* query() {
+    const sql = yield* SqlClient.SqlClient;
 
-    const result = yield* client.query(
-      'select ?::boolean as "enabled", ?::number(38, 0)::varchar as "id", ?::varchar as "label", ?::varchar as "optional"',
-      parameters
-    );
+    // Interpolated values are bind parameters, never SQL text.
+    const [row] =
+      yield* sql`select ${true}::boolean as "enabled", ${9_007_199_254_740_993n}::number(38, 0)::varchar as "id", ${"hello ? -- Snowflake"}::varchar as "label", ${null}::varchar as "optional"`;
 
-    return yield* Schema.decodeUnknownEffect(queryRow)(result.get(0)?.toJSON());
+    return yield* Schema.decodeUnknownEffect(queryRow)(row);
   }
 );
 
-/** Count a complete stream, stop another after one batch, then reuse its client. */
+/** Count a full row stream, stop another early, then reuse the pool. */
 export const streamExample = Effect.fn("Snowflake.Example.stream")(
-  function* stream(client: SnowflakeClient) {
-    const totalRows = yield* client
-      .stream("select seq4() from table(generator(rowcount => 1000))")
-      .pipe(
-        Stream.runFold(
-          () => 0,
-          (count, batch) => count + batch.numRows
-        )
+  function* stream() {
+    const sql = yield* SqlClient.SqlClient;
+
+    const totalRows = yield* Stream.runCount(
+      sql`select seq4() as "n" from table(generator(rowcount => 1000))`.stream
+    );
+
+    // Closing a stream early returns its connection, which is revalidated
+    // before it is lent again.
+    const firstRows =
+      yield* sql`select seq4() as "n" from table(generator(rowcount => 100000))`.stream.pipe(
+        Stream.take(10),
+        Stream.runCount
       );
 
-    const firstBatchRows = yield* client
-      .stream("select seq4() from table(generator(rowcount => 100000))")
-      .pipe(
-        Stream.filter((batch) => batch.numRows > 0),
-        Stream.take(1),
-        Stream.runFold(
-          () => 0,
-          (count, batch) => count + batch.numRows
-        )
-      );
-
-    const next = yield* client.query("select 'ok' as \"status\"");
+    const [next] = yield* sql`select 'ok' as "status"`;
 
     const { status } = yield* Schema.decodeUnknownEffect(
       Schema.Struct({ status: Schema.Literal("ok") })
-    )(next.get(0)?.toJSON());
+    )(next);
 
-    return { firstBatchRows, status, totalRows };
+    return { firstRows, status, totalRows };
   }
 );
 
 class RollbackExample extends Data.TaggedError("RollbackExample") {}
 
-/** Create a session-temporary table before DML transactions and always drop it. */
+/**
+ * Commit a multi-row insert, roll another back, and drop the table. The table
+ * is created before either transaction because Snowflake DDL commits
+ * implicitly, and it is transient rather than temporary because temporary
+ * tables belong to one session, while pooled statements can run on different
+ * connections.
+ */
 export const transactionExample = Effect.fn("Snowflake.Example.transaction")(
-  function* transactions(client: SnowflakeClient) {
+  function* transactions() {
+    const sql = yield* SqlClient.SqlClient;
+    // An upper-case quoted name is the same object as an unquoted one.
+    const table = sql("EFFECT_SNOWFLAKE_EXAMPLE");
+
     return yield* Effect.acquireUseRelease(
-      client.execute(
-        "create temporary table EFFECT_SNOWFLAKE_EXAMPLE (ID number(38, 0))"
-      ),
+      sql`create or replace transient table ${table} (ID number(38, 0))`,
       () =>
         Effect.gen(function* commitAndRollback() {
-          yield* client
-            .execute(
-              "insert into EFFECT_SNOWFLAKE_EXAMPLE values (?)",
-              tableFromArrays({ id: [1] })
-            )
-            .pipe(client.withTransaction);
-          yield* client
-            .execute(
-              "insert into EFFECT_SNOWFLAKE_EXAMPLE values (?)",
-              tableFromArrays({ id: [2] })
-            )
-            .pipe(
-              Effect.andThen(Effect.fail(new RollbackExample())),
-              client.withTransaction,
-              Effect.catchTag("RollbackExample", () => Effect.void)
-            );
-
-          const rows = yield* client.query(
-            'select ID::varchar as "id" from EFFECT_SNOWFLAKE_EXAMPLE order by ID'
+          yield* sql`insert into ${table} ${sql.insert([{ ID: 1 }, { ID: 2 }])}`.pipe(
+            sql.withTransaction
           );
 
-          return yield* Schema.decodeEffect(
+          yield* sql`insert into ${table} ${sql.insert({ ID: 3 })}`.pipe(
+            Effect.andThen(Effect.fail(new RollbackExample())),
+            sql.withTransaction,
+            Effect.catchTag("RollbackExample", () => Effect.void)
+          );
+
+          const rows =
+            yield* sql`select ID::varchar as "id" from ${table} order by ID`;
+
+          return yield* Schema.decodeUnknownEffect(
             Schema.Array(Schema.Struct({ id: Schema.String }))
-          )(Array.from(rows, (row) => row.toJSON()));
+          )(rows);
         }),
-      // A failed drop must remain visible even when the transaction already failed.
-      () =>
-        client
-          .execute("drop table if exists EFFECT_SNOWFLAKE_EXAMPLE")
-          .pipe(Effect.orDie)
+      // A failed drop must remain visible even when the transaction failed.
+      () => sql`drop table if exists ${table}`.pipe(Effect.orDie)
     );
+  }
+);
+
+/** Read Arrow directly: an exact int64 bind and an empty result's schema. */
+export const arrowExample = Effect.fn("Snowflake.Example.arrow")(
+  function* arrow() {
+    const exact = yield* SnowflakeArrow.query(
+      'select ?::varchar as "id"',
+      tableFromArrays({ id: new BigInt64Array([9_007_199_254_740_993n]) })
+    );
+
+    const empty = yield* SnowflakeArrow.query(
+      'select 1::varchar as "id" where false'
+    );
+
+    return {
+      emptyColumns: empty.schema.fields.map((field) => field.name),
+      emptyRows: empty.numRows,
+      id: String(exact.getChild("id")?.get(0)),
+    };
   }
 );

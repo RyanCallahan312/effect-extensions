@@ -13,8 +13,11 @@
         "allowedUnstableApis": [
           "@effect/vitest",
           "effect/Pool",
+          "effect/reactivity/Reactivity",
+          "effect/sql/SqlClient",
           "effect/sql/SqlConnection",
-          "effect/sql/SqlError"
+          "effect/sql/SqlError",
+          "effect/sql/Statement"
         ]
       }
     ],

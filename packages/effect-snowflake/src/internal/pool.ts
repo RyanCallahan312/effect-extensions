@@ -19,9 +19,10 @@ import type { SqlError } from "effect/sql/SqlError";
 import { AdbcDriver } from "../adbc-driver.ts";
 import type { Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
+import type { SnowflakeClientConfig } from "../snowflake-client.ts";
 import type { SnowflakeError } from "../snowflake-error.ts";
 import { resolvePoolConfig } from "./config.ts";
-import type { ResolvedPoolConfig, SnowflakePoolConfig } from "./config.ts";
+import type { ResolvedPoolConfig } from "./config.ts";
 import { configuration } from "./configuration.ts";
 import * as PooledConnection from "./pooled-connection.ts";
 import { classifyError, driverError } from "./sql-error.ts";
@@ -69,7 +70,7 @@ const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
  * closes every connection, then the database.
  */
 export const make = Effect.fnUntraced(function* makePool(
-  options: SnowflakePoolConfig
+  options: SnowflakeClientConfig
 ): Effect.fn.Return<SnowflakePool, SqlError, Scope.Scope | AdbcDriver> {
   const config = yield* resolvePoolConfig(options);
   const driver = yield* AdbcDriver;

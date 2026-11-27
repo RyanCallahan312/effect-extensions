@@ -1,9 +1,11 @@
 import type { ConnectOptions } from "@apache-arrow/adbc-driver-manager";
 import { Redacted } from "effect";
 
-import type { SnowflakeOptions } from "../models.ts";
+import type { SnowflakeClientConfig } from "../snowflake-client.ts";
 
-export const configuration = (options: SnowflakeOptions): ConnectOptions => {
+export const configuration = (
+  options: SnowflakeClientConfig
+): ConnectOptions => {
   const databaseOptions = Object.fromEntries(
     Object.entries(options.databaseOptions ?? {}).map(([key, value]) => [
       key,

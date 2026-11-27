@@ -1,4 +1,4 @@
-import { runExample } from "./run.ts";
+import { runProgram } from "./run.ts";
 import { queryExample } from "./scenarios.ts";
 
-await runExample(queryExample);
+await runProgram(queryExample());

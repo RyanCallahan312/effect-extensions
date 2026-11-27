@@ -15,6 +15,11 @@
  * Cleanup failures are not defects here (0.3.0 raised them as defects): the
  * operation's own outcome stands, the failure retires the connection, and a
  * sanitized `SqlError` is logged at warning level.
+ *
+ * Users only ever see a lease face from {@link lease}: a plain effect/sql
+ * `Connection` (what `sql.reserve` and the transaction service hold), valid
+ * until its lease ends. The pool internals stay on the `PooledConnection`,
+ * reachable from an active face through {@link internalsOf}.
  */
 import type { RecordBatch, Schema } from "apache-arrow";
 import { Table } from "apache-arrow";
@@ -51,6 +56,8 @@ export interface ConnectionState {
   autoCommit: boolean;
   /** Set once close starts; later operations fail with operation `closed`. */
   closed: boolean;
+  /** A stream holds the connection; other statements fail with `connection.busy`. */
+  streaming: boolean;
 }
 
 /** Quarantine unless already retired. */
@@ -172,6 +179,78 @@ export interface PooledConnection extends Connection {
 
 type Reader = Awaited<ReturnType<Statement["executeQuery"]>>;
 
+interface Lease {
+  readonly pooled: PooledConnection;
+  active: boolean;
+}
+
+// Face → lease. Module-private, so users cannot reach `state`, `retire` or
+// `revalidate` from a reserved or transaction connection.
+const registry = new WeakMap<Connection, Lease>();
+
+const leaseEnded = () => driverError(SnowflakeOperation.Closed, "unknown");
+
+/**
+ * The pooled connection behind an active face from {@link lease}. A face
+ * whose lease ended fails with operation `closed`; a value that is not a
+ * face is a defect.
+ */
+export const internalsOf = (connection: Connection) =>
+  Effect.suspend(() => {
+    const entry = registry.get(connection);
+
+    if (entry === undefined) {
+      return Effect.die(new Error("Not a Snowflake pooled connection"));
+    }
+
+    return entry.active
+      ? Effect.succeed(entry.pooled)
+      : Effect.fail(leaseEnded());
+  });
+
+/**
+ * The `Connection` handed to users for one lease. Once the scope closes (the
+ * statement, stream, reservation, or transaction ended and the connection may
+ * be lent to someone else) every call fails with operation `closed`, so an
+ * escaped fiber cannot run on another lease's connection.
+ */
+export const lease = Effect.fnUntraced(function* leaseFace(
+  pooled: PooledConnection
+): Effect.fn.Return<Connection, never, Scope.Scope> {
+  const entry: Lease = { active: true, pooled };
+
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      entry.active = false;
+    })
+  );
+
+  const guard = <A>(run: () => Effect.Effect<A, SqlError>) =>
+    Effect.suspend(() => (entry.active ? run() : Effect.fail(leaseEnded())));
+
+  const face: Connection = {
+    execute: (sql, params, transformRows) =>
+      guard(() => pooled.execute(sql, params, transformRows)),
+    executeRaw: (sql, params) => guard(() => pooled.executeRaw(sql, params)),
+    executeStream: (sql, params, transformRows) =>
+      Stream.suspend(() =>
+        entry.active
+          ? pooled.executeStream(sql, params, transformRows)
+          : Stream.fail(leaseEnded())
+      ),
+    executeUnprepared: (sql, params, transformRows) =>
+      guard(() => pooled.executeUnprepared(sql, params, transformRows)),
+    executeValues: (sql, params) =>
+      guard(() => pooled.executeValues(sql, params)),
+    executeValuesUnprepared: (sql, params) =>
+      guard(() => pooled.executeValuesUnprepared(sql, params)),
+  };
+
+  registry.set(face, entry);
+
+  return face;
+});
+
 type ReadOperation =
   | typeof SnowflakeOperation.QueryRead
   | typeof SnowflakeOperation.StreamRead;
@@ -191,21 +270,35 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     closed: false,
     inFlight: undefined,
     status: "healthy",
+    streaming: false,
   };
 
   const classify: ClassifyOptions = {
     exposeRawCause: settings.exposeRawCause,
   };
 
+  const connecting: ClassifyOptions = { ...classify, fallback: "connection" };
+
+  // Until the session is set up, every failure is part of establishing the
+  // connection, so it carries operation `connect` (and the connection fallback).
+  let opening = true;
+
+  const labelled = (operation: SnowflakeOperationLabel) =>
+    opening ? SnowflakeOperation.Connect : operation;
+
+  const options = () => (opening ? connecting : classify);
+
   const call = <A>(operation: SnowflakeOperationLabel, run: () => Promise<A>) =>
-    callNative(state, operation, run, classify);
+    callNative(state, labelled(operation), run, options());
 
   const fromResult = <A>(
     result: Result.Result<A, SnowflakeTypes.SnowflakeTypesError>,
     operation: SnowflakeOperationLabel
   ) =>
     Effect.fromResult(result).pipe(
-      Effect.mapError((cause) => classifyError(cause, operation, classify))
+      Effect.mapError((cause) =>
+        classifyError(cause, labelled(operation), options())
+      )
     );
 
   const retireAfter =
@@ -241,11 +334,20 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   const exclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     mutex.withPermit(Effect.andThen(ensureOpen, effect));
 
+  // A statement issued while a stream holds this connection (only possible on
+  // a reserved or transaction connection) would wait for the stream to end;
+  // if the stream's consumer issued it, that wait never ends. Fail fast.
+  const ensureIdle = Effect.suspend(() =>
+    state.streaming
+      ? Effect.fail(driverError(SnowflakeOperation.ConnectionBusy, "unknown"))
+      : Effect.void
+  );
+
+  const statementExclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.andThen(ensureIdle, exclusive(effect));
+
   const native = yield* Effect.acquireRelease(
-    callNative(state, SnowflakeOperation.Connect, () => database.connect(), {
-      ...classify,
-      fallback: "connection",
-    }),
+    call(SnowflakeOperation.Connect, () => database.connect()),
     (connection) =>
       mutex.withPermit(
         Effect.sync(() => {
@@ -361,10 +463,10 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   });
 
   const query = (sql: string, parameters?: Table) =>
-    exclusive(Effect.scoped(collect(sql, parameters)));
+    statementExclusive(Effect.scoped(collect(sql, parameters)));
 
   const execute = (sql: string, parameters?: Table) =>
-    exclusive(
+    statementExclusive(
       Effect.scoped(
         statement(sql, parameters).pipe(
           Effect.flatMap((resource) =>
@@ -375,9 +477,26 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     );
 
   // The permit is held for the stream's lifetime, so the stream must end
-  // before another statement can run on this connection.
+  // before another statement can run on this connection; until then other
+  // statements fail with `connection.busy` instead of waiting.
+  const holdForStream = Effect.acquireRelease(
+    Effect.andThen(
+      mutex.take(1),
+      Effect.sync(() => {
+        state.streaming = true;
+      })
+    ),
+    () =>
+      Effect.andThen(
+        Effect.sync(() => {
+          state.streaming = false;
+        }),
+        mutex.release(1)
+      )
+  );
+
   const openStream = (sql: string, parameters: Table | undefined) =>
-    Effect.acquireRelease(mutex.take(1), () => mutex.release(1)).pipe(
+    Effect.andThen(ensureIdle, holdForStream).pipe(
       Effect.andThen(ensureOpen),
       Effect.andThen(openReader(sql, parameters, SnowflakeOperation.StreamRead))
     );
@@ -552,6 +671,8 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     )
   );
 
+  opening = false;
+
   const rows: PooledConnection["execute"] = (sql, params, transformRows) =>
     bind(params).pipe(
       Effect.flatMap((parameters) => query(sql, parameters)),
@@ -567,8 +688,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       Effect.flatMap(decodeValues)
     );
 
-  return {
-    arrow: { execute, query, stream },
+  const statements: Connection = {
     execute: rows,
     // The raw result is the Arrow table (schema kept for empty results).
     executeRaw: (sql, params) =>
@@ -583,6 +703,11 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     executeUnprepared: rows,
     executeValues: values,
     executeValuesUnprepared: values,
+  };
+
+  const pooled: PooledConnection = {
+    ...statements,
+    arrow: { execute, query, stream },
     quarantine: Effect.sync(() => quarantineUnsafe(state)),
     retire: Effect.sync(() => retireUnsafe(state)),
     revalidate,
@@ -596,5 +721,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       restoreAutoCommit,
       rollback,
     },
-  } satisfies PooledConnection;
+  };
+
+  return pooled;
 });
