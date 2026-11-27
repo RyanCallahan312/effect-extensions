@@ -53,13 +53,13 @@ describe(
     );
 
     it(
-      "commits a multi-row insert, rolls another back, and drops its table",
+      "commits a multi-row insert, fails a nested transaction, rolls back another, and drops its table",
       { timeout: 120_000 },
       async () => {
-        assert.deepEqual(await live(transactionExample()), [
-          { id: "1" },
-          { id: "2" },
-        ]);
+        assert.deepEqual(await live(transactionExample()), {
+          ids: [{ id: "1" }, { id: "2" }],
+          nested: "transaction.nested",
+        });
       }
     );
 

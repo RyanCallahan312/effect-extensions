@@ -64,6 +64,15 @@ export type TypeId = typeof TypeId;
  * leaves the outer transaction usable. `SqlClient.BeginTransaction` is
  * ignored. Snowflake DDL commits implicitly, so keep DDL out of transactions.
  *
+ * A failed body or an interruption rolls back; after an acknowledged rollback
+ * the connection is reused. A failed COMMIT fails with that `SqlError`
+ * (operation `transaction.commit`), and **its outcome is unknown**: the
+ * transaction may or may not have committed. The driver attempts a rollback
+ * and retires the connection either way. If that rollback fails too, both
+ * errors become defects. A failed rollback is a defect and retires the
+ * connection. Once COMMIT starts it finishes, and an interruption arriving
+ * meanwhile is not observed: `withTransaction` returns its result.
+ *
  * A row stream holds its connection until it ends or is closed. Inside a
  * transaction (or on a reserved connection), another statement issued while a
  * stream is open fails at once with operation `connection.busy`, instead of

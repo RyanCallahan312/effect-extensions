@@ -1,14 +1,28 @@
 import { it } from "@effect/vitest";
-import { Data, Deferred, Effect, Fiber, Layer } from "effect";
+import {
+  Cause,
+  Data,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Schema,
+} from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
-import { UnknownError } from "effect/sql/SqlError";
-import { describe, expect } from "vitest";
+import { ConnectionError, SqlError, UnknownError } from "effect/sql/SqlError";
+import { assert, describe, expect } from "vitest";
 
 import { SnowflakeOperation } from "../src/operations.ts";
 import * as SnowflakeClient from "../src/snowflake-client.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
-import { expectSanitized, fakeDriver, options } from "./pool-fixture.ts";
+import {
+  adbcError,
+  expectSanitized,
+  fakeDriver,
+  options,
+} from "./pool-fixture.ts";
 
 type Fake = ReturnType<typeof fakeDriver>;
 
@@ -189,6 +203,422 @@ describe("SnowflakeClient.withTransaction", () => {
 
       expect(error.reason.operation).toBe(SnowflakeOperation.Closed);
       expect(fake.connections[0]?.sql).not.toContain("SELECT escaped");
+    })
+  );
+});
+
+const dies = (cause: Cause.Cause<unknown>) =>
+  cause.reasons.filter(Cause.isDieReason).map((reason) => reason.defect);
+
+const fails = (cause: Cause.Cause<unknown>) =>
+  cause.reasons.filter(Cause.isFailReason).map((reason) => reason.error);
+
+const isSqlError = Schema.is(SqlError);
+
+// Run `body` in a transaction on a one-connection pool, then one more
+// statement: it shows whether the connection was reused or replaced.
+const transactThenReuse = <A, E>(
+  fake: Fake,
+  body: (sql: SnowflakeClient.SnowflakeClient) => Effect.Effect<A, E>
+) =>
+  withClient(
+    fake,
+    (sql) =>
+      Effect.gen(function* transactThenNext() {
+        const exit = yield* Effect.exit(sql.withTransaction(body(sql)));
+
+        yield* sql`SELECT after`;
+
+        return exit;
+      }),
+    { maxConnections: 1 }
+  );
+
+const connectionRanAfter = (fake: Fake) =>
+  fake.connections.find((connection) => connection.sql.includes("SELECT after"))
+    ?.id;
+
+describe("SnowflakeClient.withTransaction failure handling", () => {
+  it.effect(
+    "retires the connection after a failed COMMIT even when rollback succeeds",
+    () =>
+      Effect.gen(function* commitFails() {
+        const fake = fakeDriver();
+        fake.fail("commit", adbcError({ code: "IO" }));
+
+        const exit = yield* transactThenReuse(fake, (sql) => sql`INSERT 1`);
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason).toBeInstanceOf(ConnectionError);
+        expect(error.reason.operation).toBe(
+          SnowflakeOperation.TransactionCommit
+        );
+        expect(dies(exit.cause)).toEqual([]);
+        expectSanitized(error);
+
+        // Rolled back on the same connection, never restored or reused.
+        expect(transactionEvents(fake)).toEqual([
+          "1:autocommit:false",
+          "1:commit",
+          "1:rollback",
+        ]);
+        expect(connectionRanAfter(fake)).toBe(2);
+        expect(fake.connections[0]?.closes).toBe(1);
+        expect(fake.maxOpen).toBe(1);
+      })
+  );
+
+  it.effect(
+    "turns a failed COMMIT and a failed rollback into defects and retires",
+    () =>
+      Effect.gen(function* commitAndRollbackFail() {
+        const fake = fakeDriver();
+        fake.fail("commit", adbcError({ sqlState: "08006" }));
+        fake.fail("rollback", adbcError({ code: "IO" }));
+
+        const exit = yield* transactThenReuse(fake, (sql) => sql`INSERT 1`);
+
+        assert(Exit.isFailure(exit));
+        expect(fails(exit.cause)).toEqual([]);
+        const defects = dies(exit.cause).filter(isSqlError);
+        expect(defects.map((defect) => defect.reason.operation)).toEqual([
+          SnowflakeOperation.TransactionCommit,
+          SnowflakeOperation.TransactionRollback,
+        ]);
+
+        for (const defect of defects) {
+          expectSanitized(defect);
+        }
+
+        expect(connectionRanAfter(fake)).toBe(2);
+        expect(fake.connections[0]?.closes).toBe(1);
+      })
+  );
+
+  it.effect("retires the connection when rollback fails, as a defect", () =>
+    Effect.gen(function* rollbackFails() {
+      const fake = fakeDriver();
+      fake.fail("rollback", adbcError({ code: "IO" }));
+
+      const exit = yield* transactThenReuse(fake, (sql) =>
+        sql`INSERT 1`.pipe(Effect.andThen(Effect.fail(new BodyFailure())))
+      );
+
+      assert(Exit.isFailure(exit));
+      // makeWithTransaction demotes the body's typed failure to a defect too,
+      // next to the rollback failure: nothing can recover it as a typed error.
+      expect(fails(exit.cause)).toEqual([]);
+      const [original, defect] = dies(exit.cause);
+      expect(original).toBeInstanceOf(BodyFailure);
+      assert(isSqlError(defect));
+      expect(defect.reason.operation).toBe(
+        SnowflakeOperation.TransactionRollback
+      );
+      expectSanitized(defect);
+      expect(transactionEvents(fake)).toEqual([
+        "1:autocommit:false",
+        "1:rollback",
+      ]);
+      expect(connectionRanAfter(fake)).toBe(2);
+    })
+  );
+
+  it.effect(
+    "revalidates and reuses the connection after a failed statement is rolled back",
+    () =>
+      Effect.gen(function* statementFails() {
+        const fake = fakeDriver();
+        // Skip the handshake's session query; fail the statement in the body.
+        fake.fail(
+          "query",
+          adbcError({ sqlState: "42000", vendorCode: 1003 }),
+          1
+        );
+
+        const exit = yield* transactThenReuse(fake, (sql) => sql`INSERT bad`);
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason.operation).toBe(SnowflakeOperation.Query);
+        expectSanitized(error);
+        expect(transactionEvents(fake)).toEqual([
+          "1:autocommit:false",
+          "1:rollback",
+          "1:autocommit:true",
+        ]);
+        // Quarantined by the failed call, validated, then lent again.
+        expect(fake.connections[0]?.sql.slice(-2)).toEqual([
+          "SELECT CURRENT_TRANSACTION()",
+          "SELECT after",
+        ]);
+        expect(fake.connections).toHaveLength(1);
+      })
+  );
+
+  it.effect(
+    "retires the connection when begin fails, without running the body",
+    () =>
+      Effect.gen(function* beginFails() {
+        const fake = fakeDriver();
+        fake.fail("autocommit", adbcError({ code: "InvalidState" }));
+        let ran = false;
+
+        const exit = yield* transactThenReuse(fake, () =>
+          Effect.sync(() => {
+            ran = true;
+          })
+        );
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason.operation).toBe(
+          SnowflakeOperation.TransactionAutoCommit
+        );
+        expectSanitized(error);
+        expect(ran).toBe(false);
+        expect(connectionRanAfter(fake)).toBe(2);
+      })
+  );
+
+  it.effect(
+    "keeps a committed result but retires when autocommit cannot be restored",
+    () =>
+      Effect.gen(function* restoreFails() {
+        const fake = fakeDriver();
+        // The first setAutoCommit (begin) passes, the restore fails.
+        fake.fail("autocommit", adbcError({ code: "IO" }), 1);
+
+        const exit = yield* transactThenReuse(fake, (sql) => sql`INSERT 1`);
+
+        expect(exit).toEqual(Exit.succeed([{ n: 1 }]));
+        expect(fake.events).toContain("1:commit");
+        expect(connectionRanAfter(fake)).toBe(2);
+      })
+  );
+
+  it.effect("reuses the connection after an interrupted transaction", () =>
+    Effect.gen(function* interruptedThenReuse() {
+      const fake = fakeDriver();
+
+      yield* withClient(
+        fake,
+        (sql) =>
+          Effect.gen(function* interruptThenNext() {
+            const started = yield* Deferred.make<boolean>();
+
+            const fiber = yield* sql`INSERT 1`.pipe(
+              Effect.andThen(Deferred.succeed(started, true)),
+              Effect.andThen(Effect.never),
+              sql.withTransaction,
+              Effect.forkChild
+            );
+
+            yield* Deferred.await(started);
+            yield* Fiber.interrupt(fiber);
+            yield* sql`SELECT after`;
+          }),
+        { maxConnections: 1 }
+      );
+
+      expect(transactionEvents(fake)).toEqual([
+        "1:autocommit:false",
+        "1:rollback",
+        "1:autocommit:true",
+      ]);
+      expect(connectionRanAfter(fake)).toBe(1);
+      expect(fake.connections).toHaveLength(1);
+    })
+  );
+
+  it.effect(
+    "finishes a COMMIT that interruption reaches mid-way and returns its result",
+    () =>
+      Effect.gen(function* interruptedCommit() {
+        const fake = fakeDriver();
+        const gate = fake.hold("commit");
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* interruptDuringCommit() {
+              const fiber = yield* sql`INSERT 1`.pipe(
+                sql.withTransaction,
+                Effect.forkChild
+              );
+
+              yield* Effect.promise(() => gate.entered);
+
+              const interruption = yield* Effect.forkChild(
+                Fiber.interrupt(fiber)
+              );
+
+              gate.release();
+
+              const exit = yield* Fiber.await(fiber);
+              yield* Fiber.join(interruption);
+
+              // COMMIT ran under makeWithTransaction's uninterruptible
+              // finalizer, so the transaction returns its result.
+              expect(exit).toEqual(Exit.succeed([{ n: 1 }]));
+              yield* sql`SELECT after`;
+            }),
+          { maxConnections: 1 }
+        );
+
+        expect(transactionEvents(fake)).toEqual([
+          "1:autocommit:false",
+          "1:commit",
+          "1:autocommit:true",
+        ]);
+        expect(connectionRanAfter(fake)).toBe(1);
+      })
+  );
+});
+
+describe("SnowflakeClient.withTransaction connection use", () => {
+  it.effect(
+    "runs concurrent statements on the transaction connection, one at a time",
+    () =>
+      Effect.gen(function* concurrentInside() {
+        const fake = fakeDriver();
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* insideAndOutside() {
+              const outside = yield* Effect.forkChild(
+                Effect.all([sql`SELECT outside_1`, sql`SELECT outside_2`])
+              );
+
+              yield* Effect.all(
+                Array.from(
+                  { length: 6 },
+                  (_, index) => sql`SELECT inside_${sql.literal(String(index))}`
+                ),
+                { concurrency: "unbounded" }
+              ).pipe(sql.withTransaction);
+
+              yield* Fiber.join(outside);
+            }),
+          { maxConnections: 2 }
+        );
+
+        const owner = fake.connections.find((connection) =>
+          connection.sql.includes("SELECT inside_0")
+        );
+
+        expect(
+          owner?.sql.filter((text) => text.startsWith("SELECT inside_"))
+        ).toHaveLength(6);
+        expect(owner?.maxActive).toBe(1);
+        // Work outside the transaction fiber never joins it.
+        expect(owner?.sql).not.toContain("SELECT outside_1");
+        expect(owner?.sql).not.toContain("SELECT outside_2");
+      })
+  );
+
+  it.effect(
+    "never lends a connection with an open transaction to another lease",
+    () =>
+      Effect.gen(function* exclusiveLease() {
+        const fake = fakeDriver();
+        const gate = fake.hold("query:SELECT inside");
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* contend() {
+              const transaction = yield* Effect.forkChild(
+                sql.withTransaction(sql`SELECT inside`)
+              );
+
+              yield* Effect.promise(() => gate.entered);
+
+              const outside = yield* Effect.forkChild(sql`SELECT outside`);
+
+              yield* Effect.yieldNow;
+              gate.release();
+              yield* Fiber.join(transaction);
+              yield* Fiber.join(outside);
+            }),
+          { maxConnections: 1 }
+        );
+
+        // The outside statement waited for the lease: it ran after COMMIT and
+        // the autocommit restore, on the same (only) connection.
+        expect(fake.connections[0]?.sql).toEqual([
+          "SELECT CURRENT_SESSION()",
+          "SELECT inside",
+          "SELECT outside",
+        ]);
+        expect(fake.events.indexOf("1:autocommit:true")).toBeLessThan(
+          fake.events.lastIndexOf("1:query")
+        );
+      })
+  );
+
+  it.effect("lets a forked statement in flight finish before COMMIT", () =>
+    Effect.gen(function* forkedWork() {
+      const fake = fakeDriver();
+      const gate = fake.hold("query:SELECT forked");
+
+      yield* withClient(fake, (sql) =>
+        Effect.gen(function* forkThenCommit() {
+          yield* Effect.forkChild(sql`SELECT forked`);
+          yield* Effect.promise(() => gate.entered);
+          yield* Effect.sync(() => gate.release());
+        }).pipe(sql.withTransaction)
+      );
+
+      const events = fake.events.filter((event) => event.startsWith("1:"));
+      expect(events.indexOf("1:commit")).toBeGreaterThan(
+        events.lastIndexOf("1:next")
+      );
+    })
+  );
+
+  it.effect("runs afterCommit callbacks only after a successful COMMIT", () =>
+    Effect.gen(function* afterCommit() {
+      const fake = fakeDriver();
+      const ran: string[] = [];
+
+      yield* withClient(fake, (sql) =>
+        Effect.gen(function* callbacks() {
+          const record = (label: string) =>
+            sql.afterCommit(
+              Effect.sync(() => {
+                ran.push(label);
+                fake.events.push(`afterCommit:${label}`);
+              })
+            );
+
+          yield* Effect.andThen(record("committed"), sql`INSERT 1`).pipe(
+            sql.withTransaction
+          );
+          yield* Effect.andThen(
+            record("rolled back"),
+            Effect.fail(new BodyFailure())
+          ).pipe(sql.withTransaction, Effect.ignore);
+
+          fake.fail("commit");
+          yield* Effect.andThen(record("commit failed"), sql`INSERT 2`).pipe(
+            sql.withTransaction,
+            Effect.ignore
+          );
+          // Outside a transaction it runs at once.
+          yield* record("immediate");
+        })
+      );
+
+      expect(ran).toEqual(["committed", "immediate"]);
+      // After the connection was released (autocommit restored first).
+      const callback = fake.events.indexOf("afterCommit:committed");
+      expect(fake.events.indexOf("1:autocommit:true")).toBeLessThan(callback);
+      expect(fake.events.indexOf("1:commit")).toBeLessThan(callback);
     })
   );
 });
