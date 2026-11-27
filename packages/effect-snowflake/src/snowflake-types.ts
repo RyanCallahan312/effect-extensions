@@ -57,14 +57,10 @@ import {
   TimeUnit,
   util,
   Utf8,
+  Vector,
   vectorFromArray,
 } from "apache-arrow";
-import type {
-  Data,
-  RecordBatch,
-  Schema as ArrowSchema,
-  Vector,
-} from "apache-arrow";
+import type { Data, RecordBatch, Schema as ArrowSchema } from "apache-arrow";
 import { Predicate, Result, Schema } from "effect";
 
 /**
@@ -260,7 +256,17 @@ export interface TypedParameter<T extends DataType = DataType> {
 /**
  * Bind one value with an explicit Arrow type instead of the default mapping,
  * for example `param(new Utf8(), "2024-01-01 00:00:00.123456789")`.
- * The value is built with Arrow's builder for `type` when parameters are encoded.
+ * The value is built with Arrow's builder for `type` when parameters are
+ * encoded, then read back: Arrow's builders wrap out-of-range integers,
+ * truncate fractions, parse strings into numbers, stringify numbers and pad
+ * fixed-size binary instead of failing, so a value that does not read back
+ * as itself fails with `InvalidParameter` (no value in the error). Give
+ * integers in the type's range (`bigint` for 64-bit), numbers (not strings)
+ * for numeric types, strings for text, booleans for `Bool`, `Uint8Array` of
+ * the exact width for binary, and epoch milliseconds or a `Date` for dates and
+ * timestamps (a `DateDay` value must be midnight UTC). Half and single
+ * precision floats may round but not overflow. Lists and structs are checked
+ * item by item; `Map` and `Union` values cannot be checked and are rejected.
  * @since 0.4.0
  */
 export const param = <T extends DataType>(
@@ -1060,12 +1066,186 @@ const encodeDate = (value: Date, index: number) => {
   return vectorFromArray([time], new TimestampMillisecond("UTC"));
 };
 
-const encodeTyped = (value: TypedParameter, index: number) => {
-  try {
-    return vectorFromArray([value.value], value.type);
-  } catch {
-    throw parameterError(index, "InvalidParameter", String(value.type));
+// Largest relative rounding error accepted per float precision: half and
+// single precision round (that is what they are for) but must not overflow,
+// underflow to zero, or wrap.
+const floatTolerance: Readonly<Record<Precision, number>> = {
+  [Precision.HALF]: 2 ** -10,
+  [Precision.SINGLE]: 2 ** -23,
+  [Precision.DOUBLE]: 0,
+};
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+const sameFloat = (precision: Precision, input: unknown, output: unknown) => {
+  if (!(Predicate.isNumber(input) && Predicate.isNumber(output))) {
+    return false;
   }
+
+  if (
+    Object.is(input, output) ||
+    (Number.isNaN(input) && Number.isNaN(output))
+  ) {
+    return true;
+  }
+
+  return (
+    Number.isFinite(input) &&
+    Number.isFinite(output) &&
+    Math.abs(output - input) <= Math.abs(input) * floatTolerance[precision]
+  );
+};
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+const sameBytes = (input: unknown, output: unknown) => {
+  if (!(ArrayBuffer.isView(input) && ArrayBuffer.isView(output))) {
+    return false;
+  }
+
+  const left = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+
+  const right = new Uint8Array(
+    output.buffer,
+    output.byteOffset,
+    output.byteLength
+  );
+
+  return (
+    left.length === right.length &&
+    left.every((byte, index) => byte === right[index])
+  );
+};
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+const sameInteger = (input: unknown, output: unknown) => {
+  if (Predicate.isNumber(input)) {
+    return Predicate.isBigInt(output)
+      ? Number.isSafeInteger(input) && BigInt(input) === output
+      : output === input;
+  }
+
+  if (Predicate.isBigInt(input)) {
+    return Predicate.isNumber(output)
+      ? Number.isSafeInteger(output) && BigInt(output) === input
+      : output === input;
+  }
+
+  return false;
+};
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+type ReadsBack = (type: DataType, input: unknown, output: unknown) => boolean;
+
+const readsBackList = (
+  item: DataType,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- A typed bind value as given; never echoed.
+  input: unknown,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Arrow's list getter returns a Vector.
+  output: unknown,
+  check: ReadsBack
+) =>
+  Array.isArray(input) &&
+  output instanceof Vector &&
+  output.length === input.length &&
+  input.every((value, index) => check(item, value, output.get(index)));
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- A struct field of a bind value or of Arrow's StructRow.
+const fieldOf = (value: unknown, name: string) =>
+  Predicate.hasProperty(value, name) ? value[name] : undefined;
+
+const readsBackStruct = (
+  fields: readonly Field[],
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- A typed bind value as given; never echoed.
+  input: unknown,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Arrow's struct getter returns a StructRow.
+  output: unknown,
+  check: ReadsBack
+) =>
+  Predicate.isObject(input) &&
+  Predicate.isObject(output) &&
+  fields.every((field) =>
+    check(field.type, fieldOf(input, field.name), fieldOf(output, field.name))
+  );
+
+/**
+ * `true` when `output`, the value Arrow's builder stored for `input`, is the
+ * same value: Arrow wraps out-of-range integers, truncates fractions, parses
+ * strings into numbers, stringifies numbers, and pads or cuts fixed-size
+ * binary instead of failing. Floats may round to their precision. Nested
+ * lists and structs are compared item by item; maps and unions cannot be
+ * compared and are rejected.
+ */
+const readsBack: ReadsBack = (type, input, output) => {
+  if (input === null || input === undefined) {
+    return output === null;
+  }
+
+  if (DataType.isDictionary(type)) {
+    return readsBack(type.dictionary, input, output);
+  }
+
+  if (DataType.isFloat(type)) {
+    return sameFloat(type.precision, input, output);
+  }
+
+  if (
+    DataType.isList(type) ||
+    DataType.isLargeList(type) ||
+    DataType.isFixedSizeList(type)
+  ) {
+    return readsBackList(
+      fieldAt(type.children, 0).type,
+      input,
+      output,
+      readsBack
+    );
+  }
+
+  if (DataType.isStruct(type)) {
+    return readsBackStruct(type.children, input, output, readsBack);
+  }
+
+  if (DataType.isMap(type) || DataType.isUnion(type)) {
+    return false;
+  }
+
+  if (Predicate.isNumber(input) || Predicate.isBigInt(input)) {
+    return sameInteger(input, output);
+  }
+
+  if (Predicate.isDate(input)) {
+    return sameInteger(input.getTime(), output);
+  }
+
+  if (ArrayBuffer.isView(input)) {
+    return sameBytes(input, output);
+  }
+
+  // Strings and booleans only read back as themselves.
+  return (
+    (Predicate.isString(input) || Predicate.isBoolean(input)) &&
+    output === input
+  );
+};
+
+// The value must read back unchanged (see `readsBack`); a coercion is an
+// `InvalidParameter`, never a silently different bind.
+const encodeTyped = (value: TypedParameter, index: number) => {
+  const invalid = () =>
+    parameterError(index, "InvalidParameter", String(value.type));
+
+  let vector: Vector;
+
+  try {
+    vector = vectorFromArray([value.value], value.type);
+
+    if (!readsBack(value.type, value.value, vector.get(0))) {
+      throw invalid();
+    }
+  } catch {
+    throw invalid();
+  }
+
+  return vector;
 };
 
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Classifies one compiled bind value; never echoes it.

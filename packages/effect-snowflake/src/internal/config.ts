@@ -28,6 +28,7 @@ export interface ResolvedPoolConfig extends ConnectionSettings {
   readonly maxConnections: number;
   readonly minConnections: number;
   readonly warmUp: boolean;
+  readonly warmUpControlConnection: boolean;
 }
 
 // Snowflake's documented maximum for STATEMENT_TIMEOUT_IN_SECONDS (7 days).
@@ -112,5 +113,6 @@ export const resolvePoolConfig = Effect.fnUntraced(function* resolve(
     statementTimeoutSeconds,
     typeMapping: config.typeMapping,
     warmUp: config.warmUp === true,
+    warmUpControlConnection: config.warmUpControlConnection === true,
   } satisfies ResolvedPoolConfig;
 });

@@ -65,13 +65,24 @@ export interface CancelTarget {
   readonly cancel: NativeCancel | undefined;
   /** `CURRENT_SESSION()` for a server-side `SYSTEM$CANCEL_ALL_QUERIES`. */
   readonly sessionId: string | undefined;
+  /** The call to cancel; once it settles nothing is sent any more. */
+  readonly settled: Deferred.Deferred<undefined>;
 }
 
 export interface Cancellation {
   /** Bound on waiting for an interrupted call to settle. */
   readonly timeout: Duration.Duration;
-  /** Ask for the call to stop; runs in the background, bounded, never fails. */
-  readonly request: (target: CancelTarget) => Effect.Effect<void>;
+  /**
+   * Ask for the call to stop; runs in the background, bounded, never fails.
+   * Returns a latch, or `undefined` when nothing was requested. The latch
+   * completes once no cancel for the target can reach the server any more:
+   * `true` when none was sent or the one sent completed, `false` when one was
+   * sent and did not complete (it may still land, so the session must run
+   * nothing again).
+   */
+  readonly request: (
+    target: CancelTarget
+  ) => Effect.Effect<Deferred.Deferred<boolean> | undefined>;
 }
 
 /** Mutable per-connection state; owned by this module and the connection. */
@@ -85,6 +96,13 @@ export interface ConnectionState {
   closed: boolean;
   /** A call was abandoned: only deferred cleanup may touch the connection. */
   abandoned: boolean;
+  /**
+   * A cancel request for this session that may still reach the server. No
+   * native call starts (and the pool lends nothing) until it ends.
+   */
+  cancelPending: Deferred.Deferred<boolean> | undefined;
+  /** A cancel was sent and never completed: it may still land, so no call runs. */
+  cancelUncertain: boolean;
   /** A stream holds the connection; other statements fail with `connection.busy`. */
   streaming: boolean;
   /** `CURRENT_SESSION()`, once known; digits only. */
@@ -98,7 +116,7 @@ export interface ConnectionState {
   /** Callers waiting on a native promise; woken with `closed` on close. */
   readonly waiters: Set<() => void>;
   /** Cleanups waiting for a call in flight to settle, in order. */
-  readonly deferred: Effect.Effect<void>[];
+  readonly deferred: Cleanup[];
   /** Completes when the running drain of `deferred` finishes. */
   drained: Deferred.Deferred<undefined> | undefined;
 }
@@ -110,6 +128,8 @@ export const initialState = (
   abandoned: false,
   autoCommit: true,
   cancel: undefined,
+  cancelPending: undefined,
+  cancelUncertain: false,
   cancellation,
   classify,
   closed: false,
@@ -138,13 +158,56 @@ const closedError = () => driverError(SnowflakeOperation.Closed, "unknown");
 
 /** `false` once closed, abandoned, or while another call is in flight. */
 const usable = (state: ConnectionState) =>
-  !(state.closed || state.abandoned || state.inFlight !== undefined);
+  !(
+    state.closed ||
+    state.abandoned ||
+    state.cancelUncertain ||
+    state.inFlight !== undefined
+  );
+
+/**
+ * Wait until no cancel for this session can still reach the server, so it
+ * cannot cancel the next statement instead of the interrupted one. Bounded by
+ * the request's own cancel timeout. A cancel that was sent and never
+ * completed may still land: the connection is retired and runs nothing again.
+ */
+export const awaitCancelRequest = (state: ConnectionState) =>
+  Effect.suspend(() => {
+    const pending = state.cancelPending;
+
+    if (pending === undefined) {
+      return Effect.void;
+    }
+
+    return Effect.flatMap(Deferred.await(pending), (completed) =>
+      Effect.sync(() => {
+        if (state.cancelPending === pending) {
+          state.cancelPending = undefined;
+        }
+
+        if (!completed) {
+          state.cancelUncertain = true;
+          retireUnsafe(state);
+        }
+      })
+    );
+  });
 
 interface StartOptions<A> {
   readonly cancellable: boolean;
   readonly cancel: NativeCancel | undefined;
   readonly orphan: Orphan<A> | undefined;
 }
+
+// Marks a native promise handled; consumers that care attach their own
+// handler (and classify the failure).
+const markHandled = async <A>(promise: Promise<A>) => {
+  try {
+    await promise;
+  } catch {
+    // Nobody may be waiting any more; see `start`.
+  }
+};
 
 // The latch settles from the native promise itself (this `finally`), so it
 // reports the call's real end even after the calling fiber has moved on.
@@ -190,7 +253,14 @@ const start = <A>(
     }
   };
 
-  return { call, promise: settle() };
+  const promise = settle();
+
+  // Handled at creation: the caller may stop waiting before it attaches its
+  // own handler (interrupted, or the connection closed), and an unhandled
+  // rejection would crash the process with the raw native message.
+  void markHandled(promise);
+
+  return { call, promise };
 };
 
 // Resumes with the value or the classified failure, or with `closed` when the
@@ -253,10 +323,19 @@ const requestCancel = (state: ConnectionState, call: InFlight) =>
 
     call.cancelRequested = true;
 
-    return state.cancellation.request({
-      cancel: call.cancel ?? state.cancel,
-      sessionId: state.sessionId,
-    });
+    return Effect.flatMap(
+      state.cancellation.request({
+        cancel: call.cancel ?? state.cancel,
+        sessionId: state.sessionId,
+        settled: call.settled,
+      }),
+      (latch) =>
+        Effect.sync(() => {
+          if (latch !== undefined) {
+            state.cancelPending = latch;
+          }
+        })
+    );
   });
 
 // `true` when the call settled within the cancel timeout.
@@ -272,19 +351,18 @@ const awaitBounded = (state: ConnectionState, call: InFlight) => {
 };
 
 // The operation's outcome stands; a failed release retires the connection.
-const runCleanup = (state: ConnectionState, cleanup: Cleanup) =>
-  Effect.suspend(() => {
-    const { promise } = start(state, cleanup.run, {
-      cancel: undefined,
-      cancellable: false,
-      orphan: undefined,
-    });
+// Starts the native release at once: call it only in the synchronous step
+// that found nothing in flight, so two native calls never overlap.
+const startCleanup = (state: ConnectionState, cleanup: Cleanup) => {
+  const { promise } = start(state, cleanup.run, {
+    cancel: undefined,
+    cancellable: false,
+    orphan: undefined,
+  });
 
-    return Effect.tryPromise({
-      catch: (cause) =>
-        classifyError(cause, cleanup.operation, cleanup.options),
-      try: () => promise,
-    });
+  return Effect.tryPromise({
+    catch: (cause) => classifyError(cause, cleanup.operation, cleanup.options),
+    try: () => promise,
   }).pipe(
     Effect.tapError((failure) =>
       Effect.sync(() => retireUnsafe(state)).pipe(
@@ -299,14 +377,15 @@ const runCleanup = (state: ConnectionState, cleanup: Cleanup) =>
     Effect.ignore,
     Effect.uninterruptible
   );
+};
 
-const runLate = (state: ConnectionState, call: InFlight) =>
-  Effect.suspend(() => {
-    const { late } = call;
-    call.late = undefined;
+// Takes the result that arrived for nobody, if any.
+const takeLate = (call: InFlight) => {
+  const { late } = call;
+  call.late = undefined;
 
-    return late === undefined ? Effect.void : runCleanup(state, late);
-  });
+  return late;
+};
 
 type DrainStep =
   | { readonly kind: "wait"; readonly call: InFlight }
@@ -314,15 +393,16 @@ type DrainStep =
   | { readonly kind: "done" };
 
 // One synchronous step, so the drain ends in the same step that finds
-// nothing left to do.
+// nothing left to do, and a release starts in the step that found nothing
+// in flight.
 const nextStep = (state: ConnectionState): DrainStep => {
   if (state.inFlight !== undefined) {
     return { call: state.inFlight, kind: "wait" };
   }
 
-  const job = state.deferred.shift();
+  const cleanup = state.deferred.shift();
 
-  if (job === undefined) {
+  if (cleanup === undefined) {
     const { drained } = state;
     state.drained = undefined;
 
@@ -333,7 +413,7 @@ const nextStep = (state: ConnectionState): DrainStep => {
     return { kind: "done" };
   }
 
-  return { job, kind: "run" };
+  return { job: startCleanup(state, cleanup), kind: "run" };
 };
 
 const drainLoop = (state: ConnectionState) =>
@@ -347,7 +427,13 @@ const drainLoop = (state: ConnectionState) =>
 
       if (step.kind === "wait") {
         yield* Deferred.await(step.call.settled);
-        yield* runLate(state, step.call);
+
+        // Released next, before anything queued behind it.
+        const late = takeLate(step.call);
+
+        if (late !== undefined) {
+          state.deferred.unshift(late);
+        }
       } else {
         yield* step.job;
       }
@@ -365,6 +451,30 @@ const drain = (state: ConnectionState) =>
     state.drained = Deferred.makeUnsafe<undefined>();
 
     return Effect.asVoid(Effect.forkDetach(drainLoop(state)));
+  });
+
+/**
+ * Run a native release now, or after the call in flight settles. Allowed on a
+ * closed connection: releasing handles is what closing does.
+ */
+export const release = (state: ConnectionState, cleanup: Cleanup) =>
+  Effect.uninterruptible(
+    Effect.suspend(() => {
+      if (state.inFlight === undefined && state.drained === undefined) {
+        return startCleanup(state, cleanup);
+      }
+
+      state.deferred.push(cleanup);
+
+      return drain(state);
+    })
+  );
+
+const runLate = (state: ConnectionState, call: InFlight) =>
+  Effect.suspend(() => {
+    const late = takeLate(call);
+
+    return late === undefined ? Effect.void : release(state, late);
   });
 
 const abandon = (state: ConnectionState, call: InFlight) =>
@@ -423,7 +533,9 @@ export interface NativeCallOptions<A> {
  * requests a cancel, and waits at most the cancel timeout for the call to
  * settle; a call still running then is abandoned and the connection retired.
  * Fails with operation `closed`, without a native call, once the connection
- * closed or a call was abandoned.
+ * closed, a call was abandoned, or a cancel sent for it may still land. Waits
+ * first while a cancel for this session is pending (see
+ * {@link awaitCancelRequest}).
  */
 export const callNative = <A>(
   state: ConnectionState,
@@ -432,55 +544,48 @@ export const callNative = <A>(
   options: ClassifyOptions,
   extra: NativeCallOptions<A> = {}
 ): Effect.Effect<A, SqlError> =>
-  Effect.uninterruptibleMask((restore) =>
-    Effect.suspend(() => {
-      if (!usable(state)) {
-        return Effect.fail(closedError());
-      }
+  Effect.andThen(
+    awaitCancelRequest(state),
+    Effect.uninterruptibleMask((restore) =>
+      Effect.suspend(() => {
+        if (!usable(state)) {
+          return Effect.fail(closedError());
+        }
 
-      const { call, promise } = start(state, run, {
-        cancel: extra.cancel,
-        cancellable: true,
-        orphan: extra.orphan,
-      });
+        const { call, promise } = start(state, run, {
+          cancel: extra.cancel,
+          cancellable: true,
+          orphan: extra.orphan,
+        });
 
-      return restore(awaitCall(state, call, promise, operation, options)).pipe(
-        Effect.onInterrupt(() => interrupted(state, call)),
-        Effect.tapError(() => Effect.sync(() => quarantineUnsafe(state)))
-      );
-    })
+        return restore(
+          awaitCall(state, call, promise, operation, options)
+        ).pipe(
+          Effect.onInterrupt(() => interrupted(state, call)),
+          Effect.tapError(() => Effect.sync(() => quarantineUnsafe(state)))
+        );
+      })
+    )
   );
 
-/** Synchronous native calls (`setAutoCommit`). Same guard, classification and quarantine. */
+/** Synchronous native calls (`setAutoCommit`). Same guards, classification and quarantine. */
 export const callNativeSync = <A>(
   state: ConnectionState,
   operation: SnowflakeOperationLabel,
   run: () => A,
   options: ClassifyOptions
 ): Effect.Effect<A, SqlError> =>
-  Effect.suspend(() =>
-    usable(state)
-      ? Effect.try({
-          catch: (cause) => classifyError(cause, operation, options),
-          try: run,
-        })
-      : Effect.fail(closedError())
+  Effect.andThen(
+    awaitCancelRequest(state),
+    Effect.suspend(() =>
+      usable(state)
+        ? Effect.try({
+            catch: (cause) => classifyError(cause, operation, options),
+            try: run,
+          })
+        : Effect.fail(closedError())
+    )
   ).pipe(Effect.tapError(() => Effect.sync(() => quarantineUnsafe(state))));
-
-/**
- * Run a native release now, or after the call in flight settles. Allowed on a
- * closed connection: releasing handles is what closing does.
- */
-export const release = (state: ConnectionState, cleanup: Cleanup) =>
-  Effect.suspend(() => {
-    if (state.inFlight === undefined && state.drained === undefined) {
-      return runCleanup(state, cleanup);
-    }
-
-    state.deferred.push(runCleanup(state, cleanup));
-
-    return drain(state);
-  });
 
 /** Track an open statement or reader so closing the connection releases it. */
 export const register = (state: ConnectionState, cleanup: Cleanup) => {

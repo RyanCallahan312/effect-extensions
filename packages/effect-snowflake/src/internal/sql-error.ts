@@ -19,7 +19,9 @@
  * 5. `fallback`: `connection` while opening, `unknown` elsewhere (as mssql).
  *
  * Retryability comes from the reason class (fixed `isRetryable` getters), so
- * each row picks the class whose retry semantics are true for Snowflake.
+ * each row picks the class whose retry semantics are true for Snowflake. One
+ * rule overrides every row: a failure whose outcome is unknown (a failed
+ * COMMIT) is never retryable (see {@link outcomeUnknown}).
  * Sources for every code are listed in the package's error classification notes.
  */
 import {
@@ -242,6 +244,28 @@ export const classifyError = (
     }),
   });
 };
+
+/**
+ * A failure whose outcome is unknown, such as a failed COMMIT: it may have
+ * taken effect on the server. Whatever the failure classified as (a
+ * `ConnectionError` for IO or SQLSTATE 08, a `StatementTimeoutError` for
+ * 57014, `closed` at shutdown, …), it becomes an `UnknownError`, which is not
+ * retryable, for `operation`: retrying could apply the work twice. The
+ * reason's `cause` is kept as it was (sanitized, with its SQLSTATE, vendor
+ * code and ADBC status, or raw with `exposeRawCause`).
+ * @since 0.4.0
+ */
+export const outcomeUnknown = (
+  error: SqlError,
+  operation: SnowflakeOperationLabel
+) =>
+  new SqlError({
+    reason: new UnknownError({
+      cause: error.reason.cause,
+      message: `Snowflake ${operation} failed`,
+      operation,
+    }),
+  });
 
 /**
  * A failure the driver itself detected (closed client, nested transaction,

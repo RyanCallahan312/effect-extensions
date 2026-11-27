@@ -9,5 +9,6 @@ export default defineConfig({
       thresholds: { branches: 90, functions: 95, lines: 95, statements: 95 },
     },
     include: ["test/**/*.test.ts"],
+    setupFiles: ["test/setup.ts"],
   },
 });

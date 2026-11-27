@@ -8,10 +8,11 @@ import {
   Fiber,
   Layer,
   Schema,
+  Scope,
 } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
-import { ConnectionError, SqlError, UnknownError } from "effect/sql/SqlError";
+import { SqlError, UnknownError } from "effect/sql/SqlError";
 import { assert, describe, expect } from "vitest";
 
 import { SnowflakeOperation } from "../src/operations.ts";
@@ -251,10 +252,14 @@ describe("SnowflakeClient.withTransaction failure handling", () => {
         assert(Exit.isFailure(exit));
         const [error] = fails(exit.cause);
         assert(isSqlError(error));
-        expect(error.reason).toBeInstanceOf(ConnectionError);
+        // An IO failure is a ConnectionError elsewhere; a COMMIT's outcome is
+        // unknown, so it must not invite a retry.
+        expect(error.reason).toBeInstanceOf(UnknownError);
+        expect(error.isRetryable).toBe(false);
         expect(error.reason.operation).toBe(
           SnowflakeOperation.TransactionCommit
         );
+        expect(error.reason.cause).toMatchObject({ code: "IO" });
         expect(dies(exit.cause)).toEqual([]);
         expectSanitized(error);
 
@@ -267,6 +272,113 @@ describe("SnowflakeClient.withTransaction failure handling", () => {
         expect(connectionRanAfter(fake)).toBe(2);
         expect(fake.connections[0]?.closes).toBe(1);
         expect(fake.maxOpen).toBe(1);
+      })
+  );
+
+  it.effect(
+    "reports a COMMIT cancelled server-side as UnknownError, not a retryable timeout",
+    () =>
+      Effect.gen(function* commitCancelled() {
+        const fake = fakeDriver();
+        fake.fail("commit", adbcError({ sqlState: "57014", vendorCode: 604 }));
+
+        const exit = yield* transactThenReuse(fake, (sql) => sql`INSERT 1`);
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason).toBeInstanceOf(UnknownError);
+        expect(error.isRetryable).toBe(false);
+        expect(error.reason.cause).toMatchObject({
+          operation: SnowflakeOperation.TransactionCommit,
+          sqlState: "57014",
+          vendorCode: 604,
+        });
+        expectSanitized(error);
+      })
+  );
+
+  it.effect(
+    "reports a COMMIT ended by client shutdown as UnknownError for transaction.commit",
+    () =>
+      Effect.gen(function* commitShutdown() {
+        const fake = fakeDriver();
+        const gate = fake.hold("commit");
+        const scope = yield* Scope.make();
+
+        const sql = yield* SnowflakeClient.make(options).pipe(
+          Scope.provide(scope),
+          Effect.provide(Layer.merge(fake.layer, Reactivity.layer))
+        );
+
+        const fiber = yield* Effect.forkChild(
+          Effect.exit(sql.withTransaction(sql`INSERT 1`))
+        );
+
+        yield* Effect.promise(() => gate.entered);
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+        const exit = yield* Fiber.join(fiber);
+        gate.release();
+        yield* Fiber.join(closing);
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason).toBeInstanceOf(UnknownError);
+        expect(error.isRetryable).toBe(false);
+        expect(error.reason.operation).toBe(
+          SnowflakeOperation.TransactionCommit
+        );
+        // The cause says why: the connection closed under the COMMIT.
+        expect(error.reason.cause).toMatchObject({
+          operation: SnowflakeOperation.Closed,
+        });
+        expectSanitized(error);
+      })
+  );
+
+  it.effect(
+    "closes a connection retired by a failed COMMIT and rollback when its lease ends, without another lease",
+    () =>
+      Effect.gen(function* closedOnRelease() {
+        const fake = fakeDriver();
+        fake.fail("commit", adbcError({ code: "IO" }));
+        fake.fail("rollback", adbcError({ code: "IO" }));
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* transactOnly() {
+              yield* Effect.exit(sql.withTransaction(sql`INSERT 1`));
+
+              // The session may still hold the transaction and its locks:
+              // closed (logged out) now, not when a later lease draws it.
+              expect(fake.connections[0]?.closes).toBe(1);
+              expect(fake.open).toBe(0);
+            }),
+          { maxConnections: 1 }
+        );
+      })
+  );
+
+  it.effect(
+    "closes a connection whose autocommit could not be restored when its lease ends",
+    () =>
+      Effect.gen(function* autocommitStuck() {
+        const fake = fakeDriver();
+        // The first autocommit call (begin) passes; the restore fails.
+        fake.fail("autocommit", adbcError({ code: "IO" }), 1);
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* transactOnly() {
+              yield* sql.withTransaction(sql`INSERT 1`);
+
+              expect(fake.connections[0]?.closes).toBe(1);
+            }),
+          { maxConnections: 1 }
+        );
       })
   );
 

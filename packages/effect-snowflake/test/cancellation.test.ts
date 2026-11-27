@@ -645,6 +645,477 @@ describe("cancellation on interruption", () => {
   );
 });
 
+/** Lets the event loop turn a few times, so anything runnable has run. */
+const settle = Effect.promise(async () => {
+  let turns = 0;
+
+  await until(() => {
+    turns += 1;
+
+    return turns > 50;
+  });
+});
+
+/** `true` once a call with `key` started; checked without waiting. */
+const startedFlag = (fake: Fake, key: string) => {
+  const flag = { started: false };
+
+  void fake.reached(key).then(() => {
+    flag.started = true;
+  });
+
+  return flag;
+};
+
+describe("cancel requests and connection reuse", () => {
+  it.effect(
+    "sends no cancel once the call settled, even when the control login completes later",
+    () =>
+      Effect.gen(function* lateCancel() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const holds: (() => void)[] = [];
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            // Pool connection 1 (session 1001) is open before the login hold.
+            yield* sql`SELECT warm`;
+
+            const login = fake.hold("connect");
+            holds.push(login.release);
+            const slow = fake.hold("query:SELECT slow");
+            const { interruption } = yield* interruptSlow(sql, slow);
+
+            // The cancel request is logging in to the control connection.
+            yield* Effect.promise(() => fake.reached("connect"));
+            // The interrupted statement returns on its own, in time.
+            slow.release();
+            yield* Fiber.join(interruption);
+
+            // The request stopped waiting for the login when the call
+            // settled: the next statement may run on session 1001 at once.
+            const victimGate = fake.hold("query:SELECT victim");
+            holds.push(victimGate.release);
+            const victim = yield* Effect.forkChild(sql`SELECT victim`);
+            yield* Effect.promise(() => victimGate.entered);
+
+            // The login completes while that statement runs: still no cancel.
+            login.release();
+            yield* Effect.promise(() =>
+              until(() => fake.connections.length === 2)
+            );
+            yield* settle;
+            expect(cancelsOf(fake.connections)).toEqual([]);
+
+            victimGate.release();
+            expect(yield* Fiber.join(victim)).toEqual([{ n: 1 }]);
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                for (const releaseHold of holds) {
+                  releaseHold();
+                }
+              })
+            )
+          )
+        );
+
+        // The call had settled, so the request sent nothing.
+        expect(cancelsOf(fake.connections)).toEqual([]);
+        expect(fake.connections[0]?.sql.slice(-2)).toEqual([
+          "SELECT CURRENT_TRANSACTION()",
+          "SELECT victim",
+        ]);
+        expect(warnings(logs)).toEqual([]);
+      })
+  );
+
+  it.effect(
+    "lends the connection only after a cancel already sent has completed",
+    () =>
+      Effect.gen(function* cancelInFlight() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const cancelGate = fake.hold(`query:${cancelOf(1001)}`);
+        const slow = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            const { interruption } = yield* interruptSlow(sql, slow);
+
+            // The cancel statement is running on the server.
+            yield* Effect.promise(() => cancelGate.entered);
+            slow.release();
+            yield* Fiber.join(interruption);
+
+            const victimStarted = startedFlag(fake, "query:SELECT victim");
+            const victim = yield* Effect.forkChild(sql`SELECT victim`);
+            yield* settle;
+            expect(victimStarted.started).toBe(false);
+
+            cancelGate.release();
+            expect(yield* Fiber.join(victim)).toEqual([{ n: 1 }]);
+          }).pipe(Effect.ensuring(Effect.sync(cancelGate.release)))
+        );
+
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 2, sql: cancelOf(1001) },
+        ]);
+        // Same session, after the cancel completed.
+        expect(fake.connections[0]?.sql.at(-1)).toBe("SELECT victim");
+        expect(fake.connections).toHaveLength(2);
+      })
+  );
+
+  it.effect(
+    "retires the connection when a cancel already sent does not complete within cancelTimeout",
+    () =>
+      Effect.gen(function* cancelUncertain() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const cancelGate = fake.hold(`query:${cancelOf(1001)}`);
+        const slow = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            const { interruption } = yield* interruptSlow(sql, slow);
+
+            yield* Effect.promise(() => cancelGate.entered);
+            slow.release();
+            yield* Fiber.join(interruption);
+
+            const victim = yield* Effect.forkChild(sql`SELECT victim`);
+            yield* settle;
+            yield* TestClock.adjust("5 seconds");
+
+            expect(yield* Fiber.join(victim)).toEqual([{ n: 1 }]);
+          })
+        );
+
+        // The cancel may still land on session 1001, so it was never reused.
+        expect(fake.connections[0]?.sql).not.toContain("SELECT victim");
+        expect(fake.connections[2]?.sql.at(-1)).toBe("SELECT victim");
+        cancelGate.release();
+        yield* Effect.promise(() =>
+          until(() => fake.connections.every((each) => each.closes === 1))
+        );
+      })
+  );
+
+  it.effect(
+    "keeps a control connection whose login outlasts cancelTimeout, and cancels with it next time",
+    () =>
+      Effect.gen(function* slowLogin() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            yield* sql`SELECT warm`;
+
+            // Round 1: the statement returns in time, but the control
+            // connection's login outlasts cancelTimeout.
+            const login = fake.hold("connect");
+            const first = fake.hold("query:SELECT slow");
+            const one = yield* interruptSlow(sql, first);
+            yield* Effect.promise(() => fake.reached("connect"));
+            first.release();
+            yield* Fiber.join(one.interruption);
+            yield* settle;
+            yield* TestClock.adjust("5 seconds");
+            yield* settle;
+            login.release();
+            yield* Effect.promise(() =>
+              until(() => fake.connections.length === 2)
+            );
+            yield* settle;
+
+            // Round 2: the control connection from round 1 sends the cancel.
+            fake.fail("query:SELECT slow", cancelled());
+            const gate = fake.hold("query:SELECT slow");
+            const two = yield* interruptSlow(sql, gate);
+            yield* Effect.promise(() =>
+              until(() => cancelsOf(fake.connections).length === 1)
+            );
+            gate.release();
+            yield* Fiber.join(two.interruption);
+          })
+        );
+
+        // One pooled connection and one control connection, never discarded.
+        expect(fake.connections).toHaveLength(2);
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 2, sql: cancelOf(1001) },
+        ]);
+        expect(fake.connections[1]?.closes).toBe(1);
+        expect(warnings(logs)).toEqual([]);
+      })
+  );
+
+  it.effect(
+    "skips a cancel whose call settled while the cancel statement was being prepared",
+    () =>
+      Effect.gen(function* settledBeforeSend() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const slow = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            yield* sql`SELECT warm`;
+
+            const fiber = yield* Effect.forkChild(sql`SELECT slow`);
+            yield* Effect.promise(() => slow.entered);
+
+            // The next `setSqlQuery` is the control connection's.
+            const prepare = fake.hold("sql");
+
+            const interruption = yield* Effect.forkChild(
+              Fiber.interrupt(fiber)
+            );
+
+            yield* Effect.promise(() => prepare.entered);
+
+            slow.release();
+            yield* Fiber.join(interruption);
+            prepare.release();
+            yield* Effect.promise(() =>
+              until(() => (fake.connections[1]?.statementCloses ?? 0) === 1)
+            );
+            yield* sql`SELECT next`;
+          })
+        );
+
+        // Checked when it would be sent: nothing reached the server.
+        expect(cancelsOf(fake.connections)).toEqual([]);
+        expect(fake.events).not.toContain("2:query");
+        expect(fake.connections[0]?.sql.at(-1)).toBe("SELECT next");
+        expect(warnings(logs)).toEqual([]);
+      })
+  );
+
+  it.effect("shares one slow control login between concurrent cancels", () =>
+    Effect.gen(function* sharedLogin() {
+      const fake = fakeDriver();
+      const logs = captureLogs();
+      fake.fail("query:SELECT slow", cancelled());
+      fake.fail("query:SELECT slow", cancelled());
+
+      yield* run(
+        fake,
+        logs,
+        Effect.gen(function* body() {
+          const sql = yield* client;
+          // Two pooled connections (sessions 1001 and 1002), both idle.
+          yield* Effect.promise(() =>
+            until(() => fake.connections.length === 2)
+          );
+          yield* settle;
+
+          const login = fake.hold("connect");
+          const slow = fake.hold("query:SELECT slow");
+          const first = yield* Effect.forkChild(sql`SELECT slow`);
+          const second = yield* Effect.forkChild(sql`SELECT slow`);
+
+          // Both in `executeQuery` (each connection's second query).
+          const querying = (id: number) =>
+            fake.events.filter((event) => event === `${id}:query`).length === 2;
+
+          yield* Effect.promise(() => until(() => querying(1) && querying(2)));
+
+          const interruptions = yield* Effect.forkChild(
+            Effect.all([Fiber.interrupt(first), Fiber.interrupt(second)], {
+              concurrency: "unbounded",
+            })
+          );
+
+          yield* Effect.promise(() => fake.reached("connect"));
+          yield* settle;
+          login.release();
+          yield* Effect.promise(() =>
+            until(() => cancelsOf(fake.connections).length === 2)
+          );
+          slow.release();
+          yield* Fiber.join(interruptions);
+        }),
+        { maxConnections: 2, minConnections: 2 }
+      );
+
+      // One login served both requests.
+      expect(fake.connections).toHaveLength(3);
+      expect(
+        cancelsOf(fake.connections)
+          .map((each) => each.sql)
+          .toSorted()
+      ).toEqual([cancelOf(1001), cancelOf(1002)]);
+      expect(
+        new Set(cancelsOf(fake.connections).map((each) => each.connection))
+      ).toEqual(new Set([3]));
+    })
+  );
+
+  it.effect(
+    "opens the control connection at start with warmUpControlConnection",
+    () =>
+      Effect.gen(function* warmControl() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        fake.fail("query:SELECT slow", cancelled());
+        const gate = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            // Opened in the background, before any statement or cancel.
+            yield* Effect.promise(() =>
+              until(() => fake.connections.length === 1)
+            );
+            expect(fake.connections[0]?.sql).toEqual([]);
+
+            const { interruption } = yield* interruptSlow(sql, gate);
+            yield* Effect.promise(() =>
+              fake.reached(`query:${cancelOf(1002)}`)
+            );
+            gate.release();
+            yield* Fiber.join(interruption);
+          }),
+          { warmUpControlConnection: true }
+        );
+
+        // Control first, then the pooled connection (session 1002).
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 1, sql: cancelOf(1002) },
+        ]);
+        expect(fake.connections).toHaveLength(2);
+        expect(warnings(logs)).toEqual([]);
+      })
+  );
+
+  it.effect(
+    "logs a failed control connection warm-up and opens it on the next cancel",
+    () =>
+      Effect.gen(function* warmControlFails() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        fake.fail("connect", adbcError({ code: "IO" }));
+        fake.fail("query:SELECT slow", cancelled());
+        const gate = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            yield* Effect.promise(() =>
+              until(() => warnings(logs).length === 1)
+            );
+
+            const { interruption } = yield* interruptSlow(sql, gate);
+            yield* Effect.promise(() =>
+              until(() => cancelsOf(fake.connections).length === 1)
+            );
+            gate.release();
+            yield* Fiber.join(interruption);
+          }),
+          { warmUpControlConnection: true }
+        );
+
+        const [warning] = warnings(logs);
+
+        expect(warning?.message[0]).toBe(
+          "Snowflake control connection warm-up failed; opening it on the next cancel"
+        );
+        expect(
+          warning === undefined
+            ? undefined
+            : sqlError(warning)?.reason.operation
+        ).toBe(SnowflakeOperation.StatementCancel);
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 2, sql: cancelOf(1001) },
+        ]);
+        expectQuiet(logs.lines);
+      })
+  );
+
+  it.effect(
+    "closes a control connection still logging in when the client closes",
+    () =>
+      Effect.gen(function* closeWhileOpening() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const login = fake.hold("connect");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.promise(() => fake.reached("connect")),
+          { warmUpControlConnection: true }
+        );
+
+        // Shutdown did not wait for the login; the late connection is closed.
+        expect(fake.databaseCloses).toBe(1);
+        login.release();
+        yield* Effect.promise(() =>
+          until(() => fake.connections[0]?.closes === 1)
+        );
+        expect(fake.connections[0]?.sql).toEqual([]);
+      })
+  );
+
+  it.effect(
+    "waits for an interrupted statement with an infinite cancelTimeout",
+    () =>
+      Effect.gen(function* infiniteWait() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const gate = fake.hold("query:SELECT slow");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            const { interruption } = yield* interruptSlow(sql, gate);
+            yield* Effect.promise(() =>
+              fake.reached(`query:${cancelOf(1001)}`)
+            );
+            // Far past the default 5 seconds, short of connectionTTL.
+            yield* TestClock.adjust("30 minutes");
+            expect(interruption.pollUnsafe()).toBeUndefined();
+
+            gate.release();
+            yield* Fiber.join(interruption);
+            // Settled: revalidated and reused, not retired.
+            expect(yield* sql`SELECT 1`).toEqual([{ n: 1 }]);
+          }),
+          { cancelTimeout: "Infinity" }
+        );
+
+        expect(fake.connections[0]?.sql.slice(-2)).toEqual([
+          "SELECT CURRENT_TRANSACTION()",
+          "SELECT 1",
+        ]);
+      })
+  );
+});
+
 const openClient = (
   fake: Fake,
   logs: ReturnType<typeof captureLogs>,

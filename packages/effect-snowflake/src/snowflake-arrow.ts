@@ -33,7 +33,10 @@ export interface ArrowClient {
     parameters?: Table
   ) => Effect.Effect<number, SqlError>;
   /**
-   * Pull record batches lazily. The stream holds its connection until it ends
+   * Record batches, one per pull. The ADBC Node driver downloads the whole
+   * result before the first batch is available (memory proportional to the
+   * result, no back-pressure on the download); only the batches' delivery is
+   * incremental. The stream holds its connection until it ends
    * or is closed; abandoning it early costs a revalidation round trip before
    * the connection is lent again. Inside one transaction, other statements fail
    * with operation `connection.busy` while the stream is open.
