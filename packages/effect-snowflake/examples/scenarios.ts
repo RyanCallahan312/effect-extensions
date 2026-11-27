@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { SnowflakeArrow } from "@rc312/effect-snowflake";
 import { tableFromArrays } from "apache-arrow";
 import { Data, Effect, flow, pipe, Schema, Stream } from "effect";
@@ -53,21 +55,30 @@ export const streamExample = Effect.fn("Snowflake.Example.stream")(
 class RollbackExample extends Data.TaggedError("RollbackExample") {}
 
 /**
+ * A table name unique to one run, so concurrent or earlier runs never share,
+ * replace or drop each other's table. Upper case, so the quoted name is the
+ * same object as an unquoted one.
+ */
+export const exampleTableName = () =>
+  `EFFECT_SNOWFLAKE_EXAMPLE_${randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase()}`;
+
+/**
  * Commit a multi-row insert (with a nested transaction that fails and is
  * caught), roll another insert back, and drop the table. The table
  * is created before either transaction because Snowflake DDL commits
  * implicitly, and it is transient rather than temporary because temporary
  * tables belong to one session, while pooled statements can run on different
- * connections.
+ * connections. Its name is new for each run, it is created without
+ * `or replace` (an existing table fails the run instead), and only a table
+ * this run created is dropped.
  */
 export const transactionExample = Effect.fn("Snowflake.Example.transaction")(
   function* transactions() {
     const sql = yield* SqlClient.SqlClient;
-    // An upper-case quoted name is the same object as an unquoted one.
-    const table = sql("EFFECT_SNOWFLAKE_EXAMPLE");
+    const table = sql(exampleTableName());
 
     return yield* Effect.acquireUseRelease(
-      sql`create or replace transient table ${table} (ID number(38, 0))`,
+      sql`create transient table ${table} (ID number(38, 0))`,
       () =>
         Effect.gen(function* commitAndRollback() {
           // Snowflake has no savepoints: a nested transaction fails without
@@ -97,7 +108,7 @@ export const transactionExample = Effect.fn("Snowflake.Example.transaction")(
           return { ids, nested: nested.reason.operation };
         }),
       // A failed drop must remain visible even when the transaction failed.
-      () => sql`drop table if exists ${table}`.pipe(Effect.orDie)
+      () => sql`drop table ${table}`.pipe(Effect.orDie)
     );
   }
 );

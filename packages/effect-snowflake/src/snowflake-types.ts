@@ -44,12 +44,14 @@
  */
 import {
   Binary,
+  BinaryView,
   Bool,
   DataType,
   DateUnit,
   Field,
   Float64,
   Int64,
+  makeData,
   makeVector,
   Precision,
   Table,
@@ -60,7 +62,12 @@ import {
   Vector,
   vectorFromArray,
 } from "apache-arrow";
-import type { Data, RecordBatch, Schema as ArrowSchema } from "apache-arrow";
+import type {
+  Data,
+  RecordBatch,
+  Schema as ArrowSchema,
+  Timestamp,
+} from "apache-arrow";
 import { Predicate, Result, Schema } from "effect";
 
 /**
@@ -264,9 +271,15 @@ export interface TypedParameter<T extends DataType = DataType> {
  * integers in the type's range (`bigint` for 64-bit), numbers (not strings)
  * for numeric types, strings for text, booleans for `Bool`, `Uint8Array` of
  * the exact width for binary, and epoch milliseconds or a `Date` for dates and
- * timestamps (a `DateDay` value must be midnight UTC). Half and single
- * precision floats may round but not overflow. Lists and structs are checked
- * item by item; `Map` and `Union` values cannot be checked and are rejected.
+ * timestamps (a `DateDay` value must be midnight UTC). A top-level timestamp
+ * is stored as the exact count of its unit (Arrow's builder multiplies a
+ * millisecond float and can be off by tens of nanoseconds): whole
+ * milliseconds always convert, seconds need whole seconds, and a fraction of
+ * a millisecond is accepted only below 2^53 units. Inside lists and structs,
+ * microsecond and nanosecond timestamps are accepted only below 2^53 units.
+ * Half and single precision floats may round but not overflow. Lists and
+ * structs are checked item by item; `Map` and `Union` values cannot be
+ * checked and are rejected.
  * @since 0.4.0
  */
 export const param = <T extends DataType>(
@@ -439,7 +452,9 @@ const formatTimestamp = (
   return `${formatDays(days)}T${formatClock(seconds - days * 86_400, TimeUnit.SECOND)}${formatFraction(Number(fraction), unit)}${utc ? "Z" : ""}`;
 };
 
-const textDecoder = new TextDecoder();
+// Cells are length-delimited, so a leading U+FEFF is data, not a byte order
+// mark (Arrow's own getters strip it).
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 const formatUuid = (bytes: Uint8Array): string => {
   let hex = "";
@@ -589,8 +604,13 @@ const planBytes = (field: Field): ColumnDecoder | undefined => {
     });
   }
 
+  // Read as BinaryView (same layout), so the bytes go through `textDecoder`.
   if (DataType.isUtf8View(type)) {
-    return viaArrowGet;
+    return withNulls((data) => {
+      const vector = makeVector(data.clone(new BinaryView()));
+
+      return (index) => textDecoder.decode(vector.get(index) ?? undefined);
+    });
   }
 
   if (DataType.isBinaryView(type)) {
@@ -1167,6 +1187,66 @@ const readsBackStruct = (
   );
 
 /**
+ * A timestamp bind value (epoch milliseconds, or a `Date`) as an exact count
+ * of `unit`, or `undefined` when it is not a whole number of units within
+ * int64. A fraction of a millisecond is exact only while the count is a safe
+ * integer that maps back to the same float.
+ */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- A typed bind value as given; never echoed.
+const timestampUnits = (unit: TimeUnit, input: unknown): bigint | undefined => {
+  const milliseconds = Predicate.isDate(input) ? input.getTime() : input;
+
+  if (!(Predicate.isNumber(milliseconds) && Number.isFinite(milliseconds))) {
+    return;
+  }
+
+  let units: bigint | undefined;
+
+  if (Number.isInteger(milliseconds)) {
+    const exact = BigInt(milliseconds);
+
+    if (unit !== TimeUnit.SECOND) {
+      units = exact * 1000n ** BigInt(unit - TimeUnit.MILLISECOND);
+    } else if (exact % 1000n === 0n) {
+      units = exact / 1000n;
+    }
+  } else if (unit > TimeUnit.MILLISECOND) {
+    const scale = 1000 ** (unit - TimeUnit.MILLISECOND);
+    const count = milliseconds * scale;
+
+    if (Number.isSafeInteger(count) && count / scale === milliseconds) {
+      units = BigInt(count);
+    }
+  }
+
+  return units !== undefined && units >= INT64_MIN && units <= INT64_MAX
+    ? units
+    : undefined;
+};
+
+// Arrow 21 stores a timestamp as `BigInt(milliseconds * unitsPerMillisecond)`
+// (a float product, so off by up to 64 ns for a modern instant in
+// nanoseconds) and reads it back as a millisecond float, which hides the
+// error. Exact only while the count stays a safe integer. Top-level
+// parameters are built exactly instead (see `encodeTyped`).
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+const sameTimestamp = (type: Timestamp, input: unknown, output: unknown) => {
+  const units = timestampUnits(type.unit, input);
+
+  return (
+    units !== undefined &&
+    Number.isSafeInteger(Number(units)) &&
+    output === (Predicate.isDate(input) ? input.getTime() : input)
+  );
+};
+
+// Arrow's text getter decodes with a TextDecoder that drops a leading U+FEFF;
+// its builder (TextEncoder) stored it.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compares a bind value with what Arrow built; never echoes either.
+const sameText = (input: string, output: unknown) =>
+  output === input || (input.startsWith("\uFEFF") && output === input.slice(1));
+
+/**
  * `true` when `output`, the value Arrow's builder stored for `input`, is the
  * same value: Arrow wraps out-of-range integers, truncates fractions, parses
  * strings into numbers, stringifies numbers, and pads or cuts fixed-size
@@ -1208,6 +1288,10 @@ const readsBack: ReadsBack = (type, input, output) => {
     return false;
   }
 
+  if (DataType.isTimestamp(type)) {
+    return sameTimestamp(type, input, output);
+  }
+
   if (Predicate.isNumber(input) || Predicate.isBigInt(input)) {
     return sameInteger(input, output);
   }
@@ -1220,11 +1304,12 @@ const readsBack: ReadsBack = (type, input, output) => {
     return sameBytes(input, output);
   }
 
-  // Strings and booleans only read back as themselves.
-  return (
-    (Predicate.isString(input) || Predicate.isBoolean(input)) &&
-    output === input
-  );
+  if (Predicate.isString(input)) {
+    return sameText(input, output);
+  }
+
+  // Booleans only read back as themselves.
+  return Predicate.isBoolean(input) && output === input;
 };
 
 // The value must read back unchanged (see `readsBack`); a coercion is an
@@ -1232,6 +1317,25 @@ const readsBack: ReadsBack = (type, input, output) => {
 const encodeTyped = (value: TypedParameter, index: number) => {
   const invalid = () =>
     parameterError(index, "InvalidParameter", String(value.type));
+
+  const { type } = value;
+
+  // Built from the exact count of units, not through Arrow's float product.
+  if (
+    DataType.isTimestamp(type) &&
+    value.value !== null &&
+    value.value !== undefined
+  ) {
+    const units = timestampUnits(type.unit, value.value);
+
+    if (units === undefined) {
+      throw invalid();
+    }
+
+    return makeVector(
+      makeData({ data: BigInt64Array.of(units), length: 1, type })
+    );
+  }
 
   let vector: Vector;
 

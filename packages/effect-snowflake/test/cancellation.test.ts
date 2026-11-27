@@ -13,7 +13,7 @@ import {
 import * as Reactivity from "effect/reactivity/Reactivity";
 import { SqlError, StatementTimeoutError } from "effect/sql/SqlError";
 import { TestClock } from "effect/testing";
-import { describe, expect } from "vitest";
+import { assert, describe, expect } from "vitest";
 
 import { SnowflakeClient, SnowflakeOperation } from "../src/index.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
@@ -1330,5 +1330,205 @@ describe("cancelTimeout config", () => {
         )
       ).toEqual([{ n: 1 }]);
     })
+  );
+});
+
+const dieReasons = (cause: Cause.Cause<unknown>) =>
+  cause.reasons.filter(Cause.isDieReason);
+
+/** Native events on connection `id` from index `from` on. */
+const eventsOf = (fake: Fake, id: number, from = 0) =>
+  fake.events.slice(from).filter((event) => event.startsWith(`${id}:`));
+
+describe("seam cancels, abandoned transactions and shutdown order", () => {
+  it.effect(
+    "closes no statement, reader or connection while a seam cancel still uses them",
+    () =>
+      Effect.gen(function* seamOwnsHandles() {
+        const fake = fakeDriver({ seamCancel: "statement" });
+        const logs = captureLogs();
+        const gate = fake.hold("query:SELECT slow");
+        const cancel = fake.hold("cancel");
+
+        yield* run(
+          fake,
+          logs,
+          Effect.gen(function* body() {
+            const sql = yield* client;
+            const { fiber, interruption } = yield* interruptSlow(sql, gate);
+            yield* Effect.promise(() => cancel.entered);
+            const mark = fake.events.length;
+
+            // The statement settles in time; the caller returns at once.
+            gate.release();
+            yield* Fiber.join(interruption);
+            expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
+            expect(eventsOf(fake, 1, mark)).toEqual([]);
+
+            // The cancel outlives its bound: the session is retired and
+            // replaced, but its native close still waits for the cancel.
+            yield* TestClock.adjust("5 seconds");
+            expect(yield* sql`SELECT 1`).toEqual([{ n: 1 }]);
+            expect(fake.connections[1]?.sql).toContain("SELECT 1");
+            expect(eventsOf(fake, 1, mark)).toEqual([]);
+            expect(fake.connections[0]?.closes).toBe(0);
+          }).pipe(
+            // Fail fast instead of waiting on the held cancel at shutdown.
+            Effect.onError(() => Effect.sync(() => cancel.release()))
+          )
+        );
+
+        // Shutdown did not wait for it either.
+        expect(fake.connections[0]?.closes).toBe(0);
+        const settledAt = fake.events.length;
+        cancel.release();
+        yield* Effect.promise(() =>
+          until(() => fake.connections[0]?.closes === 1)
+        );
+
+        const after = fake.events.slice(settledAt);
+        expect(after.indexOf("1:cancel")).toBe(0);
+        expect(
+          after.filter((event) =>
+            /^1:(?:reader|statement|connection)\./u.test(event)
+          )
+        ).toEqual([
+          "1:reader.close",
+          "1:statement.close",
+          "1:connection.close",
+        ]);
+      })
+  );
+
+  for (const outcome of ["rejects", "outlives cancelTimeout"] as const) {
+    it.effect(
+      `abandons an interrupted transaction whose statement settled but whose cancel ${outcome}`,
+      () =>
+        Effect.gen(function* settledCancelFailed() {
+          const fake = fakeDriver({ seamCancel: "statement" });
+          const logs = captureLogs();
+          const gate = fake.hold("query:SELECT slow");
+
+          const cancel =
+            outcome === "rejects" ? undefined : fake.hold("cancel");
+
+          if (outcome === "rejects") {
+            fake.fail("cancel", adbcError({ code: "IO" }));
+          }
+
+          yield* run(
+            fake,
+            logs,
+            Effect.gen(function* body() {
+              const sql = yield* client;
+
+              const fiber = yield* Effect.forkChild(
+                sql.withTransaction(sql`SELECT slow`)
+              );
+
+              yield* Effect.promise(() => gate.entered);
+
+              const interruption = yield* Effect.forkChild(
+                Fiber.interrupt(fiber)
+              );
+
+              yield* Effect.promise(() => fake.reached("cancel"));
+              gate.release();
+
+              if (outcome === "rejects") {
+                yield* Effect.promise(() =>
+                  until(() => warnings(logs).length === 1)
+                );
+              } else {
+                yield* Effect.promise(() =>
+                  until(() => fake.events.includes("1:next"))
+                );
+                yield* TestClock.adjust("5 seconds");
+              }
+
+              yield* Fiber.join(interruption);
+              const exit = yield* Fiber.await(fiber);
+
+              assert(Exit.isFailure(exit));
+              expect(Exit.hasInterrupts(exit)).toBe(true);
+              expect(dieReasons(exit.cause)).toEqual([]);
+
+              // Replaced: the next statement runs on a new session.
+              yield* sql`SELECT after`;
+            })
+          );
+
+          cancel?.release();
+
+          expect(fake.events).not.toContain("1:rollback");
+          expect(fake.connections[0]?.sql).not.toContain("SELECT after");
+          expect(
+            fake.connections.find((each) => each.sql.includes("SELECT after"))
+              ?.id
+          ).toBe(2);
+          expectQuiet(logs.lines);
+        })
+    );
+  }
+
+  it.effect(
+    "cancels and closes sessions before the database under a parallel caller scope",
+    () =>
+      Effect.gen(function* parallelScope() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const gate = fake.hold("query:SELECT slow");
+        const scope = yield* Scope.make("parallel");
+
+        const sql = yield* SnowflakeClient.make({
+          ...options,
+          maxConnections: 1,
+        }).pipe(
+          Scope.provide(scope),
+          Effect.provide(
+            Layer.mergeAll(
+              fake.layer,
+              Reactivity.layer,
+              logs.layer,
+              roomyThreadpool
+            )
+          )
+        );
+
+        const statement = yield* Effect.forkChild(
+          Effect.exit(sql`SELECT slow`)
+        );
+
+        yield* Effect.promise(() => gate.entered);
+
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+
+        // Shutdown cancels the statement before anything else closes.
+        yield* Effect.promise(() =>
+          until(
+            () =>
+              cancelsOf(fake.connections).length > 0 || fake.databaseCloses > 0
+          )
+        );
+        gate.release();
+        yield* Fiber.join(closing);
+        yield* Fiber.join(statement);
+
+        const order = (event: string) => fake.events.indexOf(event);
+
+        expect(fake.databaseCloses).toBe(1);
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 2, sql: cancelOf(1001) },
+        ]);
+        expect(order("1:connection.close")).toBeGreaterThan(-1);
+        expect(order("2:connection.close")).toBeGreaterThan(-1);
+        expect(order("1:connection.close")).toBeLessThan(
+          order("database.close")
+        );
+        expect(order("2:connection.close")).toBeLessThan(
+          order("database.close")
+        );
+        expect(order("2:query")).toBeLessThan(order("database.close"));
+      })
   );
 });

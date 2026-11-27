@@ -175,6 +175,7 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   const gates = new Map<string, PromiseWithResolvers<boolean>>();
   const entered = new Map<string, PromiseWithResolvers<boolean>>();
   const results = new Map<string, Table>();
+  const patterns: (readonly [RegExp, Table])[] = [];
   const mismatched = new Set<string>();
   const bound: Table[] = [];
   const events: string[] = [];
@@ -271,7 +272,8 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   };
 
   const respond = (connection: FakeConnection, sql: string) => {
-    const scripted = results.get(sql);
+    const scripted =
+      results.get(sql) ?? patterns.find(([pattern]) => pattern.test(sql))?.[1];
 
     if (scripted !== undefined) {
       return scripted;
@@ -467,6 +469,10 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     /** Options passed to `AdbcDriver.open`, one per opened database. */
     inputs,
     layer,
+    /** Answer every statement whose text matches `pattern` with `table`. */
+    match: (pattern: RegExp, table: Table) => {
+      patterns.push([pattern, table]);
+    },
     get maxOpen() {
       return maxOpen;
     },

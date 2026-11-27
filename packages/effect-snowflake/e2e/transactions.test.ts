@@ -20,7 +20,27 @@ import {
 // One connection, so reuse (or replacement) shows in CURRENT_SESSION().
 const runtime = liveRuntime({ maxConnections: 1 });
 
-after(() => runtime.dispose());
+// A separate client: another Snowflake session, which sees only committed rows.
+const observer = liveRuntime({ maxConnections: 1 });
+
+after(async () => {
+  await runtime.dispose();
+  await observer.dispose();
+});
+
+/**
+ * The session's AUTOCOMMIT parameter. `SHOW PARAMETERS LIKE '<pattern>' IN
+ * SESSION` lists the session's parameters with columns `key`, `value`,
+ * `default`, `level`, `description` and `type` (Snowflake docs, SHOW
+ * PARAMETERS); `value` is the text `true` or `false` for a boolean.
+ */
+const sessionAutoCommit = withSql((sql) =>
+  sql<{
+    readonly value: string;
+  }>`show parameters like 'AUTOCOMMIT' in session`.pipe(
+    Effect.map(([row]) => row?.value)
+  )
+);
 
 class Abort extends Data.TaggedError("Abort") {}
 
@@ -53,16 +73,43 @@ describe("live: transactions", { concurrency: false }, () => {
 
           const reused = yield* currentSession;
           const ids = yield* idsOf(table);
-          // NULL: autocommit is back on, no transaction left open.
+          // NULL: no transaction left open (a SELECT alone does not open
+          // one even with AUTOCOMMIT off, so this does not prove it is on).
           const idle = yield* currentTransaction;
+          const autoCommit = yield* sessionAutoCommit;
 
-          return { after: reused, before, idle, ids, inside: inside[2] };
+          // A write outside withTransaction on the same session must be
+          // committed by itself: another session sees it at once. With
+          // AUTOCOMMIT left off it would sit in an open transaction.
+          yield* insert(table, 3);
+          const writer = yield* currentSession;
+
+          const observed = yield* Effect.promise(() =>
+            observer.runPromise(
+              Effect.all({ ids: idsOf(table), session: currentSession })
+            )
+          );
+
+          return {
+            after: reused,
+            autoCommit,
+            before,
+            idle,
+            ids,
+            inside: inside[2],
+            observed,
+            writer,
+          };
         })
       );
 
       assert.deepEqual(result.ids, ["1", "2"]);
       assert.equal(result.after, result.before);
       assert.equal(result.idle, null);
+      assert.equal(result.autoCommit, "true");
+      assert.equal(result.writer, result.before);
+      assert.notEqual(result.observed.session, result.before);
+      assert.deepEqual(result.observed.ids, ["1", "2", "3"]);
       // CURRENT_TRANSACTION() inside a transaction: a decimal id as text.
       assert.match(String(result.inside), /^[0-9]+$/u);
     }

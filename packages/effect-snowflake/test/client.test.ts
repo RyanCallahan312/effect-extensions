@@ -1,6 +1,12 @@
 import { AdbcError } from "@apache-arrow/adbc-driver-manager/dist/error.js";
 import { it } from "@effect/vitest";
-import { Table, tableFromArrays } from "apache-arrow";
+import {
+  Int32,
+  IntervalDayTime,
+  Table,
+  tableFromArrays,
+  vectorFromArray,
+} from "apache-arrow";
 import {
   Config,
   ConfigProvider,
@@ -249,6 +255,71 @@ describe("SnowflakeClient", () => {
         expect(error.reason.operation).toBe(SnowflakeOperation.StatementBind);
         expectSanitized(error);
       })
+  );
+
+  it.effect(
+    "keeps the parameter position and value kind of a bind failure on the cause",
+    () =>
+      Effect.gen(function* bindDiagnostics() {
+        const fake = fakeDriver();
+
+        const [unsupported, invalid] = yield* withClient(fake, (sql) =>
+          Effect.all([
+            Effect.flip(sql`SELECT ${secretBind}, ${[secretBind]}`),
+            Effect.flip(
+              sql`SELECT ${secretBind}, ${sql.param(new Int32(), 2 ** 40)}`
+            ),
+          ])
+        );
+
+        expect(unsupported.reason.cause).toMatchObject({
+          mappingReason: "UnsupportedParameter",
+          operation: SnowflakeOperation.StatementBind,
+          parameterIndex: 1,
+          valueKind: "array",
+        });
+        expect(invalid.reason.cause).toMatchObject({
+          mappingReason: "InvalidParameter",
+          parameterIndex: 1,
+          valueKind: "typed",
+        });
+
+        for (const error of [unsupported, invalid]) {
+          expect(error.reason).toBeInstanceOf(UnknownError);
+          expectSanitized(error);
+          expect(JSON.stringify(error)).not.toContain(String(2 ** 40));
+          // No Arrow type text either.
+          expect(JSON.stringify(error)).not.toContain("Int32");
+        }
+      })
+  );
+
+  it.effect("keeps the column position of a decode failure on the cause", () =>
+    Effect.gen(function* decodeDiagnostics() {
+      const fake = fakeDriver();
+      fake.results.set(
+        "SELECT interval",
+        new Table({
+          n: vectorFromArray([1], new Int32()),
+          span: vectorFromArray(
+            [new Int32Array([1, 2])],
+            new IntervalDayTime()
+          ),
+        })
+      );
+
+      const error = yield* withClient(fake, (sql) =>
+        Effect.flip(sql`SELECT interval`)
+      );
+
+      expect(error.reason.cause).toMatchObject({
+        columnIndex: 1,
+        mappingReason: "UnsupportedArrowType",
+        operation: SnowflakeOperation.QueryRead,
+      });
+      expect(JSON.stringify(error)).not.toContain("Interval");
+      expectSanitized(error);
+    })
   );
 
   it.effect(

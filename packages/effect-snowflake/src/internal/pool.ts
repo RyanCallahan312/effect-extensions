@@ -98,8 +98,13 @@ const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
  *    and the control connection closes; then the database.
  *
  * Total: about two `cancelTimeout`s plus the native close calls.
+ *
+ * The order holds whatever the caller's scope does with its finalizers: the
+ * pool owns a private sequential child scope, closed as one finalizer of the
+ * caller's (a `parallel` caller scope would otherwise close the database
+ * while sessions still use it).
  */
-export const make = Effect.fnUntraced(function* makePool(
+const makeOwned = Effect.fnUntraced(function* makePool(
   options: SnowflakeClientConfig
 ): Effect.fn.Return<SnowflakePool, SqlError, Scope.Scope | AdbcDriver> {
   const config = yield* resolvePoolConfig(options);
@@ -204,13 +209,24 @@ export const make = Effect.fnUntraced(function* makePool(
     });
 
   // Retirement can race with the pool lending the item, so the state is
-  // checked on every lease (as mssql's `ended` latch).
-  const leaseOnce = Effect.gen(function* leaseOnce() {
-    const connection = yield* Pool.get(pool);
-    const reusable = yield* connection.revalidate;
+  // checked on every lease (as mssql's `ended` latch). The item is recorded
+  // as soon as the pool grants it, so a revalidation that retires it and is
+  // then cut short (acquire timeout) still invalidates it when the attempt's
+  // scope closes.
+  const leaseOnce = (leased: Leased) =>
+    Effect.gen(function* leaseAndRevalidate() {
+      const connection = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.tap(restore(Pool.get(pool)), (granted) =>
+          Effect.sync(() => {
+            leased.current = granted;
+          })
+        )
+      );
 
-    return { connection, reusable };
-  });
+      const reusable = yield* connection.revalidate;
+
+      return { connection, reusable };
+    });
 
   // Enough to pass every connection the pool can hold, twice; the acquire
   // timeout bounds the loop in time as well.
@@ -232,13 +248,8 @@ export const make = Effect.fnUntraced(function* makePool(
       // Registered first, so it runs after the pool took the connection back.
       yield* Scope.addFinalizer(scope, invalidateIfRetired(leased));
 
-      const { connection, reusable } = yield* leaseOnce.pipe(
+      const { connection, reusable } = yield* leaseOnce(leased).pipe(
         Scope.provide(scope),
-        Effect.tap(({ connection: value }) =>
-          Effect.sync(() => {
-            leased.current = value;
-          })
-        ),
         Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
       );
 
@@ -304,3 +315,16 @@ export const make = Effect.fnUntraced(function* makePool(
     stats: Pool.stats(pool),
   } satisfies SnowflakePool;
 });
+
+/**
+ * Open the native database and make the pool, in a private sequential scope
+ * forked from the caller's (see {@link makeOwned} for the shutdown order).
+ */
+export const make = (
+  options: SnowflakeClientConfig
+): Effect.Effect<SnowflakePool, SqlError, Scope.Scope | AdbcDriver> =>
+  Effect.gen(function* makeInOwnScope() {
+    const owned = yield* Scope.fork(yield* Effect.scope, "sequential");
+
+    return yield* Scope.provide(makeOwned(options), owned);
+  });
