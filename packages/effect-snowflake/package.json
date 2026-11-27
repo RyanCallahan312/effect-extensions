@@ -33,7 +33,8 @@
   "scripts": {
     "build": "tsc -b tsconfig.json",
     "dev": "tsc -b tsconfig.json --watch",
-    "typecheck": "bun run build && tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.examples.json --noEmit",
+    "typecheck": "bun run build && tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.examples.json --noEmit && bun run typecheck:readme",
+    "typecheck:readme": "node scripts/readme-snippets.mjs && tsc -p tsconfig.readme.json",
     "test": "bun run build && vitest run && bun run test:cli",
     "prepack": "bun run build",
     "test:coverage": "bun run build && vitest run --coverage",
@@ -43,7 +44,7 @@
     "example:transaction": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/transaction.js",
     "example:arrow": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/arrow.js",
     "example:check": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/check.js",
-    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env --test .cache/examples/e2e/*.test.js",
+    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env --test --test-concurrency=1 .cache/examples/e2e/*.test.js",
     "test:cli": "bun run build:examples && node --test test/*.test.mjs",
     "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js"
   },

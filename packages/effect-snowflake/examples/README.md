@@ -1,6 +1,6 @@
 # Snowflake ADBC examples
 
-These are Node.js programs that import the built `@rc312/effect-snowflake` public API. They use the same configuration and scenario functions as the [live E2E suite](../e2e/snowflake.test.ts).
+These are Node.js programs that import the built `@rc312/effect-snowflake` public API. Every program is a thin entrypoint over a scenario in [`scenarios.ts`](scenarios.ts). The unit tests run those scenarios against a fake ADBC driver, and the [live E2E suite](../e2e) runs them against Snowflake.
 
 ## Setup
 
@@ -49,19 +49,17 @@ The streaming example counts 1,000 generated rows, then takes ten rows from a 10
 
 The transaction example creates the transient table `EFFECT_SNOWFLAKE_EXAMPLE` before either transaction, because Snowflake DDL implicitly commits. It is not a temporary table: temporary tables belong to one session, and pooled statements can run on different connections. It commits IDs 1 and 2, shows that a nested `withTransaction` fails with `transaction.nested` without running (Snowflake has no savepoints) while the outer transaction still commits, rolls back ID 3 with a typed failure, reads back IDs 1 and 2, and drops the table in a finalizer. It requires permission to create tables in the configured schema. Warehouse queries can incur Snowflake usage charges.
 
-`run.ts` builds the client Layer once from the environment and keeps the pool alive for the whole program, prints only the result, and exits unsuccessfully if acquisition, execution, decoding, or cleanup fails. ADBC JS has no native cancellation API; interruption waits for in-flight native work to settle before releasing its resources.
+`run.ts` builds the client Layer once from the environment and keeps the pool alive for the whole program, prints only the result, and exits unsuccessfully if acquisition, execution, decoding, or cleanup fails. Errors are printed as sanitized `SqlError`s: operation, SQLSTATE and vendor code, never native messages or SQL text.
 
 ## Live E2E checks
-
-Set `SNOWFLAKE_E2E=1` in the package-local `.env` or exported environment, then run:
 
 ```sh
 bun run --cwd packages/effect-snowflake test:e2e
 ```
 
-The suite checks the actual native Snowflake path for parameter precision, full and early stream consumption, pool reuse, committed and rolled-back data, Arrow binds and empty-result schema, and retained-client rejection after scope closure. Every case builds its own client. The example table is dropped explicitly.
+The suite under [`e2e/`](../e2e) runs these scenarios plus live checks of type mapping, every bind kind, the statement helpers, identifier case rules, error classification, transactions, streams, cancellation, shutdown, and the Arrow surface. It runs when the connection settings above and one credential (`SNOWFLAKE_PASSWORD`, `SNOWFLAKE_PRIVATE_KEY`, `SNOWFLAKE_PRIVATE_KEY_PATH`, or `SNOWFLAKE_TOKEN`) are set, in the environment or the package-local `.env`. Without them, every live test is reported as skipped with the missing variable names, and the command exits 0. `SNOWFLAKE_E2E=0` skips the suite even with credentials; `SNOWFLAKE_E2E=1` makes missing settings fail it instead.
 
-Without `SNOWFLAKE_E2E=1`, the suite reports its live cases as skipped. When enabled, missing configuration, missing drivers, authentication failures, and incorrect results fail the suite. Tests have a two-minute harness timeout, but the adapter still must await a non-cancellable native operation during cleanup; a hung native driver can outlast the harness timeout. These checks are separate from the ordinary credential-free unit tests.
+The test files run one at a time. Every table is transient, uniquely named, and dropped afterwards. The largest query generates 200,000 rows, and the cancellation tests start 60-second statements that are cancelled after about three seconds, so an X-Small warehouse is enough. One test logs in as a user that does not exist, to check how a rejected login is classified; it cannot lock a real user. Warehouse usage is billed.
 
 ## Test and inspect coverage
 

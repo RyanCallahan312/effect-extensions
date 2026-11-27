@@ -7,6 +7,7 @@ import { describe, expect } from "vitest";
 import { optionsFromEnv } from "../examples/options.ts";
 import {
   arrowExample,
+  compositionExample,
   queryExample,
   streamExample,
   transactionExample,
@@ -270,5 +271,29 @@ describe("runnable example scenarios (fake driver)", () => {
         9_007_199_254_740_993n
       );
     })
+  );
+
+  it.effect(
+    "decodes an exact int64 inside one transaction in the composition example",
+    () =>
+      Effect.gen(function* runCompositionExample() {
+        const fake = fakeDriver();
+        fake.results.set(
+          'select ?::number(38, 0)::varchar as "id"',
+          textTable("id", ["9007199254740993"])
+        );
+
+        const result = yield* compositionExample(9_007_199_254_740_993n).pipe(
+          client(fake)
+        );
+
+        expect(result).toBe("9007199254740993");
+        expect(fake.bound[0]?.getChild("p1")?.get(0)).toBe(
+          9_007_199_254_740_993n
+        );
+        expect(
+          fake.events.filter((event) => event.endsWith(":commit"))
+        ).toHaveLength(1);
+      })
   );
 });

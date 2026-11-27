@@ -1,0 +1,59 @@
+---
+"@rc312/effect-snowflake": minor
+---
+
+Make the client an `effect/sql` `SqlClient` for Snowflake, modelled on Effect's own SQL drivers. This replaces the 0.3.x single-connection `Snowflake` service; see the migration table below.
+
+**New surface.** `SnowflakeClient.layer` / `layerConfig` provide `SqlClient.SqlClient` and `SnowflakeClient.SnowflakeClient` (the same client) over a connection pool with the standard ADBC driver; `layerWithDriver` / `layerConfigWithDriver` and `make` take an `AdbcDriver` instead. Statements use ``sql`…` `` with bind parameters, `sql.in`, multi-row `sql.insert`, `sql.update`, `sql.updateValues`, `.stream`, `reserve` and `withTransaction`. `SnowflakeArrow` keeps Arrow `Table` queries, row-count execution and `RecordBatch` streams, on pooled connections and inside `withTransaction`. `SnowflakeTypes` documents and implements the result and bind type mapping. New subpath exports: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes`, `./AdbcDriver`.
+
+**Pool.** Leases are bounded by `acquireTimeout` (30 seconds). An optional `warmUp` tolerates a failed login. A connection is quarantined after any failure or abandoned stream and revalidated with `SELECT CURRENT_TRANSACTION()` (rolling back an open transaction) before reuse. It is retired after a failed COMMIT, even when the rollback succeeded.
+
+**Errors.** Every failure is a `SqlError` whose reason is classified from the Snowflake vendor code, then the SQLSTATE, then the ADBC status. `reason.cause` is a sanitized `SnowflakeError`, now carrying optional `sqlState`, `vendorCode` and `code` (ADBC status). No native message, SQL text or bind value appears on any error unless `exposeRawCause` is set.
+
+**Types.** Rows are decoded losslessly from Arrow: `NUMBER` as exact decimal strings, 64-bit integers as numbers only when safe, dates, times and timestamps as exact ISO strings, binary as `Uint8Array`. `typeMapping` overrides decoding per kind, and `client.param(type, value)` binds a value with an explicit Arrow type.
+
+**Cancellation and shutdown.** The ADBC Node driver manager cannot cancel a statement. Interrupting a statement now asks Snowflake to cancel it (`SYSTEM$CANCEL_ALL_QUERIES` from a separate control session) and returns within `cancelTimeout` (5 seconds). A connection whose call does not return in time is retired and closed once the call returns. Closing the client is bounded by about two `cancelTimeout`s. `statementTimeout` sets the session `STATEMENT_TIMEOUT_IN_SECONDS`, the only bound on server-side work when a cancel never lands. Run Node with `UV_THREADPOOL_SIZE` at least `maxConnections + 2`.
+
+**Dialect.** The client reports dialect `snowflake`. `onDialectOrElse` takes a `snowflake` branch; `onDialect` and `.returning()` are type errors on `SnowflakeClient`, and runtime errors through the generic `SqlClient` tag. Effect's dialect-branching SQL modules (Migrator, SqlModel insert/update, the persistence, event log and cluster SQL backends) do not work on Snowflake.
+
+**Verification.** All of this is unit-tested against a fake ADBC driver. A live integration suite (`bun run test:e2e`) runs when Snowflake credentials are present; it has not yet been run against a real account. The README lists the behaviours that are verified only against fakes and documentation.
+
+**Breaking changes.** Every 0.3.x export except `AdbcDriver`, `SnowflakeError` and `SnowflakeOperation` is removed or changed. `layer` and `layerConfig` keep their names with a new meaning. The error channel is `SqlError`. The `onOutcome` transaction observer is gone. Cleanup failures no longer become defects. Shutdown no longer waits without bound. Statements run on several pooled connections, so session state and temporary tables do not carry across statements.
+
+**Migration**
+
+| 0.3.x | 0.4.0 |
+| --- | --- |
+| `Snowflake` service tag | `SnowflakeClient.SnowflakeClient`, or `SqlClient.SqlClient` (the same client) |
+| `make(options)` (scoped, standard driver) | `SnowflakeClient.layer(config)`, or `SnowflakeClient.make(config)` with `AdbcDriver.layer` and `Reactivity.layer` provided |
+| `makeWithDriver(options)` | `SnowflakeClient.make(config)` (requires `Scope`, `Reactivity`, `AdbcDriver`) |
+| `layer(options)`, which **required** `AdbcDriver` | `SnowflakeClient.layerWithDriver(config)`. **Same name, new meaning:** `SnowflakeClient.layer` now provides the standard driver itself |
+| `layerConfig(config)`, which required `AdbcDriver` | `SnowflakeClient.layerConfigWithDriver(config)`; `SnowflakeClient.layerConfig` provides the standard driver |
+| `layerFrom(acquire)` | Removed. Use `Layer.effectContext` over `SnowflakeClient.make`, or `Layer.succeed(SnowflakeClient.SnowflakeClient, client)` in tests |
+| `query(sql, table)` accessor → `Table` | `SnowflakeArrow.query(sql, table)`; for rows, ``sql`…` `` |
+| `execute(sql, table)` accessor → `number` | `SnowflakeArrow.execute(sql, table)` |
+| `stream(sql, table)` accessor → `RecordBatch`es | `SnowflakeArrow.stream(sql, table)`; for rows, ``sql`…`.stream`` |
+| `client.query` / `client.execute` / `client.stream` | `client.arrow.query` / `.execute` / `.stream` |
+| `withTransaction(effect, options)` accessor and `client.withTransaction(effect, options)` | `sql.withTransaction(effect)` |
+| `client.transaction((session) => …)` | `sql.withTransaction(effect)`. There is no session argument: statements and `SnowflakeArrow` calls inside find the transaction's connection |
+| `onOutcome` transaction observer, types `SnowflakeTransactionOptions`, `SnowflakeTransactionOutcome` | Removed, no replacement. Connection reuse is now the pool's decision; use `sql.afterCommit` for work after a commit |
+| type `SnowflakeClient` (old interface) | `SnowflakeClient.SnowflakeClient` (a `SqlClient`) |
+| type `SnowflakeSession` | `SnowflakeArrow.ArrowClient` (closest) |
+| type `SnowflakeOptions` | `SnowflakeClient.SnowflakeClientConfig` (same connection fields, plus pool and statement settings; optional fields also accept `undefined`) |
+| error channel `SnowflakeError` | `SqlError`. The sanitized `SnowflakeError` is now `error.reason.cause`; `Effect.catchTag("SnowflakeError", …)` becomes `Effect.catchTag("SqlError", …)` |
+| `error.operation` | `error.reason.operation` (also `error.reason.cause.operation`) |
+| `SnowflakeError` with `operation` and `message` only | Also optional `sqlState`, `vendorCode` and `code` (ADBC status), each validated. With `exposeRawCause`, `reason.cause` is the raw native error instead |
+| An application switch on SQLSTATE classes | `error.reason` is already classified (see [Classification](README.md#classification)); `reason.cause.sqlState` is still there for finer checks |
+| Cleanup failures (closing a reader, statement, connection or database) were defects and invalidated the client | The operation's result stands; the connection is retired and the failure is logged at warning level |
+| `transaction.invalidated` (refuse COMMIT after a recovered cleanup defect) | No longer emitted; the label is kept |
+| Interruption waited, without a bound, for the native call | The statement is cancelled server-side, and interruption returns within `cancelTimeout`; see [Cancellation and shutdown](README.md#cancellation-and-shutdown) |
+| Closing the scope interrupted and joined in-flight work, without a bound | Shutdown is bounded (about two `cancelTimeout`s). In-flight statements and paused stream consumers see `closed` |
+| A failed COMMIT reported through `onOutcome` as `unknown` | The caller gets the COMMIT `SqlError`; the outcome is unknown and the connection is retired |
+| Interruption during a successful COMMIT could be observed as an interruption | COMMIT finishes, and `withTransaction` returns its result |
+| One connection: session state (`USE`, `ALTER SESSION`, session variables, temporary tables) carried across operations | Statements may run on different pooled connections. Use `sql.reserve` or `withTransaction` for one connection, `databaseOptions` for session settings, and regular or transient tables instead of temporary ones |
+| Operations on one client were serialized | Statements run concurrently on up to `maxConnections` connections |
+| Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, never bind values), as in every Effect driver. `SnowflakeArrow` spans still carry none |
+| Subpath `@rc312/effect-snowflake/adbc-driver` | Unchanged; also available as `@rc312/effect-snowflake/AdbcDriver`. New subpaths: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes` |
+| `AdbcDriver` `Statement` and `Connection` seam types | Unchanged, plus an optional `cancel` |
+
+Rows from ``sql`…` `` are plain objects decoded with the type mapping: `NUMBER` columns are exact strings and timestamps are ISO strings, not Arrow values.
