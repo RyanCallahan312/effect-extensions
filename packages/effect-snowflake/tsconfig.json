@@ -8,6 +8,8 @@
         "allowedUnstableApis": [
           "effect/Pool",
           "effect/reactivity/Reactivity",
+          "effect/sql/Migrator",
+          "effect/sql/MigratorFileSystem",
           "effect/sql/SqlClient",
           "effect/sql/SqlConnection",
           "effect/sql/SqlError",

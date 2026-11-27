@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { SnowflakeArrow } from "@rc312/effect-snowflake";
+import { SnowflakeArrow, SnowflakeMigrator } from "@rc312/effect-snowflake";
 import { tableFromArrays } from "apache-arrow";
 import { Data, Effect, flow, pipe, Schema, Stream } from "effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -130,6 +130,51 @@ export const arrowExample = Effect.fn("Snowflake.Example.arrow")(
       emptyRows: empty.numRows,
       id: String(exact.getChild("id")?.get(0)),
     };
+  }
+);
+
+/**
+ * Apply two migrations, run again (nothing is pending), then drop every table
+ * this run created: the migrations table, its `_LOCK` table and the table the
+ * first migration made. Both bookkeeping tables have names new to each run,
+ * so the example never touches a real migrations table.
+ */
+export const migratorExample = Effect.fn("Snowflake.Example.migrator")(
+  function* migrator() {
+    const sql = yield* SqlClient.SqlClient;
+    const table = exampleTableName();
+    const created = exampleTableName();
+
+    // In an application each migration is a module `<id>_<name>.ts` whose
+    // default export is an Effect like these; `fromFileSystem` or `fromGlob`
+    // loads them.
+    const loader = SnowflakeMigrator.fromRecord({
+      "1_create_table": Effect.gen(function* createTable() {
+        const client = yield* SqlClient.SqlClient;
+
+        yield* client`create transient table ${client(created)} (ID number(38, 0))`;
+      }),
+      "2_seed": Effect.gen(function* seed() {
+        const client = yield* SqlClient.SqlClient;
+
+        yield* client`insert into ${client(created)} ${client.insert({ ID: 1 })}`;
+      }),
+    });
+
+    return yield* Effect.gen(function* migrate() {
+      const applied = yield* SnowflakeMigrator.run({ loader, table });
+      const again = yield* SnowflakeMigrator.run({ loader, table });
+
+      return { again, applied };
+    }).pipe(
+      Effect.ensuring(
+        Effect.forEach(
+          [table, `${table}_LOCK`, created],
+          (name) => sql`drop table if exists ${sql(name)}`,
+          { discard: true }
+        ).pipe(Effect.orDie)
+      )
+    );
   }
 );
 
