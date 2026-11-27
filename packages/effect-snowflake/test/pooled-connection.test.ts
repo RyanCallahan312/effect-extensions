@@ -554,8 +554,11 @@ describe("pooled connection", () => {
       yield* Effect.yieldNow;
 
       expect(fake.connections[0]?.closes).toBe(0);
+      // Closing fails the waiting caller at once; the native close waits.
+      const aborted = yield* Effect.flip(Fiber.join(running));
+
+      expect(aborted.reason.operation).toBe(SnowflakeOperation.Closed);
       held.release();
-      yield* Fiber.join(running);
       yield* Fiber.join(closing);
       expect(fake.connections[0]?.closes).toBe(1);
       expect(connection.state.inFlight).toBeUndefined();

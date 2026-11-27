@@ -35,6 +35,7 @@ import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
 import {
   adbcError,
   batches,
+  cancelsOf,
   expectSanitized,
   fakeDriver,
   noTransform,
@@ -280,7 +281,7 @@ describe("SnowflakeClient", () => {
   );
 
   it.effect(
-    "waits for an interrupted native call before reusing its connection",
+    "cancels an interrupted native call and reuses its connection once it settles",
     () =>
       Effect.gen(function* interrupted() {
         const fake = fakeDriver();
@@ -306,7 +307,16 @@ describe("SnowflakeClient", () => {
           { maxConnections: 1 }
         );
 
-        expect(fake.connections).toHaveLength(1);
+        // Connection 2 is the control connection that sent the cancel.
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 2, sql: "SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)" },
+        ]);
+        expect(sqlOf(fake, 0)).toEqual([
+          "SELECT CURRENT_SESSION()",
+          "SELECT slow",
+          "SELECT CURRENT_TRANSACTION()",
+          "SELECT 1",
+        ]);
         expect(fake.connections[0]?.maxActive).toBe(1);
       })
   );
@@ -422,30 +432,36 @@ describe("SnowflakeClient", () => {
       })
   );
 
-  it.effect("waits for an in-flight statement before closing on shutdown", () =>
-    Effect.gen(function* shutdown() {
-      const fake = fakeDriver();
-      const gate = fake.hold("query:SELECT slow");
-      const scope = yield* Scope.make();
+  it.effect(
+    "fails an in-flight statement with closed on shutdown and closes after it settles",
+    () =>
+      Effect.gen(function* shutdown() {
+        const fake = fakeDriver();
+        const gate = fake.hold("query:SELECT slow");
+        const scope = yield* Scope.make();
 
-      const sql = yield* SnowflakeClient.make(options).pipe(
-        Scope.provide(scope),
-        provide(fake)
-      );
+        const sql = yield* SnowflakeClient.make(options).pipe(
+          Scope.provide(scope),
+          provide(fake)
+        );
 
-      const running = yield* Effect.forkChild(sql`SELECT slow`);
-      yield* Effect.promise(() => gate.entered);
-      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
-      yield* Effect.yieldNow;
+        const running = yield* Effect.forkChild(sql`SELECT slow`);
+        yield* Effect.promise(() => gate.entered);
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
-      expect(fake.connections[0]?.closes).toBe(0);
-      gate.release();
-      yield* Fiber.join(closing);
+        const failed = yield* Effect.flip(Fiber.join(running));
+        expect(failed.reason.operation).toBe(SnowflakeOperation.Closed);
+        expect(fake.connections[0]?.closes).toBe(0);
 
-      expect(yield* Fiber.join(running)).toEqual([{ n: 1 }]);
-      expect(fake.connections[0]?.closes).toBe(1);
-      expect(fake.databaseCloses).toBe(1);
-    })
+        yield* Effect.promise(() =>
+          fake.reached("query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)")
+        );
+        gate.release();
+        yield* Fiber.join(closing);
+
+        expect(fake.connections[0]?.closes).toBe(1);
+        expect(fake.databaseCloses).toBe(1);
+      })
   );
 
   it.effect(

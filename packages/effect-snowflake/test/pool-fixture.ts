@@ -11,7 +11,7 @@ import {
   Utf8,
   vectorFromArray,
 } from "apache-arrow";
-import { Cause, Effect, Layer } from "effect";
+import { Cause, Effect, Layer, Logger } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 import { expect } from "vitest";
 
@@ -96,6 +96,68 @@ export interface FakeConnection {
 
 type Failure = AdbcError | Error;
 
+/** Which seam objects get an optional native `cancel` (none by default). */
+export interface FakeDriverOptions {
+  readonly seamCancel?: "statement" | "connection" | undefined;
+}
+
+/** A warning or other log line as a logger received it. */
+export interface CapturedLog {
+  readonly level: string;
+  readonly message: readonly unknown[];
+  /** `util.inspect` of every message part, for sanitization checks. */
+  readonly text: string;
+}
+
+/** A logger that records every line; provide `layer` to the program. */
+export const captureLogs = () => {
+  const lines: CapturedLog[] = [];
+
+  const logger = Logger.make((entry) => {
+    const message = Array.isArray(entry.message)
+      ? entry.message
+      : [entry.message];
+
+    lines.push({
+      level: entry.logLevel,
+      message,
+      text: message
+        .map((part) =>
+          inspect(part, { depth: Number.POSITIVE_INFINITY, showHidden: true })
+        )
+        .join(" "),
+    });
+  });
+
+  return { layer: Logger.layer([logger]), lines };
+};
+
+/** Poll (real event loop turns) until `condition` holds; fails after 2000 turns. */
+export const until = async (
+  condition: () => boolean,
+  turns = 2000
+): Promise<boolean> => {
+  if (condition()) {
+    return true;
+  }
+
+  if (turns === 0) {
+    throw new Error("condition not reached");
+  }
+
+  await setImmediate();
+
+  return until(condition, turns - 1);
+};
+
+/** Statements sent as `SELECT SYSTEM$CANCEL_ALL_QUERIES(...)`, with their connection id. */
+export const cancelsOf = (connections: readonly FakeConnection[]) =>
+  connections.flatMap((connection) =>
+    connection.sql
+      .filter((sql) => sql.startsWith("SELECT SYSTEM$CANCEL_ALL_QUERIES("))
+      .map((sql) => ({ connection: connection.id, sql }))
+  );
+
 /**
  * Scriptable `AdbcDriver` double. Every native async call counts toward its
  * connection's `active`/`maxActive`, can be failed once per queued failure
@@ -103,10 +165,10 @@ type Failure = AdbcError | Error;
  *
  * Keys: `connect`, `connection.close`, `statement.create`, `statement.close`,
  * `sql`, `bind`, `execute`, `query`, `next`, `reader.close`, `commit`,
- * `rollback`, `autocommit`, `database.close`, and `query:<SQL>` /
- * `execute:<SQL>` for one statement text.
+ * `rollback`, `autocommit`, `database.close`, `cancel` (seam), and
+ * `query:<SQL>` / `execute:<SQL>` / `next:<SQL>` for one statement text.
  */
-export const fakeDriver = () => {
+export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   const connections: FakeConnection[] = [];
   const failures = new Map<string, { skip: number; error: Failure }[]>();
   const always = new Map<string, Failure>();
@@ -116,6 +178,7 @@ export const fakeDriver = () => {
   const bound: Table[] = [];
   const events: string[] = [];
   const inputs: ConnectOptions[] = [];
+  const seen = new Map<string, PromiseWithResolvers<boolean>>();
   let open = 0;
   let databaseCloses = 0;
   let maxOpen = 0;
@@ -159,6 +222,19 @@ export const fakeDriver = () => {
     await gates.get(key)?.promise;
   };
 
+  const reachedOf = (key: string) => {
+    const existing = seen.get(key);
+
+    if (existing !== undefined) {
+      return existing;
+    }
+
+    const created = Promise.withResolvers<boolean>();
+    seen.set(key, created);
+
+    return created;
+  };
+
   const native = async <A>(
     connection: FakeConnection | undefined,
     keys: readonly string[],
@@ -166,6 +242,10 @@ export const fakeDriver = () => {
   ) => {
     const [key = ""] = keys;
     events.push(connection === undefined ? key : `${connection.id}:${key}`);
+
+    for (const each of keys) {
+      reachedOf(each).resolve(true);
+    }
 
     if (connection !== undefined) {
       connection.active += 1;
@@ -207,12 +287,13 @@ export const fakeDriver = () => {
     return intTable("n", [1]);
   };
 
-  const reader = (connection: FakeConnection, table: Table) => {
+  const reader = (connection: FakeConnection, table: Table, sql: string) => {
     const source: RecordBatchReader = RecordBatchReader.from(tableToIPC(table));
     const read = source.next.bind(source);
     const cancel = source.cancel.bind(source);
 
-    source.next = () => native(connection, ["next"], async () => await read());
+    source.next = () =>
+      native(connection, ["next", `next:${sql}`], async () => await read());
     source.cancel = () =>
       native(connection, ["reader.close"], () => {
         cancel();
@@ -221,10 +302,15 @@ export const fakeDriver = () => {
     return source;
   };
 
+  const seamCancel = (connection: FakeConnection) => () =>
+    native(undefined, ["cancel"], () => {
+      events.push(`${connection.id}:cancel`);
+    });
+
   const statement = (connection: FakeConnection): Statement => {
     let sql = "";
 
-    return {
+    const value: Statement = {
       bind: (parameters) =>
         native(connection, ["bind"], () => {
           bound.push(parameters);
@@ -237,7 +323,7 @@ export const fakeDriver = () => {
         native(connection, ["query", `query:${sql}`], () => {
           connection.sql.push(sql);
 
-          return reader(connection, respond(connection, sql));
+          return reader(connection, respond(connection, sql), sql);
         }),
       executeUpdate: () =>
         native(connection, ["execute", `execute:${sql}`], () => {
@@ -258,6 +344,10 @@ export const fakeDriver = () => {
           sql = text;
         }),
     };
+
+    return driverOptions.seamCancel === "statement"
+      ? Object.assign(value, { cancel: seamCancel(connection) })
+      : value;
   };
 
   const connect = () =>
@@ -307,7 +397,9 @@ export const fakeDriver = () => {
         },
       };
 
-      return connection;
+      return driverOptions.seamCancel === "connection"
+        ? Object.assign(connection, { cancel: seamCancel(fake) })
+        : connection;
     });
 
   const database: Database = {
@@ -349,6 +441,7 @@ export const fakeDriver = () => {
     fail: (key: string, error: Failure = adbcError(), skip = 0) => {
       failures.set(key, [...(failures.get(key) ?? []), { error, skip }]);
     },
+    /** Hold calls with this key until `release`; `entered` resolves on the first. */
     hold: (key: string) => {
       const pending = Promise.withResolvers<boolean>();
       const reached = Promise.withResolvers<boolean>();
@@ -363,7 +456,6 @@ export const fakeDriver = () => {
         },
       };
     },
-    /** Hold calls with this key until `release`; `entered` resolves on the first. */
     /** Options passed to `AdbcDriver.open`, one per opened database. */
     inputs,
     layer,
@@ -373,6 +465,8 @@ export const fakeDriver = () => {
     get open() {
       return open;
     },
+    /** Resolves once a call with this key has started (no gating). */
+    reached: (key: string) => reachedOf(key).promise,
     results,
   };
 };

@@ -14,7 +14,11 @@
  * - rollback: ADBC `rollback()`. A failed rollback retires the connection and
  *   becomes a defect (`makeWithTransaction` runs it under `orDie`). After a
  *   successful rollback the connection is reused (revalidated first if a native
- *   call failed during the transaction).
+ *   call failed during the transaction). On a connection whose interrupted
+ *   call never settled, or that was closed by client shutdown, no ROLLBACK is
+ *   sent: the transaction is abandoned (Snowflake rolls it back when the
+ *   session ends), the connection is retired, and the rollback succeeds, so an
+ *   interruption stays an interruption rather than a defect.
  * - nested levels: Snowflake has no savepoints. `savepoint` fails with
  *   operation `transaction.nested` before the nested body runs; nothing was
  *   started, so the outer transaction is untouched and can still commit if the

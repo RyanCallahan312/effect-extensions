@@ -11,7 +11,10 @@
  *   connection and logs a failure; the next lease connects again.
  * - A quarantined connection is revalidated before it is lent; a retired one is
  *   invalidated and closed before the next attempt, so the pool never holds
- *   more than `maxConnections` native connections.
+ *   more than `maxConnections` native connections. (A connection retired with
+ *   a native call still running is closed only once the call returns; until
+ *   then it is open but outside the pool.)
+ * - Shutdown is bounded (see {@link make}).
  */
 import { Effect, Exit, Pool, Scope } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
@@ -21,6 +24,7 @@ import type { Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
 import type { SnowflakeClientConfig } from "../snowflake-client.ts";
 import type { SnowflakeError } from "../snowflake-error.ts";
+import * as Canceller from "./cancellation.ts";
 import { resolvePoolConfig } from "./config.ts";
 import type { ResolvedPoolConfig } from "./config.ts";
 import { configuration } from "./configuration.ts";
@@ -65,9 +69,23 @@ const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
 
 /**
  * Open the native database and make the pool. Fails only for invalid options or
- * a driver/database that cannot load, never for a failed handshake. Closing
- * the scope stops new leases, waits for leased connections to be returned,
- * closes every connection, then the database.
+ * a driver/database that cannot load, never for a failed handshake.
+ *
+ * Closing the scope, in order:
+ * 1. New leases fail with operation `closed`.
+ * 2. Every open connection closes concurrently, without waiting for its
+ *    lease: callers waiting on a native call fail with `closed`, a call in
+ *    flight is cancelled and waited for at most `cancelTimeout`, open
+ *    statements and readers (e.g. of a stream paused in its consumer) are
+ *    released, then the connection is closed — in the background, once the
+ *    call returns, if it did not return in time. Holders keep their fibers;
+ *    their next call fails with `closed`.
+ * 3. Outstanding leases are returned and the pool shuts down; a connection
+ *    still opening is interrupted (bounded the same way).
+ * 4. Cancel requests still running finish (each bounded by `cancelTimeout`)
+ *    and the control connection closes; then the database.
+ *
+ * Total: about two `cancelTimeout`s plus the native close calls.
  */
 export const make = Effect.fnUntraced(function* makePool(
   options: SnowflakeClientConfig
@@ -85,6 +103,15 @@ export const make = Effect.fnUntraced(function* makePool(
     (resource) => closeDatabase(resource, config)
   );
 
+  // Closed after the pool and before the database.
+  const canceller = yield* Canceller.make(database, config.cancelTimeout, {
+    exposeRawCause: config.exposeRawCause,
+  });
+
+  yield* Effect.addFinalizer(() => canceller.close);
+
+  yield* Canceller.warnIfThreadpoolSmall(config.maxConnections);
+
   const connections = new Set<PooledConnection.PooledConnection>();
 
   // Registered first, so a connection leaves the set after its native close.
@@ -99,7 +126,12 @@ export const make = Effect.fnUntraced(function* makePool(
       })
     );
 
-    const connection = yield* PooledConnection.make(database, config);
+    const connection = yield* PooledConnection.make(
+      database,
+      config,
+      canceller
+    );
+
     opened.push(connection);
     connections.add(connection);
 
@@ -116,10 +148,27 @@ export const make = Effect.fnUntraced(function* makePool(
 
   let open = true;
 
-  // Runs before the pool shuts down, so new leases fail instead of interrupting.
+  // The scope of every lease handed out and not yet returned.
+  const leases = new Set<Scope.Closeable>();
+
+  // Runs before the pool shuts down: new leases fail instead of interrupting,
+  // and no lease holder can keep the pool's shutdown waiting.
   yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
+    Effect.gen(function* closeConnections() {
       open = false;
+
+      yield* Effect.forEach(
+        [...connections],
+        (connection) => connection.close,
+        {
+          concurrency: "unbounded",
+          discard: true,
+        }
+      );
+
+      for (const lease of leases) {
+        yield* Scope.close(lease, Exit.void);
+      }
     })
   );
 
@@ -153,7 +202,13 @@ export const make = Effect.fnUntraced(function* makePool(
         Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
       );
 
-      if (reusable) {
+      if (reusable && open) {
+        leases.add(scope);
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => leases.delete(scope))
+        );
+
         return connection;
       }
 

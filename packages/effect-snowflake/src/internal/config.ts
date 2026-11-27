@@ -8,6 +8,7 @@ import { driverError } from "./sql-error.ts";
 /** Defaults applied by {@link resolvePoolConfig}. */
 export const poolDefaults = Object.freeze({
   acquireTimeout: Duration.seconds(30),
+  cancelTimeout: Duration.seconds(5),
   connectionTTL: Duration.minutes(45),
   maxConnections: 10,
   minConnections: 0,
@@ -22,6 +23,7 @@ export interface ConnectionSettings {
 
 export interface ResolvedPoolConfig extends ConnectionSettings {
   readonly acquireTimeout: Duration.Duration;
+  readonly cancelTimeout: Duration.Duration;
   readonly connectionTTL: Duration.Duration;
   readonly maxConnections: number;
   readonly minConnections: number;
@@ -78,6 +80,12 @@ export const resolvePoolConfig = Effect.fnUntraced(function* resolve(
     config.connectionTTL ?? poolDefaults.connectionTTL
   );
 
+  // Positive or infinite: a zero wait would retire every interrupted
+  // connection before a cancel could land.
+  const cancelTimeout = positive(
+    config.cancelTimeout ?? poolDefaults.cancelTimeout
+  );
+
   const statementTimeoutSeconds =
     config.statementTimeout === undefined
       ? undefined
@@ -87,6 +95,7 @@ export const resolvePoolConfig = Effect.fnUntraced(function* resolve(
     !validSizes(minConnections, maxConnections) ||
     acquireTimeout === undefined ||
     connectionTTL === undefined ||
+    cancelTimeout === undefined ||
     (config.statementTimeout !== undefined &&
       statementTimeoutSeconds === undefined)
   ) {
@@ -95,6 +104,7 @@ export const resolvePoolConfig = Effect.fnUntraced(function* resolve(
 
   return {
     acquireTimeout,
+    cancelTimeout,
     connectionTTL,
     exposeRawCause: config.exposeRawCause === true,
     maxConnections,

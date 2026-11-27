@@ -76,7 +76,19 @@ export type TypeId = typeof TypeId;
  * A row stream holds its connection until it ends or is closed. Inside a
  * transaction (or on a reserved connection), another statement issued while a
  * stream is open fails at once with operation `connection.busy`, instead of
- * waiting for a stream that may never end.
+ * waiting for a stream that may never end. The ADBC Node driver downloads a
+ * query's whole result in one native call before the first batch is
+ * available, so a stream re-chunks a buffered result: memory is proportional
+ * to the result, and there is no back-pressure on the download.
+ *
+ * Interrupting a statement cancels it (see `cancelTimeout`): the interrupted
+ * fiber returns once the statement stops, or after `cancelTimeout` at most.
+ * Interrupting `withTransaction` while a statement runs rolls back if that
+ * statement stopped in time; otherwise the transaction is **abandoned**
+ * without a ROLLBACK call (the connection is busy), the connection is
+ * retired, and Snowflake rolls the transaction back when the session ends at
+ * the deferred close (or when the session expires). Either way the result is
+ * an interruption, never a defect, and nothing is committed.
  *
  * @since 0.4.0
  */
@@ -171,9 +183,30 @@ export interface SnowflakeClientConfig {
    */
   readonly warmUp?: boolean | undefined;
   /**
+   * Bound on waiting for an interrupted statement, like mssql's
+   * `cancelTimeout`. Defaults to 5 seconds; must be positive (infinite waits
+   * until the statement returns).
+   *
+   * The ADBC Node driver cannot cancel a running call, so an interruption
+   * (or closing the client) asks Snowflake to cancel it with
+   * `SYSTEM$CANCEL_ALL_QUERIES(<session>)` from a separate control session
+   * (opened on first use, outside `maxConnections`), then waits up to this
+   * long for the native call to return. In time: the connection is
+   * revalidated before reuse (an open transaction is rolled back). Not in
+   * time: the interrupted fiber is released anyway and the connection is
+   * retired and closed in the background once the native call returns; until
+   * then it keeps a libuv thread, a Snowflake session, and Node's event loop
+   * busy. A failed cancel is only logged (operation `statement.cancel`).
+   */
+  readonly cancelTimeout?: Duration.Input | undefined;
+  /**
    * Session `STATEMENT_TIMEOUT_IN_SECONDS`, set on every connection when it
    * opens. Rounded up to whole seconds, at most 604800. Unset keeps the
-   * account/user/warehouse value.
+   * account/user/warehouse value (Snowflake's default is two days).
+   *
+   * The only bound on server-side work when a cancel never lands (the cancel
+   * failed or was starved, or the process exited first): Snowflake keeps
+   * running a statement whose client went away until this timeout.
    */
   readonly statementTimeout?: Duration.Input | undefined;
   /**
@@ -226,9 +259,22 @@ const spanAttributesOf = (config: SnowflakeClientConfig) => {
 
 /**
  * Make a pooled client. Fails only for invalid options or a driver/database
- * that cannot load, never because a handshake failed (see `warmUp`). Closing
- * the scope stops new leases, waits for leased connections, then closes every
- * connection and the database.
+ * that cannot load, never because a handshake failed (see `warmUp`). Logs a
+ * warning once when `maxConnections + 2` exceeds `UV_THREADPOOL_SIZE` (4 when
+ * unset): every running native call holds a libuv thread, so cancels could
+ * queue behind the statements they cancel.
+ *
+ * Closing the scope is bounded by about two `cancelTimeout`s plus the native
+ * close calls, whatever leases are outstanding: new statements fail with
+ * operation `closed`; statements in flight fail with `closed` and are
+ * cancelled; open streams are released (a consumer still holding one sees
+ * `closed` on its next pull); every connection, the control connection, and
+ * the database are closed. A connection whose native call did not return in
+ * time is closed in the background when it does; until then its libuv
+ * thread, native handles and Snowflake session stay allocated and Node's
+ * event loop stays alive (so the process does not exit on its own), and the
+ * statement keeps running server-side unless the cancel landed, up to
+ * `statementTimeout`.
  * @since 0.4.0
  */
 export const make = Effect.fnUntraced(function* makeClient(
