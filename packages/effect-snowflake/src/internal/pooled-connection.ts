@@ -288,8 +288,12 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
 
   const options = () => (opening ? connecting : classify);
 
+  // Lazy, so effects built while opening (e.g. `rollback`) pick the label
+  // that applies when they run.
   const call = <A>(operation: SnowflakeOperationLabel, run: () => Promise<A>) =>
-    callNative(state, labelled(operation), run, options());
+    Effect.suspend(() =>
+      callNative(state, labelled(operation), run, options())
+    );
 
   const fromResult = <A>(
     result: Result.Result<A, SnowflakeTypes.SnowflakeTypesError>,

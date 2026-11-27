@@ -62,6 +62,20 @@ test("the compiled query CLI exits unsuccessfully with a sanitized native error"
   );
 });
 
+test("the compiled transaction CLI exits unsuccessfully with a sanitized native error", () => {
+  const result = run(
+    [".cache/examples/examples/transaction.js"],
+    configuredEnvironment
+  );
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Snowflake database.open failed/u);
+  assert.doesNotMatch(
+    result.stdout + result.stderr,
+    /credential-must-not-escape-cli/u
+  );
+});
+
 test("the compiled configuration CLI fails clearly when settings are missing", () => {
   const result = run([".cache/examples/examples/check.js"], cleanEnvironment);
   assert.equal(result.status, 1, result.stderr);

@@ -215,7 +215,10 @@ describe("runnable example scenarios (fake driver)", () => {
         (connection) => connection.sql
       );
 
-      expect(result).toEqual([{ id: "1" }, { id: "2" }]);
+      expect(result).toEqual({
+        ids: [{ id: "1" }, { id: "2" }],
+        nested: "transaction.nested",
+      });
       expect(statements).toEqual(
         expect.arrayContaining([
           'create or replace transient table "EFFECT_SNOWFLAKE_EXAMPLE" (ID number(38, 0))',
@@ -227,6 +230,17 @@ describe("runnable example scenarios (fake driver)", () => {
       expect(
         fake.events.filter((event) => event.endsWith(":commit"))
       ).toHaveLength(1);
+      // The nested insert (ID 4) never ran: one single-row insert (ID 3).
+      expect(
+        statements.filter(
+          (text) =>
+            text === 'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?)'
+        )
+      ).toHaveLength(1);
+      expect(fake.bound.map((table) => table.getChild("p1")?.get(0))).toEqual([
+        1n,
+        3n,
+      ]);
       expect(
         fake.events.filter((event) => event.endsWith(":rollback"))
       ).toHaveLength(1);

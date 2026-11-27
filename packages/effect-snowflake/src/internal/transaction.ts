@@ -1,15 +1,26 @@
 /**
  * `withTransaction` over `SqlClient.makeWithTransaction` with ADBC's
- * transaction primitives instead of SQL `BEGIN`/`COMMIT`/`SAVEPOINT` text:
+ * transaction primitives instead of SQL `BEGIN`/`COMMIT`/`SAVEPOINT` text.
  *
  * - begin: `setAutoCommit(false)`. A provided `SqlClient.BeginTransaction`
  *   statement is ignored, as by the other drivers that do not start
- *   transactions with SQL (mssql, libsql).
- * - commit / rollback: ADBC `commit()` / `rollback()`.
- * - nested levels: Snowflake has no savepoints, so `savepoint` fails with
- *   operation `transaction.nested` before the nested body runs.
- * - autocommit is restored before the lease returns the connection; a failed
- *   restore retires it.
+ *   transactions with SQL (mssql, libsql). A failed begin retires the
+ *   connection: whether the session's AUTOCOMMIT changed is unknown.
+ * - commit: ADBC `commit()`. A failed COMMIT has an unknown outcome, so
+ *   `onCommitFailure` attempts a rollback and then retires the connection
+ *   **even when the rollback succeeded**: it never goes back to the pool. The
+ *   caller sees the COMMIT `SqlError`; if the rollback failed too,
+ *   `makeWithTransaction` turns both into defects.
+ * - rollback: ADBC `rollback()`. A failed rollback retires the connection and
+ *   becomes a defect (`makeWithTransaction` runs it under `orDie`). After a
+ *   successful rollback the connection is reused (revalidated first if a native
+ *   call failed during the transaction).
+ * - nested levels: Snowflake has no savepoints. `savepoint` fails with
+ *   operation `transaction.nested` before the nested body runs; nothing was
+ *   started, so the outer transaction is untouched and can still commit if the
+ *   caller catches the error.
+ * - autocommit is restored when the transaction's lease ends, before the
+ *   connection goes back to the pool; a failed restore retires it.
  */
 import { Context, Effect } from "effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -25,8 +36,14 @@ const nested = Effect.fail(
   driverError(SnowflakeOperation.TransactionNested, "unknown")
 );
 
+const retireOnFailure = <A>(
+  pooled: PooledConnection.PooledConnection,
+  effect: Effect.Effect<A, SqlError>
+) => Effect.tapError(effect, () => pooled.retire);
+
 // Runs when the transaction's lease scope closes: after COMMIT or ROLLBACK,
-// before the connection goes back to the pool.
+// before the connection goes back to the pool. A retired connection is never
+// lent again, so its autocommit does not matter.
 const restoreAutoCommit = (pooled: PooledConnection.PooledConnection) =>
   Effect.suspend(() =>
     pooled.state.autoCommit || pooled.state.status === "retired"
@@ -80,11 +97,16 @@ export const make = (
 
         return yield* PooledConnection.lease(pooled);
       }),
-    begin: run((pooled) => pooled.transaction.begin),
+    begin: run((pooled) => retireOnFailure(pooled, pooled.transaction.begin)),
     commit: run((pooled) => pooled.transaction.commit),
-    rollback: run((pooled) => pooled.transaction.rollback),
-    // Never reached: `savepoint` fails first. Fail as well rather than
-    // pretend a savepoint was rolled back.
+    onCommitFailure: run((pooled) =>
+      Effect.ensuring(pooled.transaction.rollback, pooled.retire)
+    ),
+    rollback: run((pooled) =>
+      retireOnFailure(pooled, pooled.transaction.rollback)
+    ),
+    // Never reached: `savepoint` fails first, so no nested level starts. Fail
+    // as well rather than pretend a savepoint was rolled back.
     rollbackSavepoint: () => nested,
     savepoint: () => nested,
     spanAttributes,
