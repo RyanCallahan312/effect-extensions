@@ -7,7 +7,7 @@ import type {
 import { Context, Effect, Layer } from "effect";
 
 import { SnowflakeOperation } from "./operations.ts";
-import { failure } from "./snowflake-error.ts";
+import { fromNativeFailure } from "./snowflake-error.ts";
 import type { SnowflakeError } from "./snowflake-error.ts";
 
 /**
@@ -43,8 +43,9 @@ export type Connection = Pick<
 > & { readonly createStatement: () => Promise<Statement> };
 
 /**
- * Loader service required by `makeWithDriver` for alternate native loading or
- * controlled tests. `open` must map native failures to sanitized Snowflake errors.
+ * Loader service required by `SnowflakeClient.make` and the `*WithDriver`
+ * layers, for alternate native loading or controlled tests. `open` must map
+ * native failures to sanitized Snowflake errors (see `fromNativeFailure`).
  * Use {@link layer} for the standard Apache Arrow implementation.
  * @since 0.1.0
  */
@@ -61,7 +62,8 @@ export class AdbcDriver extends Context.Service<
 /**
  * Standard loader layer. Importing it does not load the native addon; `open` does.
  * Addon import failures use operation `driver.load`; database construction failures
- * use `database.open`. Raw native messages and causes are excluded from both.
+ * use `database.open`. Only the SQLSTATE, vendor code, and ADBC status survive;
+ * raw native messages and causes are excluded from both.
  * @since 0.1.0
  */
 export const layer = Layer.succeed(
@@ -70,12 +72,14 @@ export const layer = Layer.succeed(
     open: Effect.fn("Snowflake.AdbcDriver.open")(
       function* openDatabase(options) {
         const { AdbcDatabase } = yield* Effect.tryPromise({
-          catch: failure(SnowflakeOperation.DriverLoad),
+          catch: (cause) =>
+            fromNativeFailure(cause, SnowflakeOperation.DriverLoad),
           try: () => import("@apache-arrow/adbc-driver-manager"),
         });
 
         return yield* Effect.try({
-          catch: failure(SnowflakeOperation.DatabaseOpen),
+          catch: (cause) =>
+            fromNativeFailure(cause, SnowflakeOperation.DatabaseOpen),
           try: () => new AdbcDatabase(options),
         });
       }

@@ -1,0 +1,344 @@
+/**
+ * Snowflake client for `effect/sql`, over Apache Arrow ADBC and a connection
+ * pool.
+ *
+ * `SnowflakeClient` is a `SqlClient`: tagged-template statements with `?`
+ * binds, `sql.insert`/`sql.update`/`sql.in` helpers, row streams, `reserve`,
+ * and `withTransaction`. Rows are plain objects decoded losslessly from Arrow
+ * (see `SnowflakeTypes`); `client.arrow` is the lower-level Arrow surface
+ * (see `SnowflakeArrow`).
+ *
+ * Identifiers: `sql("my_table")` and the insert/update helpers quote names
+ * exactly as given (`"my_table"`), as every Effect driver does. Snowflake
+ * treats quoted names as case-sensitive and folds unquoted names to upper
+ * case, so a table created as `create table my_table` is `"MY_TABLE"`. Use
+ * `transformQueryNames` to map application names (e.g. upper-case them) and
+ * `transformResultNames` for result columns, which arrive upper-case unless
+ * the query aliased them with quotes.
+ *
+ * Errors are `SqlError`s whose reason `cause` is a sanitized `SnowflakeError`
+ * (operation label, SQLSTATE, vendor code, ADBC status; never native messages,
+ * SQL text or bind values) unless `exposeRawCause` is set.
+ *
+ * @since 0.4.0
+ */
+import type { DataType } from "apache-arrow";
+import { Config, Context, Effect, Layer, Option, pipe } from "effect";
+import type { Duration, Redacted, Scope } from "effect";
+import * as Reactivity from "effect/reactivity/Reactivity";
+import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
+
+import { layer as driverLayer } from "./adbc-driver.ts";
+import type { AdbcDriver } from "./adbc-driver.ts";
+import * as InternalArrow from "./internal/arrow.ts";
+import * as Compiler from "./internal/compiler.ts";
+import * as Pool from "./internal/pool.ts";
+import * as PooledConnection from "./internal/pooled-connection.ts";
+import * as Transaction from "./internal/transaction.ts";
+import type { ArrowClient } from "./snowflake-arrow.ts";
+import type { DecodeOptions } from "./snowflake-types.ts";
+
+/**
+ * @since 0.4.0
+ */
+// oxlint-disable-next-line no-redeclare -- The type below intentionally shares the symbol's name, as in Effect's drivers.
+export const TypeId: unique symbol = Symbol.for(
+  "@rc312/effect-snowflake/SnowflakeClient"
+);
+
+/**
+ * @since 0.4.0
+ */
+export type TypeId = typeof TypeId;
+
+/**
+ * A `SqlClient` for Snowflake with typed binds and the Arrow surface.
+ *
+ * `withTransaction` turns autocommit off on one pooled connection and commits
+ * or rolls back through ADBC. Every statement, Arrow call and concurrent fiber
+ * inside it uses that connection, one statement at a time. Nested
+ * `withTransaction` fails with operation `transaction.nested` (Snowflake has
+ * no savepoints) without running the nested effect; catching that error
+ * leaves the outer transaction usable. `SqlClient.BeginTransaction` is
+ * ignored. Snowflake DDL commits implicitly, so keep DDL out of transactions.
+ *
+ * A row stream holds its connection until it ends or is closed. Inside a
+ * transaction (or on a reserved connection), another statement issued while a
+ * stream is open fails at once with operation `connection.busy`, instead of
+ * waiting for a stream that may never end.
+ *
+ * @since 0.4.0
+ */
+// oxlint-disable-next-line no-redeclare -- The service tag below intentionally shares this interface's name.
+export interface SnowflakeClient extends SqlClient.SqlClient {
+  readonly [TypeId]: TypeId;
+  readonly config: SnowflakeClientConfig;
+  /** The lower-level Arrow surface; see `SnowflakeArrow`. */
+  readonly arrow: ArrowClient;
+  /**
+   * A bind value with an explicit Arrow type instead of the default mapping,
+   * e.g. ``sql`select ${sql.param(new Utf8(), "2024-01-01 00:00:00.123456789")}::timestamp_ntz` ``.
+   */
+  readonly param: <T extends DataType>(
+    type: T,
+    value: T["TValue"] | null
+  ) => Statement.Fragment;
+}
+
+/**
+ * @since 0.4.0
+ */
+// oxlint-disable-next-line no-redeclare -- The service tag intentionally shares the interface's name, as in Effect's drivers.
+export const SnowflakeClient = Context.Service<SnowflakeClient>(
+  "@rc312/effect-snowflake/SnowflakeClient"
+);
+
+/**
+ * Connection, pool, and statement settings. Named connection fields override
+ * `databaseOptions`; credentials are revealed only while constructing the
+ * native database options.
+ * @since 0.4.0
+ */
+export interface SnowflakeClientConfig {
+  /** Snowflake account identifier, for example `myorg-myaccount`. */
+  readonly account: string;
+  /** Login user. Some native authentication methods obtain identity elsewhere. */
+  readonly username?: string | undefined;
+  /** Login password. */
+  readonly password?: Redacted.Redacted<string> | undefined;
+  /** Default database for unqualified names; also the span `db.namespace`. */
+  readonly database?: string | undefined;
+  /** Default schema within the selected database. */
+  readonly schema?: string | undefined;
+  /** Compute warehouse used to execute queries. */
+  readonly warehouse?: string | undefined;
+  /** Snowflake role to activate for each session. */
+  readonly role?: string | undefined;
+  /** ADBC authentication name; the driver defaults to `auth_snowflake`. These differ from SDK authenticator names. */
+  readonly authenticator?:
+    | "auth_snowflake"
+    | "auth_oauth"
+    | "auth_ext_browser"
+    | "auth_okta"
+    | "auth_jwt"
+    | "auth_mfa"
+    | "auth_pat"
+    | "auth_wif"
+    | undefined;
+  /** Authentication token, passed as the native `auth_token` option. */
+  readonly token?: Redacted.Redacted<string> | undefined;
+  /** Inline PKCS#8 PEM used with `auth_jwt`. */
+  readonly privateKey?: Redacted.Redacted<string> | undefined;
+  /** Passphrase for an encrypted inline PKCS#8 PEM. */
+  readonly privateKeyPass?: Redacted.Redacted<string> | undefined;
+  /** Path to a native-driver-supported private-key file; not inline PEM. */
+  readonly privateKeyPath?: string | undefined;
+  /** Driver name or absolute library/manifest path. Defaults to `snowflake`. */
+  readonly driver?: string | undefined;
+  /** Additional driver manifest directories, searched before standard locations. */
+  readonly manifestSearchPaths?: readonly string[] | undefined;
+  /** Advanced native options. Redact every value, including connection URIs. */
+  readonly databaseOptions?:
+    | Readonly<Record<string, Redacted.Redacted<string>>>
+    | undefined;
+
+  /** Connections kept open. Defaults to `0`: connections open on demand. */
+  readonly minConnections?: number | undefined;
+  /** Upper bound on native connections. Defaults to `10`. */
+  readonly maxConnections?: number | undefined;
+  /** Age after which a connection is closed and replaced. Defaults to 45 minutes. */
+  readonly connectionTTL?: Duration.Input | undefined;
+  /**
+   * Bound on waiting for, opening, and validating a lease. Defaults to 30
+   * seconds; expiry fails with a `ConnectionError`, operation `pool.acquire`.
+   */
+  readonly acquireTimeout?: Duration.Input | undefined;
+  /**
+   * Open one connection while the client is made. A failed handshake is
+   * logged and tolerated: the client is still made and a later lease connects
+   * again. Defaults to `false`.
+   */
+  readonly warmUp?: boolean | undefined;
+  /**
+   * Session `STATEMENT_TIMEOUT_IN_SECONDS`, set on every connection when it
+   * opens. Rounded up to whole seconds, at most 604800. Unset keeps the
+   * account/user/warehouse value.
+   */
+  readonly statementTimeout?: Duration.Input | undefined;
+  /**
+   * Put the raw native error on `SqlError` reasons instead of the sanitized
+   * `SnowflakeError`. Raw errors can contain SQL text, bind values, and
+   * account details. Defaults to `false`.
+   */
+  readonly exposeRawCause?: boolean | undefined;
+  /** Per-kind result decoding overrides; see `SnowflakeTypes.DecodeOptions`. */
+  readonly typeMapping?: DecodeOptions | undefined;
+
+  /** Extra attributes for every statement and transaction span. */
+  readonly spanAttributes?:
+    | Readonly<Record<string, string | number | boolean>>
+    | undefined;
+  /** Rename result columns, e.g. `(name) => name.toLowerCase()`. */
+  readonly transformResultNames?: ((name: string) => string) | undefined;
+  /** Rename identifiers in statements, e.g. `(name) => name.toUpperCase()`. */
+  readonly transformQueryNames?: ((name: string) => string) | undefined;
+}
+
+/**
+ * The Snowflake statement compiler: `?` placeholders, `"`-quoted identifiers,
+ * multi-row `VALUES` for `sql.insert`, and `FROM (VALUES …) AS alias(columns)`
+ * for `sql.updateValues`. `.returning(…)` throws while compiling: Snowflake
+ * has no `RETURNING`. Its `dialect` is `sqlite` (effect/sql has no Snowflake
+ * dialect), so branch on `sql.driver === "snowflake"` rather than
+ * `onDialect`.
+ * @since 0.4.0
+ */
+export const makeCompiler: (
+  transform?: (name: string) => string
+) => Statement.Compiler = Compiler.makeCompiler;
+
+// Statement.make's required "no row transform" argument.
+const noRowTransform = undefined;
+
+const spanAttributesOf = (config: SnowflakeClientConfig) => {
+  const attributes: [string, unknown][] = [
+    ...Object.entries(config.spanAttributes ?? {}),
+    ["db.system.name", "snowflake"],
+  ];
+
+  if (config.database !== undefined) {
+    attributes.push(["db.namespace", config.database]);
+  }
+
+  return attributes;
+};
+
+/**
+ * Make a pooled client. Fails only for invalid options or a driver/database
+ * that cannot load, never because a handshake failed (see `warmUp`). Closing
+ * the scope stops new leases, waits for leased connections, then closes every
+ * connection and the database.
+ * @since 0.4.0
+ */
+export const make = Effect.fnUntraced(function* makeClient(
+  config: SnowflakeClientConfig
+): Effect.fn.Return<
+  SnowflakeClient,
+  SqlError,
+  Scope.Scope | Reactivity.Reactivity | AdbcDriver
+> {
+  const pool = yield* Pool.make(config);
+  const compiler = makeCompiler(config.transformQueryNames);
+  const spanAttributes = spanAttributesOf(config);
+
+  const transformRows =
+    config.transformResultNames === undefined
+      ? undefined
+      : Statement.defaultTransforms(config.transformResultNames).array;
+
+  // Each lease gets its own face, which stops working when the lease ends.
+  const acquirer = pool.acquire.pipe(Effect.flatMap(PooledConnection.lease));
+
+  const transactionService = Transaction.makeService();
+
+  const getConnection = pipe(
+    Effect.serviceOption(transactionService),
+    Effect.flatMap(
+      Option.match({
+        onNone: () => acquirer,
+        onSome: ([connection]) => Effect.succeed(connection),
+      })
+    )
+  );
+
+  const client = yield* SqlClient.make({
+    acquirer,
+    compiler,
+    driver: "snowflake",
+    spanAttributes,
+    transactionService,
+    transformRows,
+  });
+
+  // SAFETY: `TypeId` is the unique symbol; the object literal only widens it.
+  const snowflake: SnowflakeClient = Object.assign(client, {
+    [TypeId]: TypeId as TypeId,
+    arrow: InternalArrow.make(pool.acquire, transactionService, spanAttributes),
+    config,
+    param: Compiler.param,
+    withTransaction: Transaction.make(pool, transactionService, spanAttributes),
+    // `SqlClient.make` returns the client itself when there is no result
+    // transform, which would keep `transformQueryNames`; drop both.
+    withoutTransforms(this: SnowflakeClient) {
+      const statement = Statement.make(
+        getConnection,
+        compiler.withoutTransform,
+        spanAttributes,
+        noRowTransform
+      );
+
+      const plain: SnowflakeClient = Object.assign(statement, this, statement, {
+        withoutTransforms: () => plain,
+      });
+
+      return Object.assign(plain, { safe: plain });
+    },
+  });
+
+  return Object.assign(snowflake, { safe: snowflake });
+});
+
+const contextOf = (client: SnowflakeClient) =>
+  Context.make(SnowflakeClient, client).pipe(
+    Context.add(SqlClient.SqlClient, client)
+  );
+
+/**
+ * Provide `SnowflakeClient` and `SqlClient` (the same client), with
+ * `Reactivity` provided and `AdbcDriver` left to the caller.
+ * @since 0.4.0
+ */
+export const layerWithDriver = (
+  config: SnowflakeClientConfig
+): Layer.Layer<SqlClient.SqlClient | SnowflakeClient, SqlError, AdbcDriver> =>
+  Layer.effectContext(pipe(make(config), Effect.map(contextOf))).pipe(
+    Layer.provide(Reactivity.layer)
+  );
+
+/**
+ * As {@link layerWithDriver}, reading the config when the layer is built.
+ * @since 0.4.0
+ */
+export const layerConfigWithDriver = (
+  config: Config.Wrap<SnowflakeClientConfig>
+): Layer.Layer<
+  SqlClient.SqlClient | SnowflakeClient,
+  Config.ConfigError | SqlError,
+  AdbcDriver
+> =>
+  Layer.effectContext(
+    Config.unwrap(config).pipe(Effect.flatMap(make), Effect.map(contextOf))
+  ).pipe(Layer.provide(Reactivity.layer));
+
+/**
+ * Provide `SnowflakeClient` and `SqlClient` with the standard ADBC driver.
+ * @since 0.4.0
+ */
+export const layer = (
+  config: SnowflakeClientConfig
+): Layer.Layer<SqlClient.SqlClient | SnowflakeClient, SqlError> =>
+  layerWithDriver(config).pipe(Layer.provide(driverLayer));
+
+/**
+ * As {@link layer}, reading the config (a `Config` or a record of `Config`
+ * fields) when the layer is built.
+ * @since 0.4.0
+ */
+export const layerConfig = (
+  config: Config.Wrap<SnowflakeClientConfig>
+): Layer.Layer<
+  SqlClient.SqlClient | SnowflakeClient,
+  Config.ConfigError | SqlError
+> => layerConfigWithDriver(config).pipe(Layer.provide(driverLayer));

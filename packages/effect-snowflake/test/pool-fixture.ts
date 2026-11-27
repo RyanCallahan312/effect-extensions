@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { inspect } from "node:util";
 
+import type { ConnectOptions } from "@apache-arrow/adbc-driver-manager";
 import { AdbcError } from "@apache-arrow/adbc-driver-manager/dist/error.js";
 import {
   Int32,
@@ -114,6 +115,7 @@ export const fakeDriver = () => {
   const results = new Map<string, Table>();
   const bound: Table[] = [];
   const events: string[] = [];
+  const inputs: ConnectOptions[] = [];
   let open = 0;
   let databaseCloses = 0;
   let maxOpen = 0;
@@ -173,7 +175,10 @@ export const fakeDriver = () => {
     try {
       // Let other fibers interleave, so overlapping calls are observable.
       await setImmediate();
-      await gate(key);
+
+      // Gates are independent, so they can be awaited together.
+      await Promise.all(keys.map(gate));
+
       check(...keys);
 
       return await run();
@@ -315,7 +320,14 @@ export const fakeDriver = () => {
 
   const layer = Layer.succeed(
     AdbcDriver,
-    AdbcDriver.of({ open: () => Effect.succeed(database) })
+    AdbcDriver.of({
+      open: (input) =>
+        Effect.sync(() => {
+          inputs.push(input);
+
+          return database;
+        }),
+    })
   );
 
   return {
@@ -337,7 +349,6 @@ export const fakeDriver = () => {
     fail: (key: string, error: Failure = adbcError(), skip = 0) => {
       failures.set(key, [...(failures.get(key) ?? []), { error, skip }]);
     },
-    /** Hold calls with this key until `release`; `entered` resolves on the first. */
     hold: (key: string) => {
       const pending = Promise.withResolvers<boolean>();
       const reached = Promise.withResolvers<boolean>();
@@ -352,6 +363,9 @@ export const fakeDriver = () => {
         },
       };
     },
+    /** Hold calls with this key until `release`; `entered` resolves on the first. */
+    /** Options passed to `AdbcDriver.open`, one per opened database. */
+    inputs,
     layer,
     get maxOpen() {
       return maxOpen;

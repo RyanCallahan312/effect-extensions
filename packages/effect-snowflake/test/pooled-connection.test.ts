@@ -73,9 +73,123 @@ describe("pooled connection", () => {
       const failed = yield* Effect.flip(Effect.scoped(open(fake)));
 
       expect(failed.reason).toBeInstanceOf(ConnectionError);
+      // Part of establishing the connection, so labelled `connect`.
+      expect(failed.reason.operation).toBe(SnowflakeOperation.Connect);
       expectSanitized(failed);
       expect(fake.connections[0]?.closes).toBe(1);
     })
+  );
+
+  it.effect(
+    "labels session setup failures connect, with the connection fallback",
+    () =>
+      Effect.gen(function* sessionSetupFails() {
+        const fake = fakeDriver();
+        fake.fail("execute", adbcError({ code: "Internal" }));
+
+        const failed = yield* Effect.flip(
+          Effect.scoped(open(fake, { statementTimeoutSeconds: 60 }))
+        );
+
+        expect(failed.reason).toBeInstanceOf(ConnectionError);
+        expect(failed.reason.operation).toBe(SnowflakeOperation.Connect);
+        expectSanitized(failed);
+      })
+  );
+
+  it.effect("keeps statement labels once the connection is open", () =>
+    Effect.gen(function* labelsAfterOpen() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      fake.fail("query", adbcError({ code: "Internal" }));
+
+      const failed = yield* Effect.flip(
+        connection.execute("SELECT 1", [], noTransform)
+      );
+
+      expect(failed.reason).toBeInstanceOf(UnknownError);
+      expect(failed.reason.operation).toBe(SnowflakeOperation.Query);
+    }).pipe(Effect.scoped)
+  );
+
+  it.effect("hands users a lease-scoped face without pool internals", () =>
+    Effect.gen(function* hidesInternals() {
+      const fake = fakeDriver();
+      const pooled = yield* open(fake);
+      const scope = yield* Scope.make();
+
+      const face = yield* PooledConnection.lease(pooled).pipe(
+        Scope.provide(scope)
+      );
+
+      expect(Object.keys(face).toSorted()).toEqual([
+        "execute",
+        "executeRaw",
+        "executeStream",
+        "executeUnprepared",
+        "executeValues",
+        "executeValuesUnprepared",
+      ]);
+      expect(yield* PooledConnection.internalsOf(face)).toBe(pooled);
+      expect(yield* face.execute("SELECT 1", [], noTransform)).toEqual([
+        { n: 1 },
+      ]);
+
+      // Once the lease ends, the face refuses work instead of running on a
+      // connection that may belong to another lease.
+      yield* Scope.close(scope, Exit.void);
+
+      const ended = yield* Effect.flip(
+        face.execute("SELECT 1", [], noTransform)
+      );
+
+      expect(ended.reason.operation).toBe(SnowflakeOperation.Closed);
+
+      const endedStream = yield* Effect.flip(
+        Stream.runDrain(face.executeStream("SELECT 1", [], noTransform))
+      );
+
+      expect(endedStream.reason.operation).toBe(SnowflakeOperation.Closed);
+
+      const internalsAfter = yield* Effect.flip(
+        PooledConnection.internalsOf(face)
+      );
+
+      expect(internalsAfter.reason.operation).toBe(SnowflakeOperation.Closed);
+
+      const notAFace = yield* Effect.exit(PooledConnection.internalsOf(pooled));
+      expect(Exit.isFailure(notAFace)).toBe(true);
+    }).pipe(Effect.scoped)
+  );
+
+  it.effect(
+    "fails other statements fast while a stream holds the connection",
+    () =>
+      Effect.gen(function* busyWhileStreaming() {
+        const fake = fakeDriver();
+        fake.results.set("SELECT n", batches(3));
+        const pooled = yield* open(fake);
+
+        const outcome = yield* pooled
+          .executeStream("SELECT n", [], noTransform)
+          .pipe(
+            Stream.mapEffect(() =>
+              Effect.flip(pooled.execute("SELECT 1", [], noTransform))
+            ),
+            Stream.take(1),
+            Stream.runCollect
+          );
+
+        const [busy] = outcome;
+        expect(busy?.reason).toBeInstanceOf(UnknownError);
+        expect(busy?.reason.operation).toBe(SnowflakeOperation.ConnectionBusy);
+        expect(busy?.reason.isRetryable).toBe(false);
+
+        // The stream ended, so the connection takes statements again.
+        expect(pooled.state.streaming).toBe(false);
+        const rows = yield* pooled.execute("SELECT 1", [], noTransform);
+        expect(rows).toEqual([{ n: 1 }]);
+      }).pipe(Effect.scoped)
   );
 
   it.effect("decodes rows to plain objects with SnowflakeTypes defaults", () =>

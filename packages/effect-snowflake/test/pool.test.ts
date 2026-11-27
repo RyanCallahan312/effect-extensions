@@ -8,9 +8,9 @@ import {
 import { TestClock } from "effect/testing";
 import { describe, expect } from "vitest";
 
-import type { PoolConfig } from "../src/internal/config.ts";
 import * as SnowflakePool from "../src/internal/pool.ts";
 import { SnowflakeOperation } from "../src/operations.ts";
+import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
 import {
   adbcError,
   batches,
@@ -24,7 +24,7 @@ import {
 
 type Fake = ReturnType<typeof fakeDriver>;
 
-const makePool = (fake: Fake, config: PoolConfig = {}) =>
+const makePool = (fake: Fake, config: Partial<SnowflakeClientConfig> = {}) =>
   SnowflakePool.make({ ...options, ...config }).pipe(
     Effect.provide(fake.layer)
   );
@@ -351,7 +351,7 @@ describe("pool", () => {
 
   it.effect("rejects invalid pool options with operation options", () =>
     Effect.gen(function* invalid() {
-      const configs: PoolConfig[] = [
+      const configs: Partial<SnowflakeClientConfig>[] = [
         { maxConnections: 0 },
         { maxConnections: 2, minConnections: 3 },
         { minConnections: 1.5 },

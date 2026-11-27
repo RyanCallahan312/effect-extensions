@@ -1,4 +1,4 @@
-import type { SnowflakeOptions } from "@rc312/effect-snowflake";
+import type { SnowflakeClientConfig } from "@rc312/effect-snowflake/SnowflakeClient";
 import { Config, Effect, Option, Redacted } from "effect";
 
 /** Shared environment recipe for the runnable examples and live E2E suite. */
@@ -41,7 +41,7 @@ export const optionsFromEnv = Effect.fn("Snowflake.Example.options")(
       token: Config.option(Config.Redacted("SNOWFLAKE_TOKEN")),
     });
 
-    const options: SnowflakeOptions = {
+    const options: SnowflakeClientConfig = {
       ...settings,
       databaseOptions: {
         "adbc.snowflake.sql.client_option.client_timeout": Redacted.make("30s"),

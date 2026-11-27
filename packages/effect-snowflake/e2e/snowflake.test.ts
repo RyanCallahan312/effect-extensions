@@ -1,27 +1,26 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { make } from "@rc312/effect-snowflake";
 import type { SnowflakeClient } from "@rc312/effect-snowflake";
-import { Effect } from "effect";
+import { Effect, Exit, Layer, Scope } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
-import { optionsFromEnv } from "../examples/options.ts";
+import { live as liveLayer } from "../examples/run.ts";
 import {
+  arrowExample,
   queryExample,
   streamExample,
   transactionExample,
 } from "../examples/scenarios.ts";
 
-const live = <A, E>(use: (client: SnowflakeClient) => Effect.Effect<A, E>) =>
-  Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* connectAndRun() {
-        const options = yield* optionsFromEnv();
-
-        return yield* use(yield* make(options));
-      })
-    )
-  );
+// Each case builds its own client (and pool) from the environment.
+const live = <A, E>(
+  program: Effect.Effect<
+    A,
+    E,
+    SqlClient.SqlClient | SnowflakeClient.SnowflakeClient
+  >
+) => Effect.runPromise(program.pipe(Effect.provide(liveLayer)));
 
 // Opt in at the test-process boundary. Ordinary unit tests never contact Snowflake.
 describe(
@@ -29,10 +28,10 @@ describe(
   { concurrency: false, skip: process.env.SNOWFLAKE_E2E !== "1" },
   () => {
     it(
-      "binds a precision-sensitive int64, text, boolean, and typed null",
+      "binds a precision-sensitive int64, text, boolean, and null",
       { timeout: 120_000 },
       async () => {
-        assert.deepEqual(await live(queryExample), {
+        assert.deepEqual(await live(queryExample()), {
           enabled: true,
           id: "9007199254740993",
           label: "hello ? -- Snowflake",
@@ -42,39 +41,37 @@ describe(
     );
 
     it(
-      "drains batches and reuses a connection after early termination",
+      "drains a row stream and reuses the pool after early termination",
       { timeout: 120_000 },
       async () => {
-        const result = await live(streamExample);
-        assert.equal(result.totalRows, 1000);
-        assert.ok(
-          result.firstBatchRows > 0 && result.firstBatchRows <= 100_000
-        );
-        assert.equal(result.status, "ok");
+        assert.deepEqual(await live(streamExample()), {
+          firstRows: 10,
+          status: "ok",
+          totalRows: 1000,
+        });
       }
     );
 
     it(
-      "commits one insert, rolls another back, and cleans up its temporary table",
+      "commits a multi-row insert, rolls another back, and drops its table",
       { timeout: 120_000 },
       async () => {
-        assert.deepEqual(await live(transactionExample), [{ id: "1" }]);
+        assert.deepEqual(await live(transactionExample()), [
+          { id: "1" },
+          { id: "2" },
+        ]);
       }
     );
 
     it(
-      "retains schema when a native query returns no rows",
+      "binds Arrow parameters and retains schema for an empty Arrow result",
       { timeout: 120_000 },
       async () => {
-        const table = await live((client) =>
-          client.query('select 1::varchar as "id" where false')
-        );
-
-        assert.equal(table.numRows, 0);
-        assert.deepEqual(
-          table.schema.fields.map((field) => field.name),
-          ["id"]
-        );
+        assert.deepEqual(await live(arrowExample()), {
+          emptyColumns: ["id"],
+          emptyRows: 0,
+          id: "9007199254740993",
+        });
       }
     );
 
@@ -82,13 +79,18 @@ describe(
       "rejects a retained client after the owning scope closes",
       { timeout: 120_000 },
       async () => {
-        const client = await live((db) => Effect.succeed(db));
-
         const error = await Effect.runPromise(
-          client.query("select 1").pipe(Effect.flip)
+          Effect.gen(function* retainClient() {
+            const scope = yield* Scope.make();
+            const context = yield* Layer.buildWithScope(liveLayer, scope);
+            const sql = yield* Effect.provide(SqlClient.SqlClient, context);
+            yield* Scope.close(scope, Exit.void);
+
+            return yield* Effect.flip(sql`select 1`);
+          })
         );
 
-        assert.equal(error.operation, "closed");
+        assert.equal(error.reason.operation, "closed");
       }
     );
   }
