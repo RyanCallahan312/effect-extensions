@@ -87,8 +87,9 @@ export type TypeId = typeof TypeId;
  * Interrupting a statement cancels it (see `cancelTimeout`): the interrupted
  * fiber returns once the statement stops, or after `cancelTimeout` at most.
  * Interrupting `withTransaction` while a statement runs rolls back if that
- * statement stopped in time; otherwise the transaction is **abandoned**
- * without a ROLLBACK call (the connection is busy), the connection is
+ * statement stopped in time and no cancel sent for it can still land;
+ * otherwise the transaction is **abandoned** without a ROLLBACK call, the
+ * connection is
  * retired, and Snowflake rolls the transaction back when the session ends at
  * the deferred close (or when the session expires). Either way the result is
  * an interruption, never a defect, and nothing is committed.
@@ -441,7 +442,10 @@ const spanAttributesOf = (config: SnowflakeClientConfig) => {
  * operation `closed`; statements in flight fail with `closed` and are
  * cancelled; open streams are released (a consumer still holding one sees
  * `closed` on its next pull); every connection, the control connection, and
- * the database are closed. A connection whose native call did not return in
+ * the database are closed, in that order even when the caller's scope runs
+ * its finalizers in parallel. A COMMIT still waiting for its connection (e.g.
+ * behind a stream a forked fiber left open) fails as a failed COMMIT
+ * without running. A connection whose native call did not return in
  * time is closed in the background when it does; until then its libuv
  * thread, native handles and Snowflake session stay allocated and Node's
  * event loop stays alive (so the process does not exit on its own), and the

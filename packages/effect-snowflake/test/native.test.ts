@@ -1,12 +1,17 @@
 import { setImmediate } from "node:timers/promises";
 
 import { it } from "@effect/vitest";
-import { Duration, Effect, Exit, Fiber } from "effect";
+import { Deferred, Duration, Effect, Exit, Fiber } from "effect";
 import { MaxOpsBeforeYield } from "effect/Scheduler";
 import { describe, expect } from "vitest";
 
 import { SnowflakeOperation } from "../src/index.ts";
-import { callNative, initialState, release } from "../src/internal/native.ts";
+import {
+  callNative,
+  initialState,
+  release,
+  shutdown,
+} from "../src/internal/native.ts";
 import type { Cancellation, Cleanup } from "../src/internal/native.ts";
 import { secret, until } from "./pool-fixture.ts";
 
@@ -138,6 +143,77 @@ describe("native calls", () => {
 
         expect(Exit.isFailure(exit)).toBe(true);
         expect(seen).toEqual([]);
+      })
+  );
+});
+
+describe("results that arrive for nobody", () => {
+  // The window between the native promise settling (in-flight latch cleared)
+  // and the value reaching its caller. Only fibers awaiting the latch run in
+  // it; this one starts the connection's shutdown there, which fails the
+  // caller with `closed` and finds nothing in flight.
+  it.effect(
+    "releases a result whose caller shutdown detached after it settled",
+    () =>
+      Effect.gen(function* settledThenDetached() {
+        const state = initialState(noCancel, {});
+        const released: string[] = [];
+        const value = Promise.withResolvers<string>();
+
+        const cleanup = (name: string): Cleanup => ({
+          operation: SnowflakeOperation.ReaderClose,
+          options: {},
+          run: async () => {
+            released.push(name);
+            await setImmediate();
+          },
+        });
+
+        const caller = yield* Effect.forkChild(
+          Effect.exit(
+            callNative(
+              state,
+              SnowflakeOperation.Query,
+              () => value.promise,
+              {},
+              {
+                orphan: {
+                  operation: SnowflakeOperation.ReaderClose,
+                  run: async () => {
+                    released.push("reader");
+                    await setImmediate();
+                  },
+                },
+              }
+            )
+          )
+        );
+
+        yield* Effect.promise(() => until(() => state.inFlight !== undefined));
+        const { inFlight } = state;
+
+        if (inFlight === undefined) {
+          throw new Error("expected a call in flight");
+        }
+
+        const closing = yield* Effect.forkChild(
+          Effect.andThen(
+            Deferred.await(inFlight.settled),
+            shutdown(state, cleanup("connection"))
+          )
+        );
+
+        yield* Effect.yieldNow;
+
+        value.resolve("reader");
+        const exit = yield* Fiber.join(caller);
+        yield* Fiber.join(closing);
+        yield* Effect.promise(() =>
+          until(() => released.length === 2, 50)
+        ).pipe(Effect.ignore);
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(released).toEqual(["reader", "connection"]);
       })
   );
 });

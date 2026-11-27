@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
 import { Int64, Table, tableFromArrays, Utf8 } from "apache-arrow";
 import { Effect, Exit, Fiber, Scope, Stream } from "effect";
+import { MaxOpsBeforeYield } from "effect/Scheduler";
 import {
   ConnectionError,
   SqlSyntaxError,
@@ -21,6 +22,7 @@ import {
   secretBind,
   secretSql,
   textTable,
+  until,
 } from "./pool-fixture.ts";
 
 const settings: ConnectionSettings = {
@@ -568,4 +570,57 @@ describe("pooled connection", () => {
       expect(closed.reason.operation).toBe(SnowflakeOperation.Closed);
     })
   );
+});
+
+describe("pooled connection shutdown order", () => {
+  // Shutdown fails the waiting caller (whose scope then releases the
+  // statement behind the in-flight call) and waits for the call itself; the
+  // reader that arrives late must still be released before its statement.
+  for (const ops of [undefined, 3, 4, 5, 6, 8, 16, 64] as const) {
+    it.effect(
+      `releases a late reader before its statement when the call settles during shutdown (MaxOpsBeforeYield ${ops ?? "default"})`,
+      () =>
+        Effect.gen(function* lateReader() {
+          const fake = fakeDriver();
+          const scope = yield* Scope.make();
+          const connection = yield* Scope.provide(open(fake), scope);
+          const held = fake.hold("query:SELECT slow");
+
+          const running = yield* Effect.forkChild(
+            Effect.exit(connection.arrow.query("SELECT slow"))
+          );
+
+          yield* Effect.promise(() => held.entered);
+          const mark = fake.events.length;
+
+          const closing = yield* Effect.forkChild(
+            Scope.close(scope, Exit.void)
+          );
+
+          yield* Effect.yieldNow;
+          held.release();
+          yield* Fiber.join(closing);
+          yield* Fiber.join(running);
+          yield* Effect.promise(() =>
+            until(() => fake.connections[0]?.closes === 1)
+          );
+
+          expect(
+            fake.events
+              .slice(mark)
+              .filter((event) =>
+                /^1:(?:reader|statement|connection)\./u.test(event)
+              )
+          ).toEqual([
+            "1:reader.close",
+            "1:statement.close",
+            "1:connection.close",
+          ]);
+        }).pipe(
+          ops === undefined
+            ? (effect) => effect
+            : Effect.provideService(MaxOpsBeforeYield, ops)
+        )
+    );
+  }
 });

@@ -34,10 +34,11 @@ import { Table } from "apache-arrow";
 import {
   Array as Arr,
   Cause,
+  Context,
   Deferred,
   Effect,
+  Exit,
   Predicate,
-  Semaphore,
   Stream,
 } from "effect";
 import type { Result, Scope } from "effect";
@@ -61,6 +62,7 @@ import {
   callNative,
   callNativeSync,
   initialState,
+  promoteUnsafe,
   quarantineUnsafe,
   register,
   releaseHandle,
@@ -73,7 +75,12 @@ import type {
   ConnectionState,
   NativeCallOptions,
 } from "./native.ts";
-import { classifyError, driverError, outcomeUnknown } from "./sql-error.ts";
+import {
+  classifyError,
+  driverError,
+  mappingError,
+  outcomeUnknown,
+} from "./sql-error.ts";
 import type { ClassifyOptions } from "./sql-error.ts";
 
 export type { ConnectionState, ConnectionStatus } from "./native.ts";
@@ -144,6 +151,16 @@ export interface PooledConnection extends Connection {
 
 type Reader = Awaited<ReturnType<Statement["executeQuery"]>>;
 
+/** A caller waiting for a connection's permit. */
+interface PermitWaiter {
+  /** Wakes the caller with `closed`; registered in `state.waiters`. */
+  readonly closed: () => void;
+  /** The permit was handed to this waiter. */
+  granted: boolean;
+  /** Set once the waiter is queued. */
+  resume: ((effect: Effect.Effect<undefined, SqlError>) => void) | undefined;
+}
+
 const closeReader = async (reader: Reader) => {
   await reader.cancel();
 };
@@ -158,6 +175,20 @@ interface Lease {
 const registry = new WeakMap<Connection, Lease>();
 
 const leaseEnded = () => driverError(SnowflakeOperation.Closed, "unknown");
+
+const closedError = () => driverError(SnowflakeOperation.Closed, "unknown");
+
+const busyError = () =>
+  driverError(SnowflakeOperation.ConnectionBusy, "unknown");
+
+// Whether the lease a call came through is still active. A face provides it
+// around every call, so a call that waited for the connection checks again
+// once it has it: the lease may have ended (and the connection gone to
+// someone else) meanwhile. Calls made by the pool itself are always active.
+const LeaseActive = Context.Reference<() => boolean>(
+  "@rc312/effect-snowflake/internal/LeaseActive",
+  { defaultValue: () => () => true }
+);
 
 /**
  * The pooled connection behind an active face from {@link lease}. A face
@@ -194,8 +225,12 @@ export const lease = Effect.fnUntraced(function* leaseFace(
     })
   );
 
+  const active = () => entry.active;
+
   const guard = <A>(run: () => Effect.Effect<A, SqlError>) =>
-    Effect.suspend(() => (entry.active ? run() : Effect.fail(leaseEnded())));
+    Effect.suspend(() =>
+      entry.active ? run() : Effect.fail(leaseEnded())
+    ).pipe(Effect.provideService(LeaseActive, active));
 
   const face: Connection = {
     execute: (sql, params, transformRows) =>
@@ -206,7 +241,7 @@ export const lease = Effect.fnUntraced(function* leaseFace(
         entry.active
           ? pooled.executeStream(sql, params, transformRows)
           : Stream.fail(leaseEnded())
-      ),
+      ).pipe(Stream.provideService(LeaseActive, active)),
     executeUnprepared: (sql, params, transformRows) =>
       guard(() => pooled.executeUnprepared(sql, params, transformRows)),
     executeValues: (sql, params) =>
@@ -281,7 +316,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   ) =>
     Effect.fromResult(result).pipe(
       Effect.mapError((cause) =>
-        classifyError(cause, labelled(operation), options())
+        mappingError(cause, labelled(operation), options())
       )
     );
 
@@ -291,8 +326,10 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   ): Cleanup => ({ operation: labelled(operation), options: options(), run });
 
   // A native handle (statement, reader) acquired interruptibly, released by
-  // its scope or, if the connection closes first, by the close. A handle that
-  // arrives after its caller was interrupted is released on arrival.
+  // its scope or, if the connection closes first, by the close. It is
+  // registered in the step that delivers it, so a close never misses it. A
+  // handle that arrives after its caller was interrupted is released on
+  // arrival.
   const acquireHandle = <A>(
     operation: SnowflakeOperationLabel,
     run: () => Promise<A>,
@@ -300,41 +337,134 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     close: (value: A) => Promise<void>,
     cancel?: () => Promise<void>
   ) =>
-    acquireInterruptible(
-      call(operation, run, {
-        cancel,
-        orphan: { operation: closeOperation, run: close },
-      }).pipe(
-        Effect.map((value) => ({
-          handle: register(
-            state,
-            cleanup(closeOperation, () => close(value))
-          ),
-          value,
-        }))
-      ),
-      ({ handle }) => releaseHandle(state, handle)
-    ).pipe(Effect.map(({ value }) => value));
+    Effect.suspend(() => {
+      let handle: Cleanup | undefined;
 
-  const mutex = yield* Semaphore.make(1);
+      return acquireInterruptible(
+        call(operation, run, {
+          cancel,
+          onDeliver: (value) => {
+            handle = register(
+              state,
+              cleanup(closeOperation, () => close(value))
+            );
+          },
+          orphan: { operation: closeOperation, run: close },
+        }),
+        () =>
+          handle === undefined ? Effect.void : releaseHandle(state, handle)
+      );
+    });
 
-  const ensureOpen = Effect.suspend(() =>
-    state.closed
-      ? Effect.fail(driverError(SnowflakeOperation.Closed, "unknown"))
-      : Effect.void
-  );
+  // One statement at a time per connection, also inside one transaction: a
+  // FIFO permit. Unlike a Semaphore, a waiter is woken with `closed` when the
+  // connection closes (shutdown wakes `state.waiters`), so nothing waits on a
+  // closed connection (e.g. a COMMIT behind a stream paused in its consumer).
+  // The wait is interruptible wherever the caller is, including a stream
+  // opener's.
+  let held = false;
+  const queue: PermitWaiter[] = [];
 
-  // One statement at a time per connection, also inside one transaction.
+  const dequeue = (waiter: PermitWaiter) => {
+    const index = queue.indexOf(waiter);
+
+    if (index !== -1) {
+      queue.splice(index, 1);
+    }
+
+    state.waiters.delete(waiter.closed);
+  };
+
+  const releasePermit = () => {
+    const next = queue.shift();
+
+    if (next === undefined) {
+      held = false;
+
+      return;
+    }
+
+    state.waiters.delete(next.closed);
+    next.granted = true;
+    next.resume?.(Effect.undefined);
+  };
+
+  // Waits interruptibly (through `restore`) and leaves the permit held on
+  // success. Any failure, including an interruption that lands after the
+  // permit was handed over, gives back a permit it was granted.
+  const acquirePermit = (
+    restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  ) =>
+    Effect.suspend(() => {
+      const waiter: PermitWaiter = {
+        closed: () => {
+          dequeue(waiter);
+          waiter.resume?.(Effect.fail(closedError()));
+        },
+        granted: false,
+        resume: undefined,
+      };
+
+      const wait = Effect.callback<undefined, SqlError>((resume) => {
+        if (state.closed) {
+          resume(Effect.fail(closedError()));
+
+          return;
+        }
+
+        if (!held) {
+          held = true;
+          waiter.granted = true;
+          resume(Effect.undefined);
+
+          return;
+        }
+
+        waiter.resume = resume;
+        queue.push(waiter);
+        state.waiters.add(waiter.closed);
+
+        return Effect.sync(() => dequeue(waiter));
+      });
+
+      return restore(wait).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) && waiter.granted
+            ? Effect.sync(releasePermit)
+            : Effect.void
+        )
+      );
+    });
+
+  // Checked once the permit is held: the connection may have closed, or the
+  // caller's lease ended, while it waited.
+  const ensureUsable = Effect.gen(function* ensureUsable() {
+    const leaseActive = yield* LeaseActive;
+
+    if (state.closed) {
+      return yield* closedError();
+    }
+
+    if (!leaseActive()) {
+      return yield* leaseEnded();
+    }
+  });
+
   const exclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    mutex.withPermit(Effect.andThen(ensureOpen, effect));
+    Effect.uninterruptibleMask((restore) =>
+      Effect.andThen(
+        acquirePermit(restore),
+        restore(Effect.andThen(ensureUsable, effect)).pipe(
+          Effect.ensuring(Effect.sync(releasePermit))
+        )
+      )
+    );
 
   // A statement issued while a stream holds this connection (only possible on
   // a reserved or transaction connection) would wait for the stream to end;
   // if the stream's consumer issued it, that wait never ends. Fail fast.
   const ensureIdle = Effect.suspend(() =>
-    state.streaming
-      ? Effect.fail(driverError(SnowflakeOperation.ConnectionBusy, "unknown"))
-      : Effect.void
+    state.streaming ? Effect.fail(busyError()) : Effect.void
   );
 
   const statementExclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -509,26 +639,30 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
 
   // The permit is held for the stream's lifetime, so the stream must end
   // before another statement can run on this connection; until then other
-  // statements fail with `connection.busy` instead of waiting.
-  const holdForStream = Effect.acquireRelease(
-    Effect.andThen(
-      mutex.take(1),
-      Effect.sync(() => {
-        state.streaming = true;
-      })
-    ),
-    () =>
+  // statements fail with `connection.busy` instead of waiting. The wait for
+  // the permit is interruptible, and ends with `closed` when the connection
+  // closes.
+  const holdForStream = Effect.uninterruptibleMask((restore) =>
+    acquirePermit(restore).pipe(
       Effect.andThen(
         Effect.sync(() => {
-          state.streaming = false;
-        }),
-        mutex.release(1)
+          state.streaming = true;
+        })
+      ),
+      Effect.andThen(
+        Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            state.streaming = false;
+            releasePermit();
+          })
+        )
       )
+    )
   );
 
   const openStream = (sql: string, parameters: Table | undefined) =>
     Effect.andThen(ensureIdle, holdForStream).pipe(
-      Effect.andThen(ensureOpen),
+      Effect.andThen(ensureUsable),
       Effect.andThen(openReader(sql, parameters, SnowflakeOperation.StreamRead))
     );
 
@@ -626,15 +760,29 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       )
     );
 
-  // A closed connection, or one whose call was abandoned, gets no native
-  // call: its transaction is abandoned, and Snowflake rolls it back when the
-  // session ends. It is retired, never lent again.
-  const rollback = Effect.suspend(() =>
-    state.closed || state.abandoned
-      ? Effect.sync(() => retireUnsafe(state))
-      : exclusive(
-          call(SnowflakeOperation.TransactionRollback, () => native.rollback())
-        )
+  // A connection that is closed, whose call was abandoned, or whose cancel
+  // may still land gets no native call: its transaction is abandoned, and
+  // Snowflake rolls it back when the session ends. It is retired, never lent
+  // again. Decided under the permit, after any cancel request ended, so an
+  // interruption stays an interruption instead of a failed rollback.
+  const abandonTransaction = Effect.sync(() => retireUnsafe(state));
+
+  const rollbackOnce = Effect.andThen(
+    awaitCancelRequest(state),
+    Effect.suspend(() =>
+      state.closed || state.abandoned || state.cancelUncertain
+        ? abandonTransaction
+        : call(SnowflakeOperation.TransactionRollback, () => native.rollback())
+    )
+  );
+
+  const rollback = Effect.uninterruptibleMask((restore) =>
+    Effect.matchEffect(acquirePermit(restore), {
+      // The only failure: the connection closed while waiting.
+      onFailure: () => abandonTransaction,
+      onSuccess: () =>
+        restore(rollbackOnce).pipe(Effect.ensuring(Effect.sync(releasePermit))),
+    })
   );
 
   const restoreAutoCommit = setAutoCommit(true);
@@ -680,17 +828,19 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       return Effect.succeed(true);
     }
 
+    // Validation's own cleanup (a failed statement or reader close) may have
+    // retired the connection: that stands.
     return validated.pipe(
       Effect.orElseSucceed(() => false),
-      Effect.tap((reusable) =>
-        Effect.sync(() => {
-          if (reusable) {
-            state.status = "healthy";
-          } else {
-            retireUnsafe(state);
-          }
-        })
-      )
+      Effect.map((reusable) => {
+        if (reusable) {
+          return promoteUnsafe(state);
+        }
+
+        retireUnsafe(state);
+
+        return false;
+      })
     );
   });
 

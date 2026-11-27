@@ -14,13 +14,14 @@
  *   rollback failed too, `makeWithTransaction` turns both into defects.
  *   COMMIT waits for the connection like any statement, so a stream left
  *   open on it by a fiber forked inside the body holds COMMIT until that
- *   stream ends (or the client closes).
+ *   stream ends; closing the client ends the wait, and the COMMIT fails
+ *   (cause operation `closed`) without running.
  * - rollback: ADBC `rollback()`. A failed rollback retires the connection and
  *   becomes a defect (`makeWithTransaction` runs it under `orDie`). After a
  *   successful rollback the connection is reused (revalidated first if a native
  *   call failed during the transaction). On a connection whose interrupted
- *   call never settled, or that was closed by client shutdown, no ROLLBACK is
- *   sent: the transaction is abandoned (Snowflake rolls it back when the
+ *   call never settled, whose sent cancel may still land, or that was closed
+ *   by client shutdown, no ROLLBACK is sent: the transaction is abandoned (Snowflake rolls it back when the
  *   session ends), the connection is retired, and the rollback succeeds, so an
  *   interruption stays an interruption rather than a defect.
  * - nested levels: Snowflake has no savepoints. `savepoint` fails with

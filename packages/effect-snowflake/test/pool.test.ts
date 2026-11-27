@@ -469,3 +469,74 @@ describe("pool", () => {
       })
   );
 });
+
+// A statement that fails natively quarantines its connection, so the next
+// lease revalidates it.
+const quarantineFirst = (pool: SnowflakePool.SnowflakePool, fake: Fake) =>
+  Effect.gen(function* quarantine() {
+    fake.fail(`query:${secretSql}`, adbcError({ sqlState: "42000" }));
+
+    yield* Effect.flip(
+      Effect.scoped(
+        pool.acquire.pipe(
+          Effect.flatMap((connection) =>
+            connection.execute(secretSql, [], noTransform)
+          )
+        )
+      )
+    );
+  });
+
+describe("pool revalidation and retirement", () => {
+  it.effect(
+    "closes a session retired while revalidating on acquire timeout, without another lease",
+    () =>
+      Effect.gen(function* timeoutDuringValidation() {
+        const fake = fakeDriver();
+        const pool = yield* makePool(fake, { maxConnections: 1 });
+        yield* quarantineFirst(pool, fake);
+        const validation = fake.hold("query:SELECT CURRENT_TRANSACTION()");
+
+        const lease = yield* Effect.forkChild(Effect.scoped(pool.acquire));
+        yield* Effect.promise(() => validation.entered);
+        yield* TestClock.adjust("30 seconds");
+
+        // The interrupted validation is cancelled, then abandoned at its bound.
+        yield* Effect.promise(() =>
+          until(() => (fake.connections[1]?.statementCloses ?? 0) >= 1)
+        );
+        yield* TestClock.adjust("5 seconds");
+        const failed = yield* Effect.flip(Fiber.join(lease));
+
+        expect(failed.reason.operation).toBe(SnowflakeOperation.PoolAcquire);
+        expect(fake.connections[0]?.closes).toBe(0);
+
+        // Once the validation returns, the retired session is closed, with
+        // no further lease and no TTL.
+        validation.release();
+        yield* Effect.promise(() =>
+          until(() => fake.connections[0]?.closes === 1)
+        );
+      })
+  );
+
+  for (const key of ["statement.close", "reader.close"] as const) {
+    it.effect(
+      `lends a different session when validation succeeds but its ${key} fails`,
+      () =>
+        Effect.gen(function* cleanupRetires() {
+          const fake = fakeDriver();
+          const pool = yield* makePool(fake, { maxConnections: 1 });
+          yield* quarantineFirst(pool, fake);
+          // The validation statement's cleanup is the next one.
+          fake.fail(key, adbcError({ code: "IO" }));
+
+          const borrowed = yield* Effect.scoped(pool.acquire);
+
+          expect(validations(fake)).toEqual(["SELECT CURRENT_TRANSACTION()"]);
+          expect(borrowed.sessionId).toBe("1002");
+          expect(fake.connections[0]?.closes).toBe(1);
+        })
+    );
+  }
+});

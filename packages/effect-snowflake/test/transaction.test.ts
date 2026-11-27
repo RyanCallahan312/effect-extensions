@@ -9,6 +9,7 @@ import {
   Layer,
   Schema,
   Scope,
+  Stream,
 } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -20,9 +21,12 @@ import * as SnowflakeClient from "../src/snowflake-client.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
 import {
   adbcError,
+  batches,
   expectSanitized,
   fakeDriver,
+  noTransform,
   options,
+  until,
 } from "./pool-fixture.ts";
 
 type Fake = ReturnType<typeof fakeDriver>;
@@ -732,5 +736,217 @@ describe("SnowflakeClient.withTransaction connection use", () => {
       expect(fake.events.indexOf("1:autocommit:true")).toBeLessThan(callback);
       expect(fake.events.indexOf("1:commit")).toBeLessThan(callback);
     })
+  );
+});
+
+const scopedClient = (
+  fake: Fake,
+  config: Partial<SnowflakeClientConfig> = {}
+) =>
+  Effect.gen(function* makeScopedClient() {
+    const scope = yield* Scope.make();
+
+    const sql = yield* SnowflakeClient.make({ ...options, ...config }).pipe(
+      Scope.provide(scope),
+      Effect.provide(Layer.merge(fake.layer, Reactivity.layer))
+    );
+
+    return { scope, sql };
+  });
+
+describe("waiting for a connection that is busy or closing", () => {
+  it.effect(
+    "never runs a statement queued on a reservation after the reservation ended",
+    () =>
+      Effect.gen(function* queuedPastLease() {
+        const fake = fakeDriver();
+        const gate = fake.hold("query:SELECT first");
+
+        const queued = yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* reserveThenLeave() {
+              const second = yield* Effect.scoped(
+                Effect.gen(function* reservation() {
+                  const connection = yield* sql.reserve;
+
+                  yield* Effect.forkDetach(
+                    connection.execute("SELECT first", [], noTransform)
+                  );
+                  yield* Effect.promise(() => gate.entered);
+
+                  // Passes the lease check, then waits for the connection.
+                  const fiber = yield* Effect.forkDetach(
+                    connection.execute("SELECT second", [], noTransform)
+                  );
+
+                  for (let turn = 0; turn < 5; turn += 1) {
+                    yield* Effect.yieldNow;
+                  }
+
+                  return fiber;
+                })
+              );
+
+              // The reservation ended; the connection may go to anyone.
+              gate.release();
+
+              return yield* Effect.flip(Fiber.join(second));
+            }),
+          { maxConnections: 1 }
+        );
+
+        expect(queued.reason.operation).toBe(SnowflakeOperation.Closed);
+        expect(fake.connections[0]?.sql).not.toContain("SELECT second");
+      })
+  );
+
+  it.effect(
+    "ends a COMMIT queued behind a paused stream when the client closes",
+    () =>
+      Effect.gen(function* commitBehindStream() {
+        const fake = fakeDriver();
+        fake.results.set("SELECT n", batches(3));
+        const { scope, sql } = yield* scopedClient(fake, { maxConnections: 1 });
+        const pulled = yield* Deferred.make<boolean>();
+        const proceed = yield* Deferred.make<boolean>();
+
+        const transaction = yield* Effect.forkChild(
+          Effect.exit(
+            sql.withTransaction(
+              Effect.gen(function* forkStream() {
+                // Outlives the body: COMMIT waits for its connection.
+                yield* Effect.forkDetach(
+                  sql`SELECT n`.stream.pipe(
+                    Stream.tap(() =>
+                      Effect.andThen(
+                        Deferred.succeed(pulled, true),
+                        Deferred.await(proceed)
+                      )
+                    ),
+                    Stream.runDrain,
+                    Effect.ignore
+                  )
+                );
+                yield* Deferred.await(pulled);
+              })
+            )
+          )
+        );
+
+        yield* Deferred.await(pulled);
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+
+        // Ends while the stream's consumer is still paused.
+        yield* Effect.promise(() =>
+          until(() => transaction.pollUnsafe() !== undefined)
+        ).pipe(Effect.onError(() => Deferred.succeed(proceed, true)));
+        const exit = yield* Fiber.join(transaction);
+
+        assert(Exit.isFailure(exit));
+        const [error] = fails(exit.cause);
+        assert(isSqlError(error));
+        expect(error.reason).toBeInstanceOf(UnknownError);
+        expect(error.reason.operation).toBe(
+          SnowflakeOperation.TransactionCommit
+        );
+        expect(dies(exit.cause)).toEqual([]);
+        expect(fake.events).not.toContain("1:commit");
+
+        yield* Deferred.succeed(proceed, true);
+        yield* Fiber.join(closing);
+      })
+  );
+
+  it.effect(
+    "lets a stream opener queued behind a paused stream be interrupted",
+    () =>
+      Effect.gen(function* queuedStreams() {
+        const fake = fakeDriver();
+        fake.results.set("SELECT n", batches(3));
+        const gate = fake.hold("query:SELECT first");
+        const pulled = yield* Deferred.make<boolean>();
+        const proceed = yield* Deferred.make<boolean>();
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.scoped(
+              Effect.gen(function* threeFibers() {
+                const connection = yield* sql.reserve;
+
+                const statement = yield* Effect.forkChild(
+                  connection.execute("SELECT first", [], noTransform)
+                );
+
+                yield* Effect.promise(() => gate.entered);
+
+                // Both pass the idle check while the statement runs.
+                const consumer = yield* Effect.forkChild(
+                  connection.executeStream("SELECT n", [], noTransform).pipe(
+                    Stream.tap(() =>
+                      Effect.andThen(
+                        Deferred.succeed(pulled, true),
+                        Deferred.await(proceed)
+                      )
+                    ),
+                    Stream.runDrain
+                  )
+                );
+
+                const opener = yield* Effect.forkChild(
+                  Stream.runDrain(
+                    connection.executeStream("SELECT n", [], noTransform)
+                  )
+                );
+
+                yield* Effect.yieldNow;
+
+                gate.release();
+                yield* Fiber.join(statement);
+                yield* Deferred.await(pulled);
+
+                // A third opener fails at once.
+                const third = yield* Effect.flip(
+                  Stream.runDrain(
+                    connection.executeStream("SELECT n", [], noTransform)
+                  )
+                );
+
+                expect(third.reason.operation).toBe(
+                  SnowflakeOperation.ConnectionBusy
+                );
+
+                // The queued opener can be interrupted while the consumer
+                // stays paused.
+                const interruption = yield* Effect.forkChild(
+                  Fiber.interrupt(opener)
+                );
+
+                yield* Effect.promise(() =>
+                  until(() => interruption.pollUnsafe() !== undefined)
+                ).pipe(Effect.onError(() => Deferred.succeed(proceed, true)));
+                expect(Exit.hasInterrupts(yield* Fiber.await(opener))).toBe(
+                  true
+                );
+                expect(consumer.pollUnsafe()).toBeUndefined();
+
+                yield* Deferred.succeed(proceed, true);
+                yield* Fiber.join(consumer);
+
+                // The connection is free again: nothing leaked the permit.
+                expect(
+                  yield* connection.execute("SELECT last", [], noTransform)
+                ).toEqual([{ n: 1 }]);
+              })
+            ),
+          { maxConnections: 1 }
+        );
+
+        // One stream ran; the interrupted opener never reached the driver.
+        expect(
+          fake.connections[0]?.sql.filter((text) => text === "SELECT n")
+        ).toHaveLength(1);
+      })
   );
 });

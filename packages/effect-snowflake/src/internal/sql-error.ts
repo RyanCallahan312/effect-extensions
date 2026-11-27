@@ -1,3 +1,4 @@
+import { Schema } from "effect";
 /**
  * The one place native Snowflake/ADBC failures become `effect/sql` `SqlError`s.
  *
@@ -40,7 +41,12 @@ import {
 
 import type { SnowflakeOperationLabel } from "../operations.ts";
 import type { AdbcStatus } from "../snowflake-error.ts";
-import { fromNativeFailure, SnowflakeError } from "../snowflake-error.ts";
+import {
+  fromNativeFailure,
+  SnowflakeError,
+  ValueKind,
+} from "../snowflake-error.ts";
+import type { SnowflakeTypesError } from "../snowflake-types.ts";
 
 type ReasonKind =
   | "Authentication"
@@ -242,6 +248,57 @@ export const classifyError = (
       message: sanitized.message,
       operation,
     }),
+  });
+};
+
+const isValueKind = Schema.is(ValueKind);
+
+type Fields = ConstructorParameters<typeof SnowflakeError>[0];
+
+type MutableFields = { -readonly [Key in keyof Fields]: Fields[Key] };
+
+/**
+ * A bind or decode failure (`SnowflakeTypesError`). The sanitized cause keeps
+ * the mapping reason, the parameter or column position, and the value kind;
+ * a typed parameter's kind is `typed`, never its Arrow type text. Like a
+ * failure with no signal: `UnknownError`, or `ConnectionError` with the
+ * `connection` fallback.
+ * @since 0.4.0
+ */
+export const mappingError = (
+  error: SnowflakeTypesError,
+  operation: SnowflakeOperationLabel,
+  options?: ClassifyOptions
+) => {
+  const fields: MutableFields = {
+    mappingReason: error.reason,
+    message: `Snowflake ${operation} failed`,
+    operation,
+  };
+
+  if (error.parameterIndex !== undefined) {
+    fields.parameterIndex = error.parameterIndex;
+  }
+
+  if (error.columnIndex !== undefined) {
+    fields.columnIndex = error.columnIndex;
+  }
+
+  if (error.valueKind !== undefined) {
+    fields.valueKind = isValueKind(error.valueKind) ? error.valueKind : "typed";
+  }
+
+  const sanitized = new SnowflakeError(fields);
+
+  return new SqlError({
+    reason: makeReason(
+      options?.fallback === "connection" ? "Connection" : "Unknown",
+      {
+        cause: options?.exposeRawCause === true ? error : sanitized,
+        message: sanitized.message,
+        operation,
+      }
+    ),
   });
 };
 

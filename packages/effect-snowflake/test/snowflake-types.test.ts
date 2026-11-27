@@ -140,6 +140,9 @@ const defined = <A>(value: A | undefined): A => {
   return value;
 };
 
+const codePoints = (value: Value | undefined) =>
+  Array.from(String(value), (char) => char.codePointAt(0));
+
 const column = (vector: Vector) =>
   ok(SnowflakeTypes.decodeTable(new Table({ value: vector }))).map(
     (row) => row.value
@@ -512,6 +515,34 @@ const cases: readonly {
 describe("SnowflakeTypes decode", () => {
   it.each(cases)("$name", ({ expected, vector }) => {
     expect(column(vector())).toStrictEqual(expected);
+  });
+
+  it("keeps a leading U+FEFF in text values", () => {
+    const text = "﻿value";
+    const utf8Field = new Field("item", new Utf8(), true);
+
+    const long = `${text} longer than the twelve inline bytes`;
+
+    const vectors: readonly (readonly [string, Vector])[] = [
+      [text, vectorFromArray([text], new Utf8())],
+      [text, vectorFromArray([text], new LargeUtf8())],
+      [text, vectorFromArray([text], new Utf8View())],
+      [long, vectorFromArray([long], new Utf8View())],
+      [text, vectorFromArray([text], new Dictionary(new Utf8(), new Int32()))],
+    ];
+
+    for (const [expected, vector] of vectors) {
+      const [decoded] = column(vector);
+
+      expect(codePoints(decoded)).toEqual(codePoints(expected));
+    }
+
+    expect(
+      column(vectorFromArray([[text]], new List(utf8Field)))
+    ).toStrictEqual([[text]]);
+    expect(
+      column(vectorFromArray([{ item: text }], new Struct([utf8Field])))
+    ).toStrictEqual([{ item: text }]);
   });
 
   it("decodes arrow.uuid fixed-size binary as canonical text", () => {
@@ -930,6 +961,24 @@ const lossyParams: readonly (readonly [
   ["DateDay day count (wants epoch ms)", new DateDay(), 19_000],
   ["DateDay time of day dropped", new DateDay(), new Date(86_400_005)],
   ["Timestamp invalid Date", new TimestampMillisecond(), new Date(Number.NaN)],
+  [
+    "Timestamp ns fraction outside the exact range",
+    new TimestampNanosecond(),
+    1_700_000_000_000.5,
+  ],
+  ["Timestamp ns beyond int64", new TimestampNanosecond(), 1e13],
+  ["Timestamp s fraction", new TimestampSecond(), 1500],
+  ["Timestamp ms fraction", new TimestampMillisecond(), 1.5],
+  [
+    "List<Timestamp ns> modern odd millisecond (rounds in Arrow)",
+    new List(new Field("t", new TimestampNanosecond(), true)),
+    [1_700_000_000_001],
+  ],
+  [
+    "Struct<Timestamp us> beyond 2**53 units",
+    new Struct([new Field("t", new TimestampMicrosecond(), true)]),
+    { t: 1e13 + 1 },
+  ],
   ["List<Int32> overflowing item", new List(int32Field), [1, 2 ** 40]],
   ["Struct<Int32> overflowing field", new Struct([int32Field]), { i: 2 ** 40 }],
   [
@@ -963,6 +1012,13 @@ const exactParams: readonly (readonly [
   ["Float16 rounds 1.1", new Float16(), 1.1],
   ["Float64 -Infinity", new Float64(), Number.NEGATIVE_INFINITY],
   ["Utf8 timestamp text", new Utf8(), "2024-01-01 00:00:00.123456789"],
+  ["Utf8 leading U+FEFF", new Utf8(), "﻿﻿text"],
+  ["LargeUtf8 leading U+FEFF", new LargeUtf8(), "﻿text"],
+  [
+    "List<Timestamp ns> within 2**53 units",
+    new List(new Field("t", new TimestampNanosecond(), true)),
+    [1.5, null],
+  ],
   ["Bool", new Bool(), true],
   ["Binary", new Binary(), new Uint8Array([1, 2])],
   ["FixedSizeBinary", new FixedSizeBinary(2), new Uint8Array([1, 2])],
@@ -1015,6 +1071,51 @@ describe("SnowflakeTypes typed parameters", () => {
 
     expect(String(table?.schema.fields[0]?.type)).toBe(String(type));
   });
+
+  // Arrow 21 multiplies the millisecond float before converting to bigint
+  // (64 ns off here) and reads back through a millisecond float, which hides it.
+  it.each([
+    [
+      "ns, modern epoch, odd millisecond",
+      new TimestampNanosecond(),
+      1_700_000_000_001,
+      1_700_000_000_001_000_000n,
+    ],
+    [
+      "ns from a Date",
+      new TimestampNanosecond("UTC"),
+      new Date(1_700_000_000_001),
+      1_700_000_000_001_000_000n,
+    ],
+    [
+      "ns, negative odd millisecond",
+      new TimestampNanosecond(),
+      -1_700_000_000_001,
+      -1_700_000_000_001_000_000n,
+    ],
+    ["ns, sub-millisecond", new TimestampNanosecond(), 1.5, 1_500_000n],
+    [
+      "us, modern epoch",
+      new TimestampMicrosecond(),
+      1_700_000_000_001,
+      1_700_000_000_001_000n,
+    ],
+    ["us, a microsecond", new TimestampMicrosecond(), 0.001, 1n],
+    ["ms", new TimestampMillisecond(), 1_700_000_000_001, 1_700_000_000_001n],
+    ["s", new TimestampSecond(), 1_700_000_000_000, 1_700_000_000n],
+  ] as const)(
+    "stores the exact count of units for a timestamp (%s)",
+    (_name, type, value, units) => {
+      const table = ok(
+        // SAFETY: Arrow's timestamp builder also takes a `Date` (its epoch milliseconds).
+        SnowflakeTypes.encodeParameters([
+          SnowflakeTypes.param(type, value as number),
+        ])
+      );
+
+      expect(table?.getChildAt(0)?.data[0]?.values[0]).toBe(units);
+    }
+  );
 
   it("names no value when a large integer wraps", () => {
     const error = failure(

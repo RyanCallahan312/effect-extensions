@@ -41,10 +41,39 @@ export const AdbcStatus = Schema.Literals([
 ]);
 
 /**
+ * Why a bind value or result column could not be mapped (the
+ * `SnowflakeTypesError` reason).
+ * @since 0.4.0
+ */
+export const MappingReason = Schema.Literals([
+  "InvalidArrowData",
+  "InvalidParameter",
+  "UnsupportedArrowType",
+  "UnsupportedParameter",
+]);
+
+/**
+ * Coarse kind of a rejected bind value: `Date` (invalid), the kind of an
+ * unsupported value, or `typed` for a `param(type, value)` its Arrow type
+ * cannot hold unchanged.
+ * @since 0.4.0
+ */
+export const ValueKind = Schema.Literals([
+  "Date",
+  "array",
+  "function",
+  "object",
+  "symbol",
+  "typed",
+]);
+
+/**
  * Sanitized native failure with an operation label and a generic message.
  * Only the SQLSTATE, Snowflake vendor code, and ADBC status name are kept, each
  * validated against a closed shape. Raw native messages, SQL, bind values,
- * credentials, and original causes are intentionally excluded.
+ * credentials, and original causes are intentionally excluded. A bind or
+ * decode failure also keeps its mapping reason, the zero-based parameter or
+ * column position, and the value kind (fixed enums and integers only).
  * @since 0.1.0
  */
 // oxlint-disable-next-line unicorn/throw-new-error -- Schema.TaggedError is a class factory.
@@ -53,9 +82,13 @@ export class SnowflakeError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("SnowflakeError", {
   code: Schema.optionalKey(AdbcStatus),
+  columnIndex: Schema.optionalKey(Schema.Int),
+  mappingReason: Schema.optionalKey(MappingReason),
   message: Schema.String,
   operation: Schema.String,
+  parameterIndex: Schema.optionalKey(Schema.Int),
   sqlState: Schema.optionalKey(SqlState),
+  valueKind: Schema.optionalKey(ValueKind),
   vendorCode: Schema.optionalKey(VendorCode),
 }) {}
 

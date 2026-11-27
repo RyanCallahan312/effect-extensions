@@ -205,8 +205,8 @@ describe("runnable example scenarios (fake driver)", () => {
   it.effect("commits, rolls back, and drops in the transaction example", () =>
     Effect.gen(function* runTransactionExample() {
       const fake = fakeDriver();
-      fake.results.set(
-        'select ID::varchar as "id" from "EFFECT_SNOWFLAKE_EXAMPLE" order by ID',
+      fake.match(
+        /^select ID::varchar as "id" from "EFFECT_SNOWFLAKE_EXAMPLE_[0-9A-F]{12}" order by ID$/u,
         textTable("id", ["1", "2"])
       );
 
@@ -216,16 +216,22 @@ describe("runnable example scenarios (fake driver)", () => {
         (connection) => connection.sql
       );
 
+      const create = statements.find((text) => text.startsWith("create "));
+
+      const table = /"EFFECT_SNOWFLAKE_EXAMPLE_[0-9A-F]{12}"/u.exec(
+        create ?? ""
+      )?.[0];
+
       expect(result).toEqual({
         ids: [{ id: "1" }, { id: "2" }],
         nested: "transaction.nested",
       });
       expect(statements).toEqual(
         expect.arrayContaining([
-          'create or replace transient table "EFFECT_SNOWFLAKE_EXAMPLE" (ID number(38, 0))',
-          'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?),(?)',
-          'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?)',
-          'drop table if exists "EFFECT_SNOWFLAKE_EXAMPLE"',
+          `create transient table ${table} (ID number(38, 0))`,
+          `insert into ${table} ("ID") VALUES (?),(?)`,
+          `insert into ${table} ("ID") VALUES (?)`,
+          `drop table ${table}`,
         ])
       );
       expect(
@@ -234,11 +240,10 @@ describe("runnable example scenarios (fake driver)", () => {
       // The nested insert (ID 4) never ran: one single-row insert (ID 3).
       expect(
         statements.filter(
-          (text) =>
-            text === 'insert into "EFFECT_SNOWFLAKE_EXAMPLE" ("ID") VALUES (?)'
+          (text) => text === `insert into ${table} ("ID") VALUES (?)`
         )
       ).toHaveLength(1);
-      expect(fake.bound.map((table) => table.getChild("p1")?.get(0))).toEqual([
+      expect(fake.bound.map((each) => each.getChild("p1")?.get(0))).toEqual([
         1n,
         3n,
       ]);
@@ -246,6 +251,44 @@ describe("runnable example scenarios (fake driver)", () => {
         fake.events.filter((event) => event.endsWith(":rollback"))
       ).toHaveLength(1);
     })
+  );
+
+  it.effect(
+    "uses a new table per transaction example run, never replacing or dropping another",
+    () =>
+      Effect.gen(function* runTwice() {
+        const fake = fakeDriver();
+        fake.match(
+          /^select ID::varchar as "id" from "EFFECT_SNOWFLAKE_EXAMPLE_[0-9A-F]{12}" order by ID$/u,
+          textTable("id", ["1", "2"])
+        );
+
+        yield* transactionExample().pipe(client(fake));
+        yield* transactionExample().pipe(client(fake));
+
+        const ddl = fake.connections
+          .flatMap((connection) => connection.sql)
+          .filter((text) => /^(?:create|drop) /u.test(text));
+
+        const creates = ddl.filter((text) => text.startsWith("create "));
+
+        const names = creates.map(
+          (text) => /"EFFECT_SNOWFLAKE_EXAMPLE_[0-9A-F]{12}"/u.exec(text)?.[0]
+        );
+
+        expect(creates).toHaveLength(2);
+        expect(new Set(names).size).toBe(2);
+        expect(ddl.some((text) => /or replace|if exists/iu.test(text))).toBe(
+          false
+        );
+        // Each run drops exactly the table it created, after creating it.
+        expect(ddl).toEqual(
+          names.flatMap((name) => [
+            `create transient table ${name} (ID number(38, 0))`,
+            `drop table ${name}`,
+          ])
+        );
+      })
   );
 
   it.effect("reads Arrow tables in the Arrow example", () =>
