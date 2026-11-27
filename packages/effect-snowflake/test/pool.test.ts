@@ -315,7 +315,7 @@ describe("pool", () => {
     })
   );
 
-  it.effect("waits for leased connections before closing on shutdown", () =>
+  it.effect("does not wait for a lease holder on shutdown", () =>
     Effect.gen(function* shutdown() {
       const fake = fakeDriver();
       const scope = yield* Scope.make();
@@ -325,27 +325,30 @@ describe("pool", () => {
 
       const holder = yield* Effect.forkChild(
         Effect.scoped(
-          Effect.andThen(pool.acquire, () =>
+          Effect.andThen(pool.acquire, (connection) =>
             Effect.andThen(
               Deferred.succeed(leased, true),
-              Deferred.await(release)
+              Effect.andThen(Deferred.await(release), () =>
+                Effect.flip(connection.arrow.query("select 1"))
+              )
             )
           )
         )
       );
 
       yield* Deferred.await(leased);
-      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
-      yield* Effect.yieldNow;
+      yield* Scope.close(scope, Exit.void);
 
-      expect(closing.pollUnsafe()).toBeUndefined();
-      expect(fake.connections[0]?.closes).toBe(0);
-
-      yield* Deferred.succeed(release, true);
-      yield* Fiber.join(holder);
-      yield* Fiber.join(closing);
+      // The holder still holds its lease; the connection is closed anyway.
+      expect(holder.pollUnsafe()).toBeUndefined();
       expect(fake.connections[0]?.closes).toBe(1);
       expect(fake.events.at(-1)).toBe("database.close");
+
+      yield* Deferred.succeed(release, true);
+      const failed = yield* Fiber.join(holder);
+
+      expect(failed.reason.operation).toBe(SnowflakeOperation.Closed);
+      expect(fake.connections[0]?.closes).toBe(1);
     })
   );
 
@@ -356,6 +359,8 @@ describe("pool", () => {
         { maxConnections: 2, minConnections: 3 },
         { minConnections: 1.5 },
         { acquireTimeout: 0 },
+        { cancelTimeout: 0 },
+        { cancelTimeout: -1 },
         { statementTimeout: "8 days" },
       ];
 

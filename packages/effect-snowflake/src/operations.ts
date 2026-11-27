@@ -15,6 +15,7 @@ export const SnowflakeOperation = Object.freeze({
   QueryRead: "query.read",
   ReaderClose: "reader.close",
   StatementBind: "statement.bind",
+  StatementCancel: "statement.cancel",
   StatementClose: "statement.close",
   StatementCreate: "statement.create",
   StatementSql: "statement.sql",

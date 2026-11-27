@@ -23,6 +23,20 @@ export interface Database {
 }
 
 /**
+ * Optional native cancellation for the {@link Statement} and
+ * {@link Connection} seams. When present, an interrupted call is cancelled
+ * through it instead of a server-side `SYSTEM$CANCEL_ALL_QUERIES` from the
+ * client's control connection (statement first, then connection). It is
+ * called while the call it cancels is still running, so it must not wait for
+ * that call. The standard driver provides none: the ADBC Node binding has no
+ * cancel.
+ * @since 0.4.0
+ */
+export interface Cancellable {
+  readonly cancel?: (() => Promise<void>) | undefined;
+}
+
+/**
  * Native statement operations used by the adapter. Each query receives a fresh
  * instance. A returned reader is released before `close` is invoked.
  * @since 0.1.0
@@ -30,17 +44,19 @@ export interface Database {
 export type Statement = Pick<
   AdbcStatement,
   "setSqlQuery" | "bind" | "executeQuery" | "executeUpdate" | "close"
->;
+> &
+  Cancellable;
 
 /**
- * Native connection boundary. Methods are called under an exclusive permit;
+ * Native connection boundary. One native call at a time per connection;
  * `createStatement` must return a fresh statement for each call.
  * @since 0.1.0
  */
 export type Connection = Pick<
   AdbcConnection,
   "setAutoCommit" | "commit" | "rollback" | "close"
-> & { readonly createStatement: () => Promise<Statement> };
+> &
+  Cancellable & { readonly createStatement: () => Promise<Statement> };
 
 /**
  * Loader service required by `SnowflakeClient.make` and the `*WithDriver`

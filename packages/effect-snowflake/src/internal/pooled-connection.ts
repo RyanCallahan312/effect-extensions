@@ -16,6 +16,13 @@
  * operation's own outcome stands, the failure retires the connection, and a
  * sanitized `SqlError` is logged at warning level.
  *
+ * Native calls are interruptible (see `native.ts`): an interrupted statement
+ * quarantines the connection, is cancelled, and is waited for at most the
+ * cancel timeout; one still running then retires the connection, which is
+ * closed in the background once the call settles. A transaction rollback on
+ * such a connection is skipped: the transaction is abandoned and Snowflake
+ * rolls it back when the session ends.
+ *
  * Users only ever see a lease face from {@link lease}: a plain effect/sql
  * `Connection` (what `sql.reserve` and the transaction service hold), valid
  * until its lease ends. The pool internals stay on the `PooledConnection`,
@@ -36,95 +43,46 @@ import type { Result, Scope } from "effect";
 import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
 
-import type { Database, Statement } from "../adbc-driver.ts";
+import type {
+  Cancellable,
+  Connection as NativeConnection,
+  Database,
+  Statement,
+} from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
 import type { SnowflakeOperationLabel } from "../operations.ts";
 import * as SnowflakeTypes from "../snowflake-types.ts";
+import * as Canceller from "./cancellation.ts";
 import type { ConnectionSettings } from "./config.ts";
+import {
+  acquireInterruptible,
+  callNative,
+  callNativeSync,
+  initialState,
+  quarantineUnsafe,
+  register,
+  releaseHandle,
+  retireUnsafe,
+  shutdown,
+} from "./native.ts";
+import type {
+  Cancellation,
+  Cleanup,
+  ConnectionState,
+  NativeCallOptions,
+} from "./native.ts";
 import { classifyError, driverError } from "./sql-error.ts";
 import type { ClassifyOptions } from "./sql-error.ts";
 
-/** Reuse state of a pooled connection; `retired` is terminal. */
-export type ConnectionStatus = "healthy" | "quarantined" | "retired";
+export type { ConnectionState, ConnectionStatus } from "./native.ts";
 
-/** Mutable per-connection state shared with {@link callNative}. */
-export interface ConnectionState {
-  status: ConnectionStatus;
-  /** Settles when the native call in flight settles; absent when idle. */
-  inFlight: Deferred.Deferred<undefined> | undefined;
-  /** Snowflake's AUTOCOMMIT as last set through this connection. */
-  autoCommit: boolean;
-  /** Set once close starts; later operations fail with operation `closed`. */
-  closed: boolean;
-  /** A stream holds the connection; other statements fail with `connection.busy`. */
-  streaming: boolean;
-}
-
-/** Quarantine unless already retired. */
-export const quarantineUnsafe = (state: ConnectionState) => {
-  if (state.status === "healthy") {
-    state.status = "quarantined";
-  }
-};
-
-export const retireUnsafe = (state: ConnectionState) => {
-  state.status = "retired";
-};
-
-/** Join the native call in flight, if any. Unbounded in this stage. */
-export const awaitSettled = (state: ConnectionState) =>
-  Effect.suspend(() =>
-    state.inFlight === undefined ? Effect.void : Deferred.await(state.inFlight)
-  );
-
-// The latch settles from the native promise itself (this `finally`), so it
-// reports the call's real end even if the calling fiber has moved on.
-const track = async <A>(state: ConnectionState, run: () => Promise<A>) => {
-  const settled = Deferred.makeUnsafe<undefined>();
-  state.inFlight = settled;
-
-  try {
-    return await run();
-  } finally {
-    Deferred.doneUnsafe(settled, Effect.undefined);
-
-    if (state.inFlight === settled) {
-      state.inFlight = undefined;
-    }
-  }
-};
-
-/**
- * The single wrapper for native async calls. Marks `inFlight`, classifies a
- * failure into a sanitized `SqlError`, and quarantines the connection.
- * Uninterruptible because ADBC JS cannot cancel; the cancellation stage swaps
- * this body for an interruptible one with a bounded wait.
- */
-export const callNative = <A>(
-  state: ConnectionState,
-  operation: SnowflakeOperationLabel,
-  run: () => Promise<A>,
-  options: ClassifyOptions
-): Effect.Effect<A, SqlError> =>
-  Effect.tryPromise({
-    catch: (cause) => classifyError(cause, operation, options),
-    try: () => track(state, run),
-  }).pipe(
-    Effect.tapError(() => Effect.sync(() => quarantineUnsafe(state))),
-    Effect.uninterruptible
-  );
-
-/** Synchronous native calls (`setAutoCommit`). Same classification and quarantine. */
-const callNativeSync = <A>(
-  state: ConnectionState,
-  operation: SnowflakeOperationLabel,
-  run: () => A,
-  options: ClassifyOptions
-): Effect.Effect<A, SqlError> =>
-  Effect.try({
-    catch: (cause) => classifyError(cause, operation, options),
-    try: run,
-  }).pipe(Effect.tapError(() => Effect.sync(() => quarantineUnsafe(state))));
+// The seam's optional native cancel, bound to its object.
+const seamCancel = (target: Cancellable) =>
+  target.cancel === undefined
+    ? undefined
+    : async () => {
+        await target.cancel?.();
+      };
 
 /**
  * Arrow-level operations for `SnowflakeArrow`. Each takes optional Arrow
@@ -166,6 +124,11 @@ export interface PooledConnection extends Connection {
   readonly sessionId: string;
   /** Mutable state, including the in-flight latch; read it, do not write it. */
   readonly state: ConnectionState;
+  /**
+   * Close in bounded time (see `native.ts` `shutdown`); idempotent. Callers
+   * still using the connection fail with operation `closed`.
+   */
+  readonly close: Effect.Effect<void>;
   readonly quarantine: Effect.Effect<void>;
   /** Never reuse this connection; it closes when the pool next releases it. */
   readonly retire: Effect.Effect<void>;
@@ -178,6 +141,10 @@ export interface PooledConnection extends Connection {
 }
 
 type Reader = Awaited<ReturnType<Statement["executeQuery"]>>;
+
+const closeReader = async (reader: Reader) => {
+  await reader.cancel();
+};
 
 interface Lease {
   readonly pooled: PooledConnection;
@@ -260,22 +227,29 @@ const sessionIdPattern = /^[0-9]+$/u;
 const firstCell = (values: readonly (readonly SnowflakeTypes.Value[])[]) =>
   values[0]?.[0];
 
-/** Open a native connection and prepare it for the pool; closes it with `Scope`. */
+/**
+ * Open a native connection and prepare it for the pool; closes it with
+ * `Scope`. `cancellation` defaults to the driver seam only (no control
+ * connection) and a 5 second wait.
+ */
 export const make = Effect.fnUntraced(function* openPooledConnection(
   database: Database,
-  settings: ConnectionSettings
+  settings: ConnectionSettings,
+  cancellation?: Cancellation
 ): Effect.fn.Return<PooledConnection, SqlError, Scope.Scope> {
-  const state: ConnectionState = {
-    autoCommit: true,
-    closed: false,
-    inFlight: undefined,
-    status: "healthy",
-    streaming: false,
-  };
-
   const classify: ClassifyOptions = {
     exposeRawCause: settings.exposeRawCause,
   };
+
+  const state = initialState(
+    cancellation ??
+      (yield* Canceller.make(
+        undefined,
+        Canceller.defaultCancelTimeout,
+        classify
+      )),
+    classify
+  );
 
   const connecting: ClassifyOptions = { ...classify, fallback: "connection" };
 
@@ -290,9 +264,13 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
 
   // Lazy, so effects built while opening (e.g. `rollback`) pick the label
   // that applies when they run.
-  const call = <A>(operation: SnowflakeOperationLabel, run: () => Promise<A>) =>
+  const call = <A>(
+    operation: SnowflakeOperationLabel,
+    run: () => Promise<A>,
+    extra?: NativeCallOptions<A>
+  ) =>
     Effect.suspend(() =>
-      callNative(state, labelled(operation), run, options())
+      callNative(state, labelled(operation), run, options(), extra)
     );
 
   const fromResult = <A>(
@@ -305,26 +283,36 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       )
     );
 
-  const retireAfter =
-    (operation: SnowflakeOperationLabel) => (error: SqlError) =>
-      Effect.sync(() => retireUnsafe(state)).pipe(
-        Effect.andThen(
-          Effect.logWarning(
-            `Snowflake ${operation} failed; connection retired`,
-            error
-          )
-        )
-      );
-
-  // The operation's outcome stands; the failure retires the connection.
   const cleanup = (
     operation: SnowflakeOperationLabel,
     run: () => Promise<void>
+  ): Cleanup => ({ operation: labelled(operation), options: options(), run });
+
+  // A native handle (statement, reader) acquired interruptibly, released by
+  // its scope or, if the connection closes first, by the close. A handle that
+  // arrives after its caller was interrupted is released on arrival.
+  const acquireHandle = <A>(
+    operation: SnowflakeOperationLabel,
+    run: () => Promise<A>,
+    closeOperation: SnowflakeOperationLabel,
+    close: (value: A) => Promise<void>,
+    cancel?: () => Promise<void>
   ) =>
-    call(operation, run).pipe(
-      Effect.tapError(retireAfter(operation)),
-      Effect.ignore
-    );
+    acquireInterruptible(
+      call(operation, run, {
+        cancel,
+        orphan: { operation: closeOperation, run: close },
+      }).pipe(
+        Effect.map((value) => ({
+          handle: register(
+            state,
+            cleanup(closeOperation, () => close(value))
+          ),
+          value,
+        }))
+      ),
+      ({ handle }) => releaseHandle(state, handle)
+    ).pipe(Effect.map(({ value }) => value));
 
   const mutex = yield* Semaphore.make(1);
 
@@ -350,62 +338,89 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   const statementExclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.andThen(ensureIdle, exclusive(effect));
 
-  const native = yield* Effect.acquireRelease(
-    call(SnowflakeOperation.Connect, () => database.connect()),
-    (connection) =>
-      mutex.withPermit(
-        Effect.sync(() => {
-          state.closed = true;
-        }).pipe(
-          // Never call other native methods with a call pending on this
-          // connection; close only after it settles.
-          Effect.andThen(awaitSettled(state)),
-          Effect.andThen(
-            cleanup(SnowflakeOperation.ConnectionClose, () =>
-              connection.close()
-            )
-          )
+  let closing: Deferred.Deferred<undefined> | undefined;
+
+  // Bounded and idempotent; no permit, so a stream paused in its consumer or a
+  // statement in flight cannot hold it up. Pool shutdown and the connection's
+  // scope both call it.
+  const closeOnce = (connection: NativeConnection) =>
+    Effect.suspend(() => {
+      if (closing !== undefined) {
+        return Deferred.await(closing);
+      }
+
+      const done = Deferred.makeUnsafe<undefined>();
+      closing = done;
+
+      return shutdown(
+        state,
+        cleanup(SnowflakeOperation.ConnectionClose, () => connection.close())
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => Deferred.doneUnsafe(done, Effect.undefined))
         )
-      )
+      );
+    });
+
+  const native = yield* acquireInterruptible(
+    call(SnowflakeOperation.Connect, () => database.connect(), {
+      orphan: {
+        operation: SnowflakeOperation.ConnectionClose,
+        run: (connection) => connection.close(),
+      },
+    }),
+    closeOnce
   );
+
+  state.cancel = seamCancel(native);
 
   const statement = Effect.fnUntraced(function* acquireStatement(
     sql: string,
     parameters: Table | undefined
   ) {
-    const resource = yield* Effect.acquireRelease(
-      call(SnowflakeOperation.StatementCreate, () => native.createStatement()),
-      (value) => cleanup(SnowflakeOperation.StatementClose, () => value.close())
+    const resource = yield* acquireHandle(
+      SnowflakeOperation.StatementCreate,
+      () => native.createStatement(),
+      SnowflakeOperation.StatementClose,
+      (value) => value.close()
     );
 
-    yield* call(SnowflakeOperation.StatementSql, () =>
-      resource.setSqlQuery(sql)
+    const cancel = seamCancel(resource);
+
+    yield* call(
+      SnowflakeOperation.StatementSql,
+      () => resource.setSqlQuery(sql),
+      { cancel }
     );
 
     if (parameters !== undefined) {
-      yield* call(SnowflakeOperation.StatementBind, () =>
-        resource.bind(parameters)
+      yield* call(
+        SnowflakeOperation.StatementBind,
+        () => resource.bind(parameters),
+        { cancel }
       );
     }
 
-    return resource;
+    return { cancel, resource };
   });
 
   // The reader is released before its statement. Releasing it before it was
-  // exhausted quarantines the connection.
+  // exhausted quarantines the connection. In ADBC 0.24 JS, `executeQuery`
+  // itself drives the native read that downloads the whole result (Arrow
+  // peeks the first IPC bytes); later reads decode buffered batches.
   const openReader = Effect.fnUntraced(function* acquireReader(
     sql: string,
     parameters: Table | undefined,
     operation: ReadOperation
   ) {
-    const resource = yield* statement(sql, parameters);
+    const { cancel, resource } = yield* statement(sql, parameters);
 
-    const source: Reader = yield* Effect.acquireRelease(
-      call(SnowflakeOperation.Query, () => resource.executeQuery()),
-      (value) =>
-        cleanup(SnowflakeOperation.ReaderClose, async () => {
-          await value.cancel();
-        })
+    const source: Reader = yield* acquireHandle(
+      SnowflakeOperation.Query,
+      () => resource.executeQuery(),
+      SnowflakeOperation.ReaderClose,
+      closeReader,
+      cancel
     );
 
     let exhausted = false;
@@ -418,11 +433,15 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       })
     );
 
-    const next = call(operation, async () => {
-      const result = await source.next();
+    const next = call(
+      operation,
+      async () => {
+        const result = await source.next();
 
-      return result.done === true ? undefined : result.value;
-    }).pipe(
+        return result.done === true ? undefined : result.value;
+      },
+      { cancel }
+    ).pipe(
       Effect.tap((batch) =>
         Effect.sync(() => {
           exhausted = batch === undefined;
@@ -430,11 +449,15 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       )
     );
 
-    const schema = call(operation, async (): Promise<Schema> => {
-      await source.open();
+    const schema = call(
+      operation,
+      async (): Promise<Schema> => {
+        await source.open();
 
-      return source.schema;
-    });
+        return source.schema;
+      },
+      { cancel }
+    );
 
     return { next, schema };
   });
@@ -473,8 +496,10 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     statementExclusive(
       Effect.scoped(
         statement(sql, parameters).pipe(
-          Effect.flatMap((resource) =>
-            call(SnowflakeOperation.Execute, () => resource.executeUpdate())
+          Effect.flatMap(({ cancel, resource }) =>
+            call(SnowflakeOperation.Execute, () => resource.executeUpdate(), {
+              cancel,
+            })
           )
         )
       )
@@ -599,8 +624,15 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       )
     );
 
-  const rollback = exclusive(
-    call(SnowflakeOperation.TransactionRollback, () => native.rollback())
+  // A closed connection, or one whose call was abandoned, gets no native
+  // call: its transaction is abandoned, and Snowflake rolls it back when the
+  // session ends. It is retired, never lent again.
+  const rollback = Effect.suspend(() =>
+    state.closed || state.abandoned
+      ? Effect.sync(() => retireUnsafe(state))
+      : exclusive(
+          call(SnowflakeOperation.TransactionRollback, () => native.rollback())
+        )
   );
 
   const restoreAutoCommit = setAutoCommit(true);
@@ -638,7 +670,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   });
 
   const revalidate = Effect.suspend(() => {
-    if (state.closed || state.status === "retired") {
+    if (state.closed || state.abandoned || state.status === "retired") {
       return Effect.succeed(false);
     }
 
@@ -675,6 +707,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     )
   );
 
+  state.sessionId = sessionId;
   opening = false;
 
   const rows: PooledConnection["execute"] = (sql, params, transformRows) =>
@@ -712,6 +745,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
   const pooled: PooledConnection = {
     ...statements,
     arrow: { execute, query, stream },
+    close: closeOnce(native),
     quarantine: Effect.sync(() => quarantineUnsafe(state)),
     retire: Effect.sync(() => retireUnsafe(state)),
     revalidate,
