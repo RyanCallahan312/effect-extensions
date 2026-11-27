@@ -239,6 +239,7 @@ const fullRun = (
     `SELECT 'migration ${label}'`,
     sql.insert,
   ]),
+  ...(labels.length > 0 ? [sql.extend, sql.owners] : []),
   sql.release,
 ];
 
@@ -309,7 +310,7 @@ describe("SnowflakeMigrator", () => {
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u
       );
 
-      // MERGE, extend, migration insert, release: in that order.
+      // MERGE, extend, migration insert, final extend, release: in that order.
       expect(
         fake.bound.map((table) =>
           Array.from({ length: table.numCols }, (_, index) =>
@@ -320,6 +321,7 @@ describe("SnowflakeMigrator", () => {
         [owner, 90n, owner, 90n],
         [90n, owner],
         [1n, "a"],
+        [90n, owner],
         [owner],
       ]);
     })
@@ -744,6 +746,57 @@ describe("SnowflakeMigrator", () => {
       })
     );
 
+    it.effect(
+      "fails with Locked when the lock was taken during the last migration, which stays recorded",
+      () =>
+        Effect.gen(function* lostDuringLast() {
+          const { provide, state } = setup();
+
+          const error = yield* SnowflakeMigrator.run({
+            loader: SnowflakeMigrator.fromRecord({
+              "1_a": step(state, "a").pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    state.lock[0] = {
+                      expiresAt: state.now + 60,
+                      owner: "thief",
+                    };
+                  })
+                )
+              ),
+            }),
+          }).pipe(provide, Effect.flip);
+
+          expectMigrationError(error, "Locked");
+          expect(state.ran).toStrictEqual(["a"]);
+          expect(state.migrations.map(({ id }) => id)).toStrictEqual([1]);
+          expect(holder(state)).toBe("thief");
+        })
+    );
+
+    it.effect(
+      "fails with Locked when its lock expired during the last migration on a single connection",
+      () =>
+        Effect.gen(function* lapsedDuringLast() {
+          const { provide, state } = setup({ maxConnections: 1 });
+
+          const error = yield* SnowflakeMigrator.run({
+            loader: SnowflakeMigrator.fromRecord({
+              "1_a": step(state, "a").pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    state.now += 3600;
+                  })
+                )
+              ),
+            }),
+          }).pipe(provide, Effect.flip);
+
+          expectMigrationError(error, "Locked");
+          expect(state.migrations.map(({ id }) => id)).toStrictEqual([1]);
+        })
+    );
+
     it.effect("fails with BadState when the lock table has two live rows", () =>
       Effect.gen(function* inconsistent() {
         const { fake, provide, state } = setup();
@@ -797,57 +850,64 @@ describe("SnowflakeMigrator", () => {
       })
     );
 
-    it.effect("logs a failed or lost background extension and carries on", () =>
-      Effect.gen(function* heartbeatWarnings() {
-        const { fake, provide, state } = setup();
-        const logs = captureLogs();
-        const started = yield* Deferred.make<boolean>();
-        const finish = yield* Deferred.make<boolean>();
+    it.effect(
+      "logs a failed or lost background extension without interrupting the migration",
+      () =>
+        Effect.gen(function* heartbeatWarnings() {
+          const { fake, provide, state } = setup();
+          const logs = captureLogs();
+          const started = yield* Deferred.make<boolean>();
+          const finish = yield* Deferred.make<boolean>();
 
-        const fiber = yield* SnowflakeMigrator.run({
-          loader: SnowflakeMigrator.fromRecord({
-            "1_a": step(state, "a").pipe(
-              Effect.andThen(Deferred.succeed(started, true)),
-              Effect.andThen(Deferred.await(finish))
-            ),
-          }),
-          lockTtl: "5 seconds",
-        }).pipe(provide, Effect.provide(logs.layer), Effect.forkChild);
+          const fiber = yield* SnowflakeMigrator.run({
+            loader: SnowflakeMigrator.fromRecord({
+              "1_a": step(state, "a").pipe(
+                Effect.andThen(Deferred.succeed(started, true)),
+                Effect.andThen(Deferred.await(finish))
+              ),
+            }),
+            lockTtl: "5 seconds",
+          }).pipe(provide, Effect.provide(logs.layer), Effect.forkChild);
 
-        yield* Deferred.await(started);
+          yield* Deferred.await(started);
 
-        fake.fail(`query:${sqlText.extend}`, adbcError());
-        yield* TestClock.adjust("1 second");
-        yield* Effect.promise(() =>
-          until(() =>
-            logs.lines.some((line) =>
-              line.text.includes(
-                "Could not extend the Snowflake migrations lock"
+          fake.fail(`query:${sqlText.extend}`, adbcError());
+          yield* TestClock.adjust("1 second");
+          yield* Effect.promise(() =>
+            until(() =>
+              logs.lines.some((line) =>
+                line.text.includes(
+                  "Could not extend the Snowflake migrations lock"
+                )
               )
             )
-          )
-        );
+          );
 
-        state.lock[0] = { expiresAt: state.now + 60, owner: "thief" };
-        yield* TestClock.adjust("1 second");
-        yield* Effect.promise(() =>
-          until(() =>
-            logs.lines.some((line) =>
-              line.text.includes("The Snowflake migrations lock was lost")
+          state.lock[0] = { expiresAt: state.now + 60, owner: "thief" };
+          yield* TestClock.adjust("1 second");
+          yield* Effect.promise(() =>
+            until(() =>
+              logs.lines.some((line) =>
+                line.text.includes("The Snowflake migrations lock was lost")
+              )
             )
-          )
-        );
+          );
 
-        yield* Deferred.succeed(finish, true);
+          yield* Deferred.succeed(finish, true);
 
-        // The migration that was already running finishes and is recorded.
-        expect(yield* Fiber.join(fiber)).toStrictEqual([[1, "a"]]);
-        expect(
-          migratorLines(logs).every(
-            (line) => line.level === "Warn" && !line.text.includes(secret)
-          )
-        ).toBe(true);
-      })
+          // The migration that was already running finishes and is recorded;
+          // the run then fails because the lock is gone.
+          const error = yield* Fiber.join(fiber).pipe(Effect.flip);
+
+          expectMigrationError(error, "Locked");
+          expect(state.ran).toStrictEqual(["a"]);
+          expect(state.migrations.map(({ id }) => id)).toStrictEqual([1]);
+          expect(
+            migratorLines(logs).every(
+              (line) => line.level === "Warn" && !line.text.includes(secret)
+            )
+          ).toBe(true);
+        })
     );
 
     it.effect("logs a failed release and keeps the result", () =>

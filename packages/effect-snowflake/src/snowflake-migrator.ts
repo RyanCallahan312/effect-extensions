@@ -24,7 +24,10 @@
  * - **Lock.** One lock row, claimed by a `MERGE` inside a transaction and read
  *   back on the same connection; it carries a random owner token and an
  *   expiry (`lockTtl`, default 5 minutes) that a background fiber extends while
- *   the run lasts and that is re-checked before every migration. A run that
+ *   the run lasts and that is re-checked before every migration and after the
+ *   last. A migration running when the lock is lost is not interrupted (its
+ *   DDL has already committed in part): it finishes and is recorded, and the
+ *   run then fails with `MigrationError` kind `Locked`. A run that
  *   finds the lock held fails with `MigrationError` kind `Locked` (upstream
  *   returns `[]` instead); retry it if another runner may be migrating. The
  *   lock is released when the run ends, however it ends; a crashed runner's
@@ -401,13 +404,14 @@ const runner = <R>(
       }
     }
 
+    const stillHeld = statements.refresh.pipe(
+      Effect.flatMap((held) => (held ? Effect.void : Effect.fail(lockLost)))
+    );
+
     yield* Effect.forEach(
       required,
       ([id, name, effect]) =>
-        statements.refresh.pipe(
-          Effect.flatMap((held) =>
-            held ? Effect.void : Effect.fail(lockLost)
-          ),
+        stillHeld.pipe(
           Effect.andThen(Effect.logDebug("Running migration")),
           Effect.andThen(
             Effect.mapError(
@@ -427,6 +431,14 @@ const runner = <R>(
         ),
       { discard: true }
     );
+
+    // A migration running when the lock is lost is not interrupted: its DDL
+    // has committed piecemeal, so it finishes and is recorded. The run still
+    // fails, here or before the next migration, so a lost lock is never
+    // reported as success.
+    if (required.length > 0) {
+      yield* stillHeld;
+    }
 
     const [lastId, lastName] = required.at(-1) ?? [
       latestId,
@@ -452,8 +464,8 @@ const runner = <R>(
 /**
  * Apply pending migrations and return the ids and names applied, in order.
  *
- * Fails with `MigrationError` `Locked` when another runner holds the lock,
- * `Duplicates` for repeated ids, `ImportError` when a migration cannot be
+ * Fails with `MigrationError` `Locked` when another runner holds the lock or
+ * this run loses it (migrations it finished stay recorded), `Duplicates` for repeated ids, `ImportError` when a migration cannot be
  * loaded, `Failed` (cause: the migration's error) when one fails, and
  * `BadState` for an invalid `table`/`lockTtl` or unreadable bookkeeping rows.
  * @since 0.4.0
