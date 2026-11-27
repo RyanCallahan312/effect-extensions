@@ -480,6 +480,50 @@ const program = Effect.gen(function* () {
 
 Plain statements, the helpers above, streams, `reserve`, `withTransaction`, `SqlResolver`, `SqlSchema` and `SnowflakeArrow` are what this driver supports.
 
+## Migrations
+
+`SnowflakeMigrator` (also `@rc312/effect-snowflake/SnowflakeMigrator`) runs `effect/sql` migrations on Snowflake, in place of Effect's generic `Migrator`. Migration files and loaders are upstream's, unchanged: modules named `<id>_<name>` whose default export is an `Effect<void, unknown, SqlClient>`, loaded with `fromFileSystem`, `fromGlob`, `fromBabelGlob` or `fromRecord` (re-exported, with `MigrationError`, `Migration`, `Loader` and `MigratorOptions`). `run(options)` returns the `[id, name]` pairs it applied; `layer(options)` runs when it is built. It requires only `SqlClient.SqlClient`.
+
+```ts
+import { SnowflakeMigrator } from "@rc312/effect-snowflake";
+import { Effect, Layer, Schedule } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+const loader = SnowflakeMigrator.fromRecord({
+  "1_create_orders": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`create table ORDERS (ID number(38, 0) not null, AMOUNT number(12, 2))`;
+  }),
+});
+
+// When several instances start at once, all but one fail with `Locked` while
+// it migrates; retry, then find nothing pending.
+const MigrationsLive = Layer.effectDiscard(
+  SnowflakeMigrator.run({ loader }).pipe(
+    Effect.retry({
+      schedule: Schedule.spaced("10 seconds"),
+      times: 30,
+      while: (error) =>
+        error instanceof SnowflakeMigrator.MigrationError &&
+        error.kind === "Locked",
+    })
+  )
+);
+```
+
+Provide it with a client layer, e.g. `MigrationsLive.pipe(Layer.provide(SnowflakeLive))`.
+
+How it differs from Effect's `Migrator`:
+
+- **Table names fold like unquoted identifiers.** `table` (default `effect_sql_migrations`) may be `table`, `schema.table` or `database.schema.table`; each part must match `[A-Za-z_][A-Za-z0-9_$]*` and is upper-cased, then quoted. The default is `EFFECT_SQL_MIGRATIONS`, with columns `MIGRATION_ID NUMBER(38,0)`, `CREATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()` and `NAME VARCHAR`. Anything else fails with `MigrationError` `BadState` before any SQL is sent. The client's `transformQueryNames`/`transformResultNames` never apply to the migrator's own statements.
+- **No enclosing transaction.** Snowflake DDL commits implicitly, so each migration runs on its own and is recorded right after it succeeds. When one fails (`Failed`, with its error as `cause`), the earlier ones stay recorded and it is not, but **whatever DDL it already ran is not rolled back**. Write migrations that can be re-run (`create … if not exists`) or fix up by hand.
+- **An advisory lock** in a second table, `<table>_LOCK`, with one row. A run claims it with a `MERGE` inside a transaction and reads it back on the same connection; the row carries a random owner token and an expiry (`lockTtl`, default 5 minutes) that is extended in the background and re-checked before each migration. A run that finds it held fails with `Locked`; upstream returns `[]` instead, which here would let an application start before another instance finished migrating. The lock is released however the run ends (success, failure, interruption); a crashed runner's lock expires after `lockTtl`.
+- `schemaDirectory` is ignored (no schema dump; a warning is logged). `latestMigration({ table })` reads the newest row, `createdAt` as an exact millisecond `Date`.
+- Duplicate ids fail with `Duplicates` before the lock is taken. `MigrationError` messages carry the migration id and name, never SQL text or native messages; a defect while importing is the error's `cause`.
+
+**Unverified against a live account.** The lock relies on Snowflake's documented behaviour that UPDATE, DELETE and MERGE statements on a standard table hold a table lock until their transaction ends ([Transactions: resource locking](https://docs.snowflake.com/en/sql-reference/transactions#label-txn-locking)), and on a blocked `MERGE` seeing the row the previous holder committed. If that second assumption failed, two runners could both claim the lock; the re-check before each migration would then stop one of them, but possibly only after both had started the same migration. Under the default `READ_CONSISTENCY_MODE = 'SESSION'` another session may briefly not see a committed row ([read consistency across sessions](https://docs.snowflake.com/en/sql-reference/transactions#label-read-consistency-across-sessions)), so the latest recorded migration is read in the lock's transaction, on the session that claimed it; `ALTER ACCOUNT SET READ_CONSISTENCY_MODE = 'GLOBAL'` removes the window entirely. A runner paused longer than `lockTtl` (with `maxConnections: 1`, a migration that holds the only connection also starves the background extension) can lose the lock while a migration is running. The live suite (`e2e/migrator.test.ts`) exercises two concurrent runners; it has not been run yet.
+
 ## Arrow surface
 
 `SnowflakeArrow` skips row decoding: results stay Arrow `Table`s and `RecordBatch`es, and parameters are Arrow tables (one column per `?`, in placeholder order). Calls lease a pooled connection, or join the active `withTransaction` of the same client. They fail with the same classified, sanitized `SqlError`s. SQL text is trusted; values belong in the parameter table.

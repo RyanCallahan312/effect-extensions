@@ -17,6 +17,11 @@ export * as SnowflakeClient from "./snowflake-client.ts";
 /**
  * @since 0.4.0
  */
+export * as SnowflakeMigrator from "./snowflake-migrator.ts";
+
+/**
+ * @since 0.4.0
+ */
 export * as SnowflakeTypes from "./snowflake-types.ts";
 
 export { SnowflakeError } from "./snowflake-error.ts";

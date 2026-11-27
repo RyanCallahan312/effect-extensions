@@ -51,6 +51,7 @@ for (const example of [
   "transaction",
   "arrow",
   "composition",
+  "migrator",
 ]) {
   test(`the compiled ${example} CLI exits unsuccessfully with a sanitized native error`, () => {
     const result = run(
