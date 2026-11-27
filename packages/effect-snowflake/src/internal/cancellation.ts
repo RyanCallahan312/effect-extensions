@@ -2,13 +2,31 @@
  * Cancelling a running statement. The ADBC Node binding has no cancel, so the
  * standard path is server-side: `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session>)`
  * on a client-level control connection. That connection is outside the pool
- * (not counted in `maxConnections`), opened on the first cancel, used by one
- * cancel at a time, dropped and reopened after any failure, and closed with
- * the client. A pooled connection runs one statement at a time, so cancelling
- * every query of its session cancels exactly the interrupted statement.
+ * (not counted in `maxConnections`), opened on the first cancel (or at client
+ * start with `warmUpControlConnection`), used by one cancel at a time,
+ * dropped and reopened after any failure, and closed with the client.
+ *
+ * Its login runs in its own fiber: a request waits for it at most the cancel
+ * timeout, but a login slower than that is not abandoned. The connection is
+ * kept for later requests.
+ *
+ * `SYSTEM$CANCEL_ALL_QUERIES` cancels whatever the session runs when it
+ * executes, so a cancel must never meet a later statement on the same
+ * session:
+ *
+ * - nothing is sent once the interrupted call settled (checked in the same
+ *   synchronous step that sends it), and a request still waiting for the
+ *   control connection or its turn stops as soon as the call settles;
+ * - every request returns a latch (see `native.ts` `awaitCancelRequest`): the
+ *   session starts no native call, and the pool lends it to nobody, until no
+ *   cancel can still reach the server. A cancel that was sent completes
+ *   before the latch opens, so one sent just before the call settled finds
+ *   nothing to cancel. A cancel sent and not completed in time may still
+ *   land: the latch reports it, and the connection is retired.
  *
  * A driver seam `cancel` (statement first, then connection) is used instead
- * when the driver provides one; the standard driver does not.
+ * when the driver provides one; the standard driver does not. The same rules
+ * apply to it.
  *
  * Every request runs in the background, bounded by the cancel timeout. A
  * failure is logged at warning level as a sanitized `SqlError` with operation
@@ -16,11 +34,24 @@
  *
  * Unverified against a live account: that a second session of the same user
  * may cancel the first without extra grants, how quickly the cancelled call
- * then returns, and that it fails with 000604 / SQLSTATE 57014.
+ * then returns, that it fails with 000604 / SQLSTATE 57014, and that
+ * `SYSTEM$CANCEL_ALL_QUERIES` only affects statements running when it
+ * executes (so a completed cancel cannot hit a statement started after it).
  */
 import type { RecordBatchReader } from "apache-arrow";
-import { Config, Deferred, Duration, Effect, Semaphore } from "effect";
+import {
+  Cause,
+  Config,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Option,
+  Semaphore,
+} from "effect";
 import type { Scope } from "effect";
+import type { SqlError } from "effect/sql/SqlError";
 
 import type { Connection, Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
@@ -46,6 +77,11 @@ export const defaultCancelTimeout = Duration.seconds(5);
 export interface Canceller extends Cancellation {
   /** Await requests still running (each bounded), then close the control connection. */
   readonly close: Effect.Effect<void>;
+  /**
+   * Open the control connection now and wait for it (unbounded: the driver's
+   * login timeout applies). A failure is logged; the next cancel tries again.
+   */
+  readonly warmUp: Effect.Effect<void>;
 }
 
 const sessionIdPattern = /^[0-9]+$/u;
@@ -60,7 +96,7 @@ const cancelSql = (sessionId: string) =>
 // The control connection's own calls are never cancelled: an interrupted call
 // is abandoned at once and the connection replaced.
 const abandonAtOnce: Cancellation = {
-  request: () => Effect.void,
+  request: () => Effect.undefined,
   timeout: Duration.zero,
 };
 
@@ -69,12 +105,36 @@ interface Control {
   readonly state: ConnectionState;
 }
 
-const closeReader = async (reader: RecordBatchReader) => {
-  await reader.cancel();
+interface Opening {
+  readonly result: Deferred.Deferred<Control, SqlError>;
+  fiber: Fiber.Fiber<void> | undefined;
+}
+
+/** Whether a cancel was sent and whether it completed; see `Cancellation.request`. */
+interface Progress {
+  sent: boolean;
+  completed: boolean;
+}
+
+type Reader = RecordBatchReader | undefined;
+
+const closeReader = async (reader: Reader) => {
+  await reader?.cancel();
 };
 
 const cancelFailed = () =>
   driverError(SnowflakeOperation.StatementCancel, "unknown");
+
+// `None` once the call settled: a request still waiting for the control
+// connection has nothing left to cancel, so it stops holding the session.
+const untilSettled = <A, E>(
+  effect: Effect.Effect<A, E>,
+  settled: Deferred.Deferred<undefined>
+) =>
+  Effect.raceFirst(
+    Effect.asSome(effect),
+    Effect.as(Deferred.await(settled), Option.none<A>())
+  );
 
 /**
  * The client's canceller. Without a `database` only the driver seam can
@@ -86,8 +146,9 @@ export const make = Effect.fnUntraced(function* makeCanceller(
   classify: ClassifyOptions
 ): Effect.fn.Return<Canceller, never, Scope.Scope> {
   const permit = yield* Semaphore.make(1);
-  const pending = new Set<Deferred.Deferred<undefined>>();
+  const pending = new Set<Deferred.Deferred<boolean>>();
   let control: Control | undefined;
+  let opening: Opening | undefined;
   let closed = false;
 
   const operation = SnowflakeOperation.StatementCancel;
@@ -130,7 +191,80 @@ export const make = Effect.fnUntraced(function* makeCanceller(
     return entry === undefined ? Effect.void : discard(entry);
   });
 
-  const runStatement = (entry: Control, sql: string) =>
+  // The login's own fiber; requests only wait on `result`, so a request that
+  // times out does not abandon a slow login. Closing the canceller
+  // interrupts it (the connection is then closed once `connect` returns).
+  const startOpening = (source: Database, entry: Opening) =>
+    open(source).pipe(
+      Effect.flatMap((opened) => {
+        if (closed) {
+          return Effect.andThen(discard(opened), Effect.fail(cancelFailed()));
+        }
+
+        control = opened;
+
+        return Effect.succeed(opened);
+      }),
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (opening === entry) {
+            opening = undefined;
+          }
+
+          Deferred.doneUnsafe(
+            entry.result,
+            Exit.isSuccess(exit)
+              ? exit
+              : Exit.fail(
+                  Option.getOrElse(
+                    Cause.findErrorOption(exit.cause),
+                    cancelFailed
+                  )
+                )
+          );
+        })
+      ),
+      // The outcome is delivered through `entry.result`.
+      Effect.ignore,
+      Effect.forkDetach,
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          entry.fiber = fiber;
+        })
+      )
+    );
+
+  const controlConnection = (source: Database) =>
+    Effect.suspend(() => {
+      if (control !== undefined) {
+        return Effect.succeed(control);
+      }
+
+      const existing = opening;
+
+      if (existing !== undefined) {
+        return Deferred.await(existing.result);
+      }
+
+      const entry: Opening = {
+        fiber: undefined,
+        result: Deferred.makeUnsafe<Control, SqlError>(),
+      };
+
+      opening = entry;
+
+      return Effect.andThen(
+        startOpening(source, entry),
+        Deferred.await(entry.result)
+      );
+    });
+
+  const runStatement = (
+    entry: Control,
+    sql: string,
+    wanted: () => boolean,
+    progress: Progress
+  ) =>
     Effect.scoped(
       Effect.gen(function* cancelStatement() {
         const { native, state } = entry;
@@ -162,25 +296,39 @@ export const make = Effect.fnUntraced(function* makeCanceller(
           classify
         );
 
+        // Checked in the step that sends it (an async function runs
+        // synchronously up to its first await): once the call settled, the
+        // session may be about to run someone else's statement.
+        const send = async (): Promise<Reader> => {
+          if (!wanted()) {
+            return;
+          }
+
+          progress.sent = true;
+
+          return await statement.executeQuery();
+        };
+
         const reader = yield* acquireInterruptible(
-          callNative(
-            state,
-            operation,
-            () => statement.executeQuery(),
-            classify,
-            {
-              orphan: {
-                operation: SnowflakeOperation.ReaderClose,
-                run: closeReader,
-              },
-            }
-          ),
+          callNative(state, operation, send, classify, {
+            orphan: {
+              operation: SnowflakeOperation.ReaderClose,
+              run: closeReader,
+            },
+          }),
           (value) =>
             release(
               state,
               cleanup(SnowflakeOperation.ReaderClose, () => closeReader(value))
             )
         );
+
+        if (reader === undefined) {
+          return;
+        }
+
+        // `executeQuery` returns once the statement ran on the server.
+        progress.completed = true;
 
         let done = false;
 
@@ -197,20 +345,33 @@ export const make = Effect.fnUntraced(function* makeCanceller(
       })
     );
 
-  const cancelSession = (source: Database, sessionId: string) => {
+  const cancelSession = (
+    source: Database,
+    sessionId: string,
+    target: CancelTarget,
+    progress: Progress
+  ) => {
     const sql = cancelSql(sessionId);
 
     if (sql === undefined) {
       return Effect.fail(cancelFailed());
     }
 
+    const wanted = () => !Deferred.isDoneUnsafe(target.settled);
+
     return permit.withPermit(
       Effect.gen(function* cancelOnControl() {
-        const entry = control ?? (yield* open(source));
-        control = entry;
+        const entry = yield* untilSettled(
+          controlConnection(source),
+          target.settled
+        );
 
-        yield* runStatement(entry, sql);
-      }).pipe(Effect.onError(() => dropControl))
+        if (Option.isSome(entry)) {
+          yield* runStatement(entry.value, sql, wanted, progress).pipe(
+            Effect.onError(() => dropControl)
+          );
+        }
+      })
     );
   };
 
@@ -221,31 +382,48 @@ export const make = Effect.fnUntraced(function* makeCanceller(
     (target.cancel !== undefined ||
       (target.sessionId !== undefined && database !== undefined));
 
-  const job = (target: CancelTarget) => {
+  const job = (target: CancelTarget, progress: Progress) => {
     const { cancel, sessionId } = target;
 
     if (cancel !== undefined) {
+      // As `send` below: checked in the step that calls the seam.
+      const send = async () => {
+        if (Deferred.isDoneUnsafe(target.settled)) {
+          return;
+        }
+
+        progress.sent = true;
+        await cancel();
+      };
+
       return Effect.tryPromise({
         catch: (cause) => classifyError(cause, operation, classify),
-        try: () => cancel(),
-      });
+        try: send,
+      }).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            progress.completed = true;
+          })
+        )
+      );
     }
 
     return sessionId === undefined || database === undefined
       ? Effect.void
-      : cancelSession(database, sessionId);
+      : cancelSession(database, sessionId, target, progress);
   };
 
   const request = (target: CancelTarget) =>
     Effect.suspend(() => {
       if (!canCancel(target)) {
-        return Effect.void;
+        return Effect.undefined;
       }
 
-      const done = Deferred.makeUnsafe<undefined>();
+      const done = Deferred.makeUnsafe<boolean>();
+      const progress: Progress = { completed: false, sent: false };
       pending.add(done);
 
-      return job(target).pipe(
+      return job(target, progress).pipe(
         Effect.timeoutOrElse({
           duration: timeout,
           orElse: () => Effect.fail(cancelFailed()),
@@ -257,14 +435,29 @@ export const make = Effect.fnUntraced(function* makeCanceller(
         Effect.ensuring(
           Effect.sync(() => {
             pending.delete(done);
-            Deferred.doneUnsafe(done, Effect.undefined);
+            Deferred.doneUnsafe(
+              done,
+              Effect.succeed(!progress.sent || progress.completed)
+            );
           })
         ),
         // Detached so a starved or slow cancel never holds up the caller.
         Effect.forkDetach,
-        Effect.asVoid
+        Effect.as(done)
       );
     });
+
+  const warmUp = Effect.suspend(() =>
+    database === undefined || closed ? Effect.void : controlConnection(database)
+  ).pipe(
+    Effect.tapError((failure) =>
+      Effect.logWarning(
+        "Snowflake control connection warm-up failed; opening it on the next cancel",
+        failure
+      )
+    ),
+    Effect.ignore
+  );
 
   const close = Effect.gen(function* closeCanceller() {
     closed = true;
@@ -273,10 +466,16 @@ export const make = Effect.fnUntraced(function* makeCanceller(
       yield* Deferred.await(done);
     }
 
+    const { fiber } = opening ?? {};
+
+    if (fiber !== undefined) {
+      yield* Fiber.interrupt(fiber);
+    }
+
     yield* permit.withPermit(dropControl);
   });
 
-  return { close, request, timeout } satisfies Canceller;
+  return { close, request, timeout, warmUp } satisfies Canceller;
 });
 
 /** libuv's default when `UV_THREADPOOL_SIZE` is unset. */

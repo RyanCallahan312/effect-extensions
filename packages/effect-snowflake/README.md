@@ -55,7 +55,7 @@ const program = Effect.gen(function* () {
 Effect.runPromise(program.pipe(Effect.provide(SnowflakeLive)));
 ```
 
-`SnowflakeClient.layer(config)` takes a plain config object instead. Both layers own the pool: it is opened when the layer is built and closed with the layer's scope. Making the client does not open a connection unless `warmUp` or `minConnections` asks for one, and it does not fail because a login failed; the first statement reports that.
+`SnowflakeClient.layer(config)` takes a plain config object instead. Both layers own the pool: it is opened when the layer is built and closed with the layer's scope. Making the client does not open a connection unless `warmUp` or `minConnections` asks for one (either way it does not wait for that login), and it does not fail because a login failed; the first statement reports that.
 
 ## Queries
 
@@ -166,7 +166,8 @@ const program = Effect.flatMap(SqlClient.SqlClient, (sql) =>
 
 - **Nested transactions fail.** Snowflake has no savepoints. A nested `withTransaction` fails with a `SqlError` (`UnknownError`, operation `transaction.nested`) without running its effect. Catching that error leaves the outer transaction usable; not catching it rolls the outer one back.
 - **Rollback.** A typed failure, defect or interruption of the body rolls back. After an acknowledged rollback the connection is reused, revalidated first if a statement failed during the transaction. A failed rollback is a defect, retires the connection, and, as `effect/sql`'s `makeWithTransaction` does, also turns the body's typed failure into a defect.
-- **A failed COMMIT has an unknown outcome.** The caller gets the COMMIT `SqlError` (operation `transaction.commit`). The transaction may or may not have committed; do not retry it blindly. The driver attempts a rollback and retires the connection either way. If that rollback fails too, both errors become defects. Once COMMIT starts it finishes, and an interruption that arrives meanwhile is not observed.
+- **A failed COMMIT has an unknown outcome.** The transaction may or may not have committed, so the caller gets an `UnknownError` (operation `transaction.commit`), which is **not retryable**, whatever the native failure was: an IO error or a cancelled COMMIT would otherwise be a retryable `ConnectionError` or `StatementTimeoutError`, and a generic retry on `isRetryable` could apply the transaction twice. The cause keeps the SQLSTATE, vendor code and ADBC status (a COMMIT cut short by client shutdown has a cause with operation `closed`). The driver attempts a rollback and retires the connection either way; it is closed as soon as the transaction ends. If that rollback fails too, both errors become defects. Once COMMIT starts it finishes, and an interruption that arrives meanwhile is not observed.
+- **COMMIT waits for the connection.** A stream opened inside the transaction by a forked fiber and left open holds the connection, and COMMIT waits for it to end (or for the client to close). End or close streams before the body returns.
 - **DDL commits implicitly.** Snowflake commits the open transaction before a DDL statement runs. Keep `CREATE`/`ALTER`/`DROP` out of `withTransaction`.
 - **Interruption during a statement.** The statement is cancelled. If it stops within `cancelTimeout` the transaction is rolled back normally. Otherwise the transaction is **abandoned**: no ROLLBACK is sent (the connection is still busy), the connection is retired, and Snowflake rolls the transaction back when the session ends (when the connection is closed in the background, or when the session expires). Either way nothing is committed, and the result is an interruption, not a defect.
 - `SqlClient.BeginTransaction` is ignored.
@@ -195,29 +196,30 @@ const program = Effect.flatMap(SqlClient.SqlClient, (sql) =>
 | `minConnections` | `0` | Connections kept open. With `0`, connections open on demand. |
 | `maxConnections` | `10` | Upper bound on pooled native connections. The control connection used for cancels is outside this bound. |
 | `connectionTTL` | 45 minutes | Age after which a connection is closed and replaced. |
-| `acquireTimeout` | 30 seconds | Bound on waiting for, opening and validating a lease. Expiry fails with `ConnectionError`, operation `pool.acquire`. |
-| `warmUp` | `false` | Open one connection while the client is made. A failed login is logged, not fatal. |
+| `acquireTimeout` | 30 seconds | Bound on waiting for, opening and validating a lease. Expiry fails with `ConnectionError`, operation `pool.acquire`. The lease can return up to `cancelTimeout` plus one native close later (see [Connection pool](#connection-pool)). |
+| `warmUp` | `false` | Open one connection in the background when the client is made; `make` does not wait for it. A failed login is logged, not fatal. |
 | `cancelTimeout` | 5 seconds | Bound on waiting for an interrupted statement to stop. Must be positive; an infinite duration waits until the statement returns. |
+| `warmUpControlConnection` | `false` | Open the control session used for cancels in the background when the client is made, instead of on the first interruption. Useful when logins take longer than `cancelTimeout`. A failed login is logged; the next cancel tries again. |
 | `statementTimeout` | Snowflake's (two days by default) | Session `STATEMENT_TIMEOUT_IN_SECONDS`, set on every connection when it opens. Rounded up to whole seconds, at most 604800. |
-| `exposeRawCause` | `false` | Put the raw native error on `SqlError` reasons instead of the sanitized `SnowflakeError`. |
+| `exposeRawCause` | `false` | Put the raw native error on `SqlError` reasons instead of the sanitized `SnowflakeError`. Not applied to `driver.load` and `database.open` failures, which `AdbcDriver.open` returns already sanitized. |
 | `typeMapping` | — | Per-kind result decoding hooks (`SnowflakeTypes.DecodeOptions`). |
 | `spanAttributes` | — | Extra attributes on every statement and transaction span. |
 | `transformResultNames` | — | Rename result columns. |
 | `transformQueryNames` | — | Rename identifiers in statements. |
 
-Spans carry `db.system.name = "snowflake"`, `db.namespace` when `database` is set, and, as in every Effect driver, the compiled SQL with `?` placeholders as `db.query.text`. Bind values and credentials never appear on spans. `SnowflakeArrow` spans carry no SQL text.
+Spans carry `db.system.name = "snowflake"`, `db.namespace` when `database` is set, and, as in every Effect driver, the compiled SQL with `?` placeholders as `db.query.text` (see [The sanitized cause](#the-sanitized-cause): errors are sanitized, statement spans are not). Bind values and credentials never appear on spans. `SnowflakeArrow` spans carry no SQL text.
 
 ## Connection pool
 
 The pool is `effect/Pool` with a creation TTL, as in `@effect/sql-mssql`, plus the following.
 
-- **Leases** are bounded by `acquireTimeout`, which covers waiting for a free connection, logging in and revalidating. On expiry the lease fails with `ConnectionError` (operation `pool.acquire`), and nothing stays checked out.
+- **Leases** are bounded by `acquireTimeout`, which covers waiting for a free connection, logging in and revalidating. On expiry the lease fails with `ConnectionError` (operation `pool.acquire`), and nothing stays checked out. The lease can return later than `acquireTimeout` by up to `cancelTimeout` (a login or revalidation cut short waits that long for its native call) plus one native close (a rejected connection is closed before the next attempt, which keeps `maxConnections` exact).
 - **Login failures** do not fail `make`, and `warmUp` tolerates them. A lease whose login fails gets the classified error immediately (for example `AuthenticationError` for a rejected password), not after the timeout. The next lease tries again. A login that hangs fails the lease at `acquireTimeout` and keeps running in the background; the connection joins the pool if it succeeds.
 - **Each connection** runs `ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS` when `statementTimeout` is set, then `SELECT CURRENT_SESSION()`. The session id is used for cancellation.
 - **Quarantine.** A connection is quarantined after any failed native call, and when a stream is closed before its end. Before it is lent again it runs `SELECT CURRENT_TRANSACTION()`. If a transaction is open, the pool rolls it back (ADBC rollback when the driver opened it, SQL `ROLLBACK` after a SQL `BEGIN`) and checks again. A connection with no open transaction is reused; anything else retires it.
-- **Retirement** is final. A connection is retired after a failed revalidation, a failed COMMIT (even when the rollback succeeded), a failed BEGIN, rollback or autocommit restore, a failed native close of a statement or reader, and an interrupted statement that did not stop within `cancelTimeout`. A retired connection finishes its current lease and is never lent again; the next lease that draws it closes it and the pool replaces it.
+- **Retirement** is final. A connection is retired after a failed revalidation, a failed COMMIT (even when the rollback succeeded), a failed BEGIN, rollback or autocommit restore, a failed native close of a statement or reader, an interrupted statement that did not stop within `cancelTimeout`, and a cancel that was sent and did not complete within `cancelTimeout`. A retired connection finishes its current lease and is never lent again. It is closed as soon as that lease ends (a retired session may still hold an open transaction and its locks; Snowflake rolls it back at logout), and the pool replaces it.
 - **One statement at a time per connection.** Statements outside a transaction each lease their own connection, so they can run concurrently up to `maxConnections`.
-- **Use `withTransaction`, not SQL `BEGIN`/`COMMIT`.** The pool checks for an open transaction only on quarantined connections. A transaction opened with SQL `BEGIN` on a healthy connection stays open, and the next statement leased that connection runs inside it.
+- **Use `withTransaction`, not SQL `BEGIN`/`COMMIT`.** The pool checks for an open transaction only on quarantined connections; checking every lease would cost a round trip per statement. A transaction opened with SQL `BEGIN` (or `ALTER SESSION SET AUTOCOMMIT = FALSE`) on a healthy connection stays open, and the next statement leased that connection runs inside it.
 - **Session state does not follow you across statements.** Consecutive statements may run on different connections. `USE`, `ALTER SESSION`, session variables and temporary tables apply to one connection only. Use `sql.reserve` (one connection for a scope), `withTransaction`, `databaseOptions`, or regular or transient tables instead.
 
 ## Errors
@@ -258,7 +260,9 @@ const program = Effect.gen(function* () {
 - `vendorCode`: the Snowflake error number, for example `2003`;
 - `code`: the ADBC status name (`IO`, `InvalidArguments`, `NotImplemented`, …).
 
-No native message, SQL text, bind value, account detail or native error object appears on any error, its `cause`, its `toString`, its JSON, or `util.inspect` output. Only these validated fields are read from the native error, and each is dropped unless it matches its shape. Bind and decode errors name a parameter position and a value kind, never the value. This guarantee covers errors only; logging configured inside the native driver is outside it.
+No native message, SQL text, bind value, account detail or native error object appears on any error, its `cause`, its `toString`, its JSON, or `util.inspect` output. Only these validated fields are read from the native error, and each is dropped unless it matches its shape. Bind and decode errors name a parameter position and a value kind, never the value. No native failure is ever left as an unhandled promise rejection (which would print the raw message and, by default, end the process). This guarantee covers errors and the driver's own log lines only; logging configured inside the native driver is outside it.
+
+**Spans are not sanitized.** As in every Effect SQL driver, each statement span carries the compiled SQL text as `db.query.text`: the statement with `?` placeholders, and **anything spliced into it with `sql.literal`, `sql.unsafe` or identifier helpers**, verbatim. Bind values passed as `?` parameters never appear. If SQL text must not reach your tracing backend, filter `db.query.text` in your exporter. `SnowflakeArrow` spans carry no SQL text. (0.3.x spans carried no SQL.)
 
 `exposeRawCause: true` replaces the cause with the raw native error. Raw errors contain SQL text, bind values and account details, so use it for local debugging only.
 
@@ -296,7 +300,7 @@ The first decisive signal wins: a known vendor code, then the SQLSTATE (exact co
 | ADBC `Cancelled`, `InvalidArguments`, `InvalidState`, `InvalidData`, `NotImplemented` | `UnknownError` | no |
 | nothing readable | `ConnectionError` while connecting, otherwise `UnknownError` | per reason |
 
-Retryability is `effect/sql`'s, from the reason class. Retrying a `ConnectionError` or `StatementTimeoutError` on a write that may have run, and above all on a COMMIT, is the caller's decision. Snowflake reports constraint names only in message text, which is never read, so `UniqueViolation.constraint` is always `"unknown"`. 604 is used both for a cancel and for some timeouts, and cannot be told apart without the message.
+Retryability is `effect/sql`'s, from the reason class, with one override: a failed COMMIT is always an `UnknownError` (not retryable), whatever its signal, because it may have committed. Retrying a `ConnectionError` or `StatementTimeoutError` on a single write outside a transaction that may have run is the caller's decision, as with every Effect driver. A failed ROLLBACK is a defect, never a typed error, so its retryability does not arise, and an interrupted statement reports an interruption, not an error. Snowflake reports constraint names only in message text, which is never read, so `UniqueViolation.constraint` is always `"unknown"`. 604 is used both for a cancel and for some timeouts, and cannot be told apart without the message.
 
 Failures the driver detects itself carry a code-less `SnowflakeError`: a closed client or ended lease (`UnknownError`, operation `closed`), a nested transaction (`transaction.nested`), a busy connection (`connection.busy`), an acquire timeout (`ConnectionError`, `pool.acquire`), invalid options (`options`).
 
@@ -329,7 +333,7 @@ Failures while closing a statement, reader, connection or database do not fail t
 | `statement.sql` | Setting a statement's SQL text. |
 | `stream.read` | Reading or decoding a streamed batch. |
 | `transaction.autocommit` | Turning autocommit off (begin) or back on. |
-| `transaction.commit` | COMMIT. |
+| `transaction.commit` | COMMIT (always `UnknownError`: the outcome is unknown). |
 | `transaction.nested` | A nested `withTransaction`. |
 | `transaction.rollback` | ROLLBACK. |
 | `transaction.invalidated` | Kept for compatibility; no longer emitted. |
@@ -418,14 +422,18 @@ const program = Effect.gen(function* () {
 });
 ```
 
+Arrow's builders convert instead of failing (an `Int32` given `2 ** 40` stores `0`; given `"12"` stores `12`; a `Utf8` given `5` stores `"5"`; a `FixedSizeBinary(2)` pads or cuts), so `param` reads every value back after building it and fails with `InvalidParameter` (operation `statement.bind`, no value in the error) unless it is stored unchanged. Give integers within the type's range (`bigint` for 64-bit types), numbers rather than strings for numeric types, strings for text, booleans for `Bool`, `Uint8Array`s of the exact width for binary, and epoch milliseconds or a `Date` for dates and timestamps (a `DateDay` value must fall on midnight UTC). `Float16`/`Float32` values may round, but not overflow. Lists and structs are checked item by item; `Map` and `Union` values cannot be checked and are rejected.
+
 ## Cancellation and shutdown
 
 **The ADBC Node driver manager cannot cancel a statement.** Its JavaScript binding (0.24.0, and 0.25.0) has no cancel method, and closing a connection or statement does not interrupt a running call. This package therefore does the following when a fiber running a statement is interrupted:
 
 1. The connection is quarantined.
-2. Snowflake is asked to cancel the statement with `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session id>)`, sent from a separate **control session**. This session is opened on the first cancel, belongs to the client, is outside `maxConnections`, and runs one cancel at a time. A pooled connection runs one statement at a time, so this cancels exactly the interrupted statement. A failed cancel is logged at warning level (operation `statement.cancel`) and never reaches the caller.
+2. Snowflake is asked to cancel the statement with `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session id>)`, sent from a separate **control session**. This session is opened on the first cancel (or when the client is made, with `warmUpControlConnection`), belongs to the client, is outside `maxConnections`, and runs one cancel at a time. Its login is not cut short by `cancelTimeout`: a slow login still completes and serves later cancels. A failed cancel is logged at warning level (operation `statement.cancel`) and never reaches the caller.
 3. The interrupted fiber waits at most `cancelTimeout` for the native call to return.
 4. **Returned in time:** the connection stays quarantined and is revalidated before reuse; an open transaction is rolled back. **Not in time:** the fiber is released anyway, the connection is retired, and its native close is deferred until the call returns.
+
+`SYSTEM$CANCEL_ALL_QUERIES` cancels whatever the session is running when it executes, so a cancel must never meet the next statement on that session. No cancel is sent once the interrupted call has returned (checked at the moment it would be sent; a request still waiting for the control session's login stops as soon as the call returns). Until no cancel for a session can still reach the server, that connection starts no native call and the pool lends it to nobody. A cancel that was already sent is waited for (at most `cancelTimeout`); one sent and not completed in time, or that failed, might still land later, so the connection is retired instead of reused.
 
 What a call that never returns in time keeps until it does: one libuv thread, the native statement and connection handles, the Snowflake session, the downloaded result's memory, and **Node's event loop**, so the process does not exit on its own (`process.exit()` still works). The server-side statement keeps running and using warehouse credits, unless the cancel landed, until `STATEMENT_TIMEOUT_IN_SECONDS`. Snowflake's default is two days, and by default a statement keeps running when its client goes away. **Set `statementTimeout`**: it is the only bound on server-side work when a cancel never lands. While abandoned connections are still open, the number of native connections can exceed `maxConnections` by that many.
 
@@ -437,7 +445,7 @@ What a call that never returns in time keeps until it does: one libuv thread, th
 2. Every connection closes concurrently, without waiting for its holder. A statement in flight fails with `closed` and is cancelled; open streams are released, and a consumer still holding one sees `closed` on its next pull. A connection whose call does not return within `cancelTimeout` is closed in the background once it does.
 3. The pool shuts down, outstanding cancel requests finish, the control session closes, and the database closes.
 
-Fibers holding connections are not interrupted; their next call fails with `closed`. A COMMIT whose wait is ended by shutdown is reported as a failed COMMIT, so its outcome is unknown. Native `connection.close()` sends a logout request and may block the JavaScript main thread for that round trip.
+Fibers holding connections are not interrupted; their next call fails with `closed`. A COMMIT whose wait is ended by shutdown is reported as a failed COMMIT (`UnknownError`, operation `transaction.commit`), so its outcome is unknown. Native `connection.close()` sends a logout request and may block the JavaScript main thread for that round trip.
 
 ## Dialect
 
@@ -526,7 +534,7 @@ const SnowflakeTest = SnowflakeClient.layerWithDriver({
 }).pipe(Layer.provide(TestDriver));
 ```
 
-`Statement` and `Connection` may also implement an optional `cancel(): Promise<void>`. When present, an interrupted call is cancelled through it (the statement's first, then the connection's) instead of from the control session. It is called while the call it cancels is still running, so it must not wait for that call. The standard driver provides none. `AdbcDriver.layer` is the standard implementation.
+`Statement` and `Connection` may also implement an optional `cancel(): Promise<void>`. When present, an interrupted call is cancelled through it (the statement's first, then the connection's) instead of from the control session. It is called while the call it cancels is still running, so it must not wait for that call, and it must resolve only once the cancel can no longer affect a later call: the connection runs nothing else until then (at most `cancelTimeout`; a cancel still pending after that, or one that rejected, retires the connection). It is not called once the interrupted call has returned. The standard driver provides none. `AdbcDriver.layer` is the standard implementation.
 
 ## Verification status
 
@@ -536,7 +544,7 @@ Everything in this package is unit-tested against a fake ADBC driver (real Arrow
 - Date and binary binds (driver version dependent), out-of-range `bigint` text binds, empty `sql.in([])`, and `sql.updateValues` binds inside `VALUES … AS alias(columns)`.
 - Every vendor code and SQLSTATE in the classification table, as surfaced through the ADBC binding.
 - That `SELECT CURRENT_SESSION()` and `SELECT CURRENT_TRANSACTION()` return text through Arrow, and that the session id is stable for a connection's lifetime.
-- That `SYSTEM$CANCEL_ALL_QUERIES` from a second session of the same user cancels the statement without extra privileges; how quickly the blocked call then returns; that it fails with 604 / 57014.
+- That `SYSTEM$CANCEL_ALL_QUERIES` from a second session of the same user cancels the statement without extra privileges; how quickly the blocked call then returns; that it fails with 604 / 57014; and that it affects only statements running when it executes, so that a cancel that has completed cannot hit a statement started after it.
 - That Snowflake rolls back an abandoned transaction when the session is logged out.
 - Whether ADBC `rollback()` rejects while autocommit is on (the pool avoids relying on it).
 - Real thread pool starvation and `connection.close()` latency.
@@ -582,11 +590,11 @@ The suite runs when `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USERNAME`, `SNOWFLAKE_DATABA
 | `transaction.invalidated` (refuse COMMIT after a recovered cleanup defect) | No longer emitted; the label is kept |
 | Interruption waited, without a bound, for the native call | The statement is cancelled server-side, and interruption returns within `cancelTimeout`; see [Cancellation and shutdown](#cancellation-and-shutdown) |
 | Closing the scope interrupted and joined in-flight work, without a bound | Shutdown is bounded (about two `cancelTimeout`s). In-flight statements and paused stream consumers see `closed` |
-| A failed COMMIT reported through `onOutcome` as `unknown` | The caller gets the COMMIT `SqlError`; the outcome is unknown and the connection is retired |
+| A failed COMMIT reported through `onOutcome` as `unknown` | The caller gets an `UnknownError` (operation `transaction.commit`, not retryable; the cause keeps SQLSTATE and vendor code); the outcome is unknown and the connection is retired and closed |
 | Interruption during a successful COMMIT could be observed as an interruption | COMMIT finishes, and `withTransaction` returns its result |
 | One connection: session state (`USE`, `ALTER SESSION`, session variables, temporary tables) carried across operations | Statements may run on different pooled connections. Use `sql.reserve` or `withTransaction` for one connection, `databaseOptions` for session settings, and regular or transient tables instead of temporary ones |
 | Operations on one client were serialized | Statements run concurrently on up to `maxConnections` connections |
-| Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, never bind values), as in every Effect driver. `SnowflakeArrow` spans still carry none |
+| Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, including text spliced with `sql.literal`/`sql.unsafe`; never bind values), as in every Effect driver. `SnowflakeArrow` spans still carry none |
 | Subpath `@rc312/effect-snowflake/adbc-driver` | Unchanged; also available as `@rc312/effect-snowflake/AdbcDriver`. New subpaths: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes` |
 | `AdbcDriver` `Statement` and `Connection` seam types | Unchanged, plus an optional `cancel` |
 

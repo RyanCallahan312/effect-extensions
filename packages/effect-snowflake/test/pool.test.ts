@@ -1,3 +1,5 @@
+import { setImmediate } from "node:timers/promises";
+
 import { it } from "@effect/vitest";
 import { Deferred, Effect, Exit, Fiber, Scope, Stream } from "effect";
 import {
@@ -20,6 +22,7 @@ import {
   options,
   secretBind,
   secretSql,
+  until,
 } from "./pool-fixture.ts";
 
 type Fake = ReturnType<typeof fakeDriver>;
@@ -58,7 +61,14 @@ describe("pool", () => {
       fake.fail("connect", adbcError({ code: "IO" }));
       const pool = yield* makePool(fake, { warmUp: true });
 
-      expect(fake.events).toContain("connect");
+      // The warm-up runs in the background; let its handshake fail.
+      yield* Effect.promise(() => fake.reached("connect"));
+      yield* Effect.promise(() =>
+        until(
+          () => fake.events.filter((event) => event === "connect").length === 1
+        )
+      );
+      yield* Effect.yieldNow;
       expect(fake.connections).toHaveLength(0);
 
       const connection = yield* Effect.scoped(pool.acquire);
@@ -73,8 +83,39 @@ describe("pool", () => {
       const fake = fakeDriver();
       const pool = yield* makePool(fake, { warmUp: true });
 
+      // In the background: idle once the handshake completed.
+      let stats = yield* pool.stats;
+
+      while (stats.idle === 0) {
+        yield* Effect.promise(() => setImmediate());
+        stats = yield* pool.stats;
+      }
+
+      expect(stats).toMatchObject({ idle: 1, used: 0 });
       expect(fake.connections).toHaveLength(1);
-      expect(yield* pool.stats).toMatchObject({ idle: 1, used: 0 });
+    })
+  );
+
+  it.effect("does not wait for a hung warm-up handshake", () =>
+    Effect.gen(function* hungWarmUp() {
+      const fake = fakeDriver();
+      const held = fake.hold("connect");
+      const scope = yield* Scope.make();
+
+      const making = yield* Effect.forkChild(
+        makePool(fake, { warmUp: true }).pipe(Scope.provide(scope))
+      );
+
+      yield* Effect.promise(() => held.entered);
+      // Made without advancing the clock, the handshake still pending.
+      yield* Effect.promise(() =>
+        until(() => making.pollUnsafe() !== undefined)
+      );
+      expect(Exit.isSuccess(yield* Fiber.await(making))).toBe(true);
+
+      held.release();
+      yield* Scope.close(scope, Exit.void);
+      expect(fake.open).toBe(0);
     })
   );
 
@@ -101,6 +142,22 @@ describe("pool", () => {
       fake.clear("connect");
       yield* Effect.scoped(pool.acquire);
     })
+  );
+
+  it.effect(
+    "labels a result that cannot be assembled while connecting as connect",
+    () =>
+      Effect.gen(function* unreadableSession() {
+        const fake = fakeDriver();
+        fake.mismatch("SELECT CURRENT_SESSION()");
+        const pool = yield* makePool(fake);
+        const failed = yield* Effect.flip(Effect.scoped(pool.acquire));
+
+        // Like every other failure while the connection is set up.
+        expect(failed.reason.operation).toBe(SnowflakeOperation.Connect);
+        expect(failed.reason).toBeInstanceOf(ConnectionError);
+        expectSanitized(failed);
+      })
   );
 
   it.effect("times out a lease whose handshake hangs", () =>

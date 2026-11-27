@@ -18,7 +18,11 @@ import {
 import type { SqlError } from "effect/sql/SqlError";
 import { describe, expect, it } from "vitest";
 
-import { classifyError, driverError } from "../src/internal/sql-error.ts";
+import {
+  classifyError,
+  driverError,
+  outcomeUnknown,
+} from "../src/internal/sql-error.ts";
 import { SnowflakeOperation } from "../src/operations.ts";
 import { fromNativeFailure, SnowflakeError } from "../src/snowflake-error.ts";
 
@@ -333,6 +337,87 @@ describe("Snowflake SqlError classification", () => {
     const busy = driverError(SnowflakeOperation.Connect, "connection");
     expect(busy.reason).toBeInstanceOf(ConnectionError);
     expect(busy.isRetryable).toBe(true);
+  });
+});
+
+type CommitRow = readonly [name: string, error: () => SqlError];
+
+const commitFailure = (signals: Signals) => () =>
+  classifyError(native(signals), SnowflakeOperation.TransactionCommit);
+
+// Every one of these would be retryable or otherwise misleading as a COMMIT
+// outcome; none may be reported as anything but UnknownError.
+const commitRows: readonly CommitRow[] = [
+  ["IO (ConnectionError)", commitFailure({ code: "IO" })],
+  ["08006 (ConnectionError)", commitFailure({ sqlState: "08006" })],
+  ["390114 session expired", commitFailure({ vendorCode: 390_114 })],
+  [
+    "604/57014 (StatementTimeoutError)",
+    commitFailure({ sqlState: "57014", vendorCode: 604 }),
+  ],
+  [
+    "625/57014 (LockTimeoutError)",
+    commitFailure({ sqlState: "57014", vendorCode: 625 }),
+  ],
+  ["40001 (SerializationError)", commitFailure({ sqlState: "40001" })],
+  ["23505 (UniqueViolation)", commitFailure({ sqlState: "23505" })],
+  ["Timeout status", commitFailure({ code: "Timeout" })],
+  ["no signal", commitFailure({ code: "Internal" })],
+  [
+    "closed by shutdown",
+    () => driverError(SnowflakeOperation.Closed, "unknown"),
+  ],
+  [
+    "busy (driver ConnectionError)",
+    () => driverError(SnowflakeOperation.PoolAcquire, "connection"),
+  ],
+];
+
+describe("COMMIT failures have an unknown outcome", () => {
+  it.each(commitRows)("%s", (_name, make) => {
+    const original = make();
+
+    const error = outcomeUnknown(
+      original,
+      SnowflakeOperation.TransactionCommit
+    );
+
+    expect(error.reason).toBeInstanceOf(UnknownError);
+    expect(error.isRetryable).toBe(false);
+    expect(error.reason.operation).toBe("transaction.commit");
+    expect(error.message).toBe("Snowflake transaction.commit failed");
+    // The sanitized cause, with every signal, is kept as it was.
+    expect(error.reason.cause).toBe(original.reason.cause);
+  });
+
+  it("keeps SQLSTATE, vendor code and ADBC status on the cause", () => {
+    const error = outcomeUnknown(
+      commitFailure({ code: "IO", sqlState: "08006", vendorCode: 261_000 })(),
+      SnowflakeOperation.TransactionCommit
+    );
+
+    expect(error.reason.cause).toStrictEqual(
+      new SnowflakeError({
+        code: "IO",
+        message: "Snowflake transaction.commit failed",
+        operation: "transaction.commit",
+        sqlState: "08006",
+        vendorCode: 261_000,
+      })
+    );
+  });
+
+  it("keeps a raw cause when exposeRawCause is set", () => {
+    const raw = native({ code: "IO" });
+
+    const error = outcomeUnknown(
+      classifyError(raw, SnowflakeOperation.TransactionCommit, {
+        exposeRawCause: true,
+      }),
+      SnowflakeOperation.TransactionCommit
+    );
+
+    expect(error.reason.cause).toBe(raw);
   });
 });
 

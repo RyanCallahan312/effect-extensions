@@ -66,11 +66,13 @@ export type TypeId = typeof TypeId;
  * ignored. Snowflake DDL commits implicitly, so keep DDL out of transactions.
  *
  * A failed body or an interruption rolls back; after an acknowledged rollback
- * the connection is reused. A failed COMMIT fails with that `SqlError`
- * (operation `transaction.commit`), and **its outcome is unknown**: the
- * transaction may or may not have committed. The driver attempts a rollback
- * and retires the connection either way. If that rollback fails too, both
- * errors become defects. A failed rollback is a defect and retires the
+ * the connection is reused. A failed COMMIT fails with an `UnknownError`
+ * (operation `transaction.commit`, not retryable, whatever the native failure
+ * was; its cause keeps the SQLSTATE and vendor code), because **its outcome
+ * is unknown**: the transaction may or may not have committed, and a retry
+ * could apply it twice. The driver attempts a rollback and retires the
+ * connection either way; it is closed when the transaction ends. If that
+ * rollback fails too, both errors become defects. A failed rollback is a defect and retires the
  * connection. Once COMMIT starts it finishes, and an interruption arriving
  * meanwhile is not observed: `withTransaction` returns its result.
  *
@@ -115,6 +117,9 @@ export interface SnowflakeClient extends SqlClient.SqlClient {
   /**
    * A bind value with an explicit Arrow type instead of the default mapping,
    * e.g. ``sql`select ${sql.param(new Utf8(), "2024-01-01 00:00:00.123456789")}::timestamp_ntz` ``.
+   * The value must be stored unchanged (see `SnowflakeTypes.param`); one
+   * Arrow would wrap, truncate or convert fails with operation
+   * `statement.bind`.
    */
   readonly param: <T extends DataType>(
     type: T,
@@ -297,12 +302,16 @@ export interface SnowflakeClientConfig {
   /**
    * Bound on waiting for, opening, and validating a lease. Defaults to 30
    * seconds; expiry fails with a `ConnectionError`, operation `pool.acquire`.
+   * The lease can return later than this by up to `cancelTimeout` (an
+   * interrupted handshake or revalidation waits for its native call that
+   * long) plus one native close (a rejected connection is closed before the
+   * next attempt).
    */
   readonly acquireTimeout?: Duration.Input | undefined;
   /**
-   * Open one connection while the client is made. A failed handshake is
-   * logged and tolerated: the client is still made and a later lease connects
-   * again. Defaults to `false`.
+   * Open one connection in the background when the client is made; `make`
+   * does not wait for it. A failed handshake is logged and tolerated: a later
+   * lease connects again. Defaults to `false`.
    */
   readonly warmUp?: boolean | undefined;
   /**
@@ -320,8 +329,22 @@ export interface SnowflakeClientConfig {
    * retired and closed in the background once the native call returns; until
    * then it keeps a libuv thread, a Snowflake session, and Node's event loop
    * busy. A failed cancel is only logged (operation `statement.cancel`).
+   *
+   * The control session's login is not bounded by this wait: a login slower
+   * than `cancelTimeout` still completes and serves later cancels. No cancel
+   * is sent once the statement returned, and the connection runs nothing
+   * else until no cancel for its session can still arrive; a cancel sent and
+   * not completed within this bound retires the connection.
    */
   readonly cancelTimeout?: Duration.Input | undefined;
+  /**
+   * Open the control session used for cancels while the client is made, in
+   * the background, instead of on the first interruption. Useful when logins
+   * take longer than `cancelTimeout` (key-pair, SSO, distant regions): the
+   * first cancel then does not wait for a login. A failed login is logged and
+   * the next cancel tries again. Defaults to `false`.
+   */
+  readonly warmUpControlConnection?: boolean | undefined;
   /**
    * Session `STATEMENT_TIMEOUT_IN_SECONDS`, set on every connection when it
    * opens. Rounded up to whole seconds, at most 604800. Unset keeps the
@@ -335,7 +358,9 @@ export interface SnowflakeClientConfig {
   /**
    * Put the raw native error on `SqlError` reasons instead of the sanitized
    * `SnowflakeError`. Raw errors can contain SQL text, bind values, and
-   * account details. Defaults to `false`.
+   * account details. Defaults to `false`. Not applied to `driver.load` and
+   * `database.open` failures: `AdbcDriver.open` already returns them
+   * sanitized.
    */
   readonly exposeRawCause?: boolean | undefined;
   /** Per-kind result decoding overrides; see `SnowflakeTypes.DecodeOptions`. */

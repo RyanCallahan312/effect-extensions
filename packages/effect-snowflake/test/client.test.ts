@@ -302,6 +302,11 @@ describe("SnowflakeClient", () => {
                 Fiber.interrupt(fiber)
               );
 
+              // Released once the cancel is on its way: a call that settles
+              // first gets no cancel at all.
+              yield* Effect.promise(() =>
+                fake.reached("query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)")
+              );
               gate.release();
               yield* Fiber.join(interruption);
 

@@ -6,14 +6,21 @@
  * - Every lease is bounded by `acquireTimeout` (as `PgPool`): waiting for a
  *   permit, connecting, and revalidating. Expiry fails with a
  *   `ConnectionError` (operation `pool.acquire`); the lease and its permit are
- *   returned.
- * - `make` never fails because a handshake failed. Optional warm-up opens one
- *   connection and logs a failure; the next lease connects again.
- * - A quarantined connection is revalidated before it is lent; a retired one is
- *   invalidated and closed before the next attempt, so the pool never holds
- *   more than `maxConnections` native connections. (A connection retired with
- *   a native call still running is closed only once the call returns; until
- *   then it is open but outside the pool.)
+ *   returned. The bound can be overrun by up to `cancelTimeout` (an
+ *   interrupted handshake or revalidation waits for its native call) plus one
+ *   native close (`Pool.invalidate` closes a rejected idle connection inline,
+ *   which keeps `maxConnections` exact).
+ * - `make` never fails because a handshake failed, and does not wait for the
+ *   optional warm-up, which opens one connection in the background and logs a
+ *   failure; the next lease connects again.
+ * - A quarantined connection is revalidated before it is lent, after any
+ *   cancel request for its session ended (see `cancellation.ts`). A retired
+ *   one is invalidated, and closed, as soon as its lease ends (a retired
+ *   connection may hold an open transaction and its locks), before the pool
+ *   opens a replacement, so the pool never holds more than `maxConnections`
+ *   native connections. (A connection retired with a native call still
+ *   running is closed only once the call returns; until then it is open but
+ *   outside the pool.)
  * - Shutdown is bounded (see {@link make}).
  */
 import { Effect, Exit, Pool, Scope } from "effect";
@@ -30,6 +37,11 @@ import type { ResolvedPoolConfig } from "./config.ts";
 import { configuration } from "./configuration.ts";
 import * as PooledConnection from "./pooled-connection.ts";
 import { classifyError, driverError } from "./sql-error.ts";
+
+/** The connection one lease attempt took, once it took one. */
+interface Leased {
+  current: PooledConnection.PooledConnection | undefined;
+}
 
 export interface SnowflakePool {
   /** A lease: the effect/sql `Acquirer` shape. The scope returns the connection. */
@@ -110,6 +122,11 @@ export const make = Effect.fnUntraced(function* makePool(
 
   yield* Effect.addFinalizer(() => canceller.close);
 
+  if (config.warmUpControlConnection) {
+    // Interrupted (before the canceller closes) if still opening at shutdown.
+    yield* Effect.forkScoped(canceller.warmUp);
+  }
+
   yield* Canceller.warnIfThreadpoolSmall(config.maxConnections);
 
   const connections = new Set<PooledConnection.PooledConnection>();
@@ -172,6 +189,20 @@ export const make = Effect.fnUntraced(function* makePool(
     })
   );
 
+  // A connection retired during its lease (failed COMMIT and rollback, failed
+  // autocommit restore, abandoned call, a cancel that may still land) may
+  // hold an open transaction and its locks: close it when the lease ends,
+  // not when a later lease draws it. Invalidating an idle item closes it
+  // before the pool opens a replacement, so `maxConnections` holds.
+  const invalidateIfRetired = (leased: Leased) =>
+    Effect.suspend(() => {
+      const { current } = leased;
+
+      return current !== undefined && current.state.status === "retired" && open
+        ? Pool.invalidate(pool, current)
+        : Effect.void;
+    });
+
   // Retirement can race with the pool lending the item, so the state is
   // checked on every lease (as mssql's `ended` latch).
   const leaseOnce = Effect.gen(function* leaseOnce() {
@@ -196,9 +227,18 @@ export const make = Effect.fnUntraced(function* makePool(
       // Each attempt leases into its own scope, so a rejected connection is
       // released (and closed) before the next attempt opens a replacement.
       const scope = yield* Scope.fork(parent);
+      const leased: Leased = { current: undefined };
+
+      // Registered first, so it runs after the pool took the connection back.
+      yield* Scope.addFinalizer(scope, invalidateIfRetired(leased));
 
       const { connection, reusable } = yield* leaseOnce.pipe(
         Scope.provide(scope),
+        Effect.tap(({ connection: value }) =>
+          Effect.sync(() => {
+            leased.current = value;
+          })
+        ),
         Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
       );
 
@@ -212,10 +252,8 @@ export const make = Effect.fnUntraced(function* makePool(
         return connection;
       }
 
-      // Release first: invalidating an idle item closes it before the pool
-      // opens a replacement, while invalidating a leased one would not.
+      // Rejected connections are retired; releasing invalidates and closes it.
       yield* Scope.close(scope, Exit.void);
-      yield* Pool.invalidate(pool, connection);
       yield* Effect.yieldNow;
     }
 
@@ -243,6 +281,8 @@ export const make = Effect.fnUntraced(function* makePool(
     })
   );
 
+  // In the background, so a hung handshake cannot hold up `make` (it would
+  // for `acquireTimeout` plus `cancelTimeout`). Interrupted at shutdown.
   if (config.warmUp) {
     yield* Effect.scoped(acquire).pipe(
       Effect.asVoid,
@@ -252,7 +292,8 @@ export const make = Effect.fnUntraced(function* makePool(
           error
         )
       ),
-      Effect.ignore
+      Effect.ignore,
+      Effect.forkScoped
     );
   }
 

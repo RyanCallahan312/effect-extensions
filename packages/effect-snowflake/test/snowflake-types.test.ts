@@ -17,6 +17,7 @@ import {
   Float32,
   Float64,
   Int8,
+  Int16,
   Int32,
   Int64,
   IntervalDayTime,
@@ -39,6 +40,7 @@ import {
   TimestampMillisecond,
   TimestampNanosecond,
   TimestampSecond,
+  Uint8,
   Uint32,
   Uint64,
   Utf8,
@@ -884,5 +886,144 @@ describe("SnowflakeTypes encodeParameters", () => {
     expect(error.reason).toBe("InvalidParameter");
     expect(error.valueKind).toBe("Decimal[10e+2]");
     expect(JSON.stringify(error)).not.toContain("1.5");
+  });
+});
+
+// Arrow's builders coerce instead of throwing; each of these bound a
+// different value than the one given before typed parameters were read back.
+const int32Field = new Field("i", new Int32(), true);
+
+const lossyParams: readonly (readonly [
+  name: string,
+  type: DataType,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Deliberately mistyped bind values.
+  value: unknown,
+])[] = [
+  ["Int32 2**40 (wraps to 0)", new Int32(), 2 ** 40],
+  ["Int32 2**31 (wraps negative)", new Int32(), 2 ** 31],
+  ["Int32 fraction (truncates)", new Int32(), 1.5],
+  ["Int32 NaN", new Int32(), Number.NaN],
+  ["Int32 Infinity", new Int32(), Number.POSITIVE_INFINITY],
+  ["Int32 numeric text", new Int32(), "12"],
+  ["Int32 text", new Int32(), "abc"],
+  ["Int32 boolean", new Int32(), true],
+  ["Int8 200", new Int8(), 200],
+  ["Int8 -129", new Int8(), -129],
+  ["Uint8 -1", new Uint8(), -1],
+  ["Uint8 256", new Uint8(), 256],
+  ["Int16 40000", new Int16(), 40_000],
+  ["Uint32 2**32", new Uint32(), 2 ** 32],
+  ["Int64 2n**64n (wraps to 0)", new Int64(), 2n ** 64n],
+  ["Int64 2n**63n", new Int64(), 2n ** 63n],
+  ["Int64 text", new Int64(), "7"],
+  ["Uint64 -1n", new Uint64(), -1n],
+  ["Float32 1e40 (overflows)", new Float32(), 1e40],
+  ["Float16 70000 (overflows)", new Float16(), 70_000],
+  ["Float64 text", new Float64(), "1.5"],
+  ["Utf8 number", new Utf8(), 5],
+  ["Utf8 boolean", new Utf8(), true],
+  ["Bool text", new Bool(), "false"],
+  ["Bool number", new Bool(), 0],
+  ["Binary text", new Binary(), "ab"],
+  ["FixedSizeBinary too long", new FixedSizeBinary(2), new Uint8Array(3)],
+  ["FixedSizeBinary too short", new FixedSizeBinary(2), new Uint8Array(1)],
+  ["DateDay day count (wants epoch ms)", new DateDay(), 19_000],
+  ["DateDay time of day dropped", new DateDay(), new Date(86_400_005)],
+  ["Timestamp invalid Date", new TimestampMillisecond(), new Date(Number.NaN)],
+  ["List<Int32> overflowing item", new List(int32Field), [1, 2 ** 40]],
+  ["Struct<Int32> overflowing field", new Struct([int32Field]), { i: 2 ** 40 }],
+  [
+    "Map (cannot be compared)",
+    new Map_(
+      new Field(
+        "entries",
+        new Struct<{ key: Utf8; value: Int32 }>([
+          new Field("key", new Utf8(), false),
+          new Field("value", new Int32(), true),
+        ])
+      )
+    ),
+    [],
+  ],
+];
+
+const exactParams: readonly (readonly [
+  name: string,
+  type: DataType,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Bind values of several types.
+  value: unknown,
+])[] = [
+  ["Int32 minimum", new Int32(), -(2 ** 31)],
+  ["Int32 -0", new Int32(), -0],
+  ["Uint8 255", new Uint8(), 255],
+  ["Int64 maximum", new Int64(), 2n ** 63n - 1n],
+  ["Uint64 maximum", new Uint64(), 2n ** 64n - 1n],
+  ["Float32 rounds 0.1", new Float32(), 0.1],
+  ["Float32 NaN", new Float32(), Number.NaN],
+  ["Float16 rounds 1.1", new Float16(), 1.1],
+  ["Float64 -Infinity", new Float64(), Number.NEGATIVE_INFINITY],
+  ["Utf8 timestamp text", new Utf8(), "2024-01-01 00:00:00.123456789"],
+  ["Bool", new Bool(), true],
+  ["Binary", new Binary(), new Uint8Array([1, 2])],
+  ["FixedSizeBinary", new FixedSizeBinary(2), new Uint8Array([1, 2])],
+  ["DateDay midnight", new DateDay(), new Date(86_400_000)],
+  ["DateMillisecond", new DateMillisecond(), new Date(86_400_005)],
+  ["Timestamp ms", new TimestampMillisecond(), 1_700_000_000_123],
+  ["Timestamp Date", new TimestampMillisecond(), new Date(5)],
+  ["Time64 ns", new TimeNanosecond(), 5n],
+  [
+    "Decimal unscaled words",
+    new Decimal(2, 10, 128),
+    new Uint32Array([150, 0, 0, 0]),
+  ],
+  ["List<Int32> with null", new List(int32Field), [1, null, -3]],
+  ["Struct<Int32>", new Struct([int32Field]), { i: 7 }],
+  [
+    "Dictionary<Int32, Utf8>",
+    new Dictionary(new Utf8(), new Int32()),
+    "dictionary value",
+  ],
+];
+
+describe("SnowflakeTypes typed parameters", () => {
+  it.each(lossyParams)(
+    "rejects %s without echoing the value",
+    (_name, type, value) => {
+      const error = failure(
+        // SAFETY: deliberately mistyped values, as any cast or `unknown` input could pass.
+        SnowflakeTypes.encodeParameters([
+          SnowflakeTypes.param(type, value as null),
+        ])
+      );
+
+      expect(error.reason).toBe("InvalidParameter");
+      expect(error.parameterIndex).toBe(0);
+      expect(error.valueKind).toBe(String(type));
+      expect(error.message).toBe(
+        "Snowflake parameter value is invalid for its type"
+      );
+    }
+  );
+
+  it.each(exactParams)("binds %s", (_name, type, value) => {
+    const table = ok(
+      // SAFETY: values of several types, each valid for its Arrow type.
+      SnowflakeTypes.encodeParameters([
+        SnowflakeTypes.param(type, value as null),
+      ])
+    );
+
+    expect(String(table?.schema.fields[0]?.type)).toBe(String(type));
+  });
+
+  it("names no value when a large integer wraps", () => {
+    const error = failure(
+      SnowflakeTypes.encodeParameters([
+        SnowflakeTypes.param(new Int32(), 2 ** 40),
+      ])
+    );
+
+    expect(JSON.stringify(error)).not.toContain(String(2 ** 40));
+    expect(String(error)).not.toContain(String(2 ** 40));
   });
 });

@@ -28,7 +28,11 @@ export interface Database {
  * through it instead of a server-side `SYSTEM$CANCEL_ALL_QUERIES` from the
  * client's control connection (statement first, then connection). It is
  * called while the call it cancels is still running, so it must not wait for
- * that call. The standard driver provides none: the ADBC Node binding has no
+ * that call. Its promise must resolve only once the cancel can no longer
+ * affect a later call: the connection runs nothing else until then (at most
+ * `cancelTimeout`; a cancel still pending after that, or one that rejected,
+ * retires the connection). It is not called once the interrupted call has
+ * returned. The standard driver provides none: the ADBC Node binding has no
  * cancel.
  * @since 0.4.0
  */
@@ -60,8 +64,11 @@ export type Connection = Pick<
 
 /**
  * Loader service required by `SnowflakeClient.make` and the `*WithDriver`
- * layers, for alternate native loading or controlled tests. `open` must map
- * native failures to sanitized Snowflake errors (see `fromNativeFailure`).
+ * layers, for alternate native loading or controlled tests. `open` must fail
+ * with a sanitized `SnowflakeError`: an `operation` label (`driver.load` or
+ * `database.open`), a generic message, and at most a validated SQLSTATE,
+ * vendor code and ADBC status, never the native message. The raw failure is
+ * dropped here, so `exposeRawCause` does not apply to these two operations.
  * Use {@link layer} for the standard Apache Arrow implementation.
  * @since 0.1.0
  */

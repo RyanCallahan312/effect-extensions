@@ -8,9 +8,13 @@
  *   connection: whether the session's AUTOCOMMIT changed is unknown.
  * - commit: ADBC `commit()`. A failed COMMIT has an unknown outcome, so
  *   `onCommitFailure` attempts a rollback and then retires the connection
- *   **even when the rollback succeeded**: it never goes back to the pool. The
- *   caller sees the COMMIT `SqlError`; if the rollback failed too,
- *   `makeWithTransaction` turns both into defects.
+ *   **even when the rollback succeeded**: it is closed when the lease ends
+ *   and never goes back to the pool. The caller sees an `UnknownError`
+ *   (`outcomeUnknown`: never retryable, whatever the native failure); if the
+ *   rollback failed too, `makeWithTransaction` turns both into defects.
+ *   COMMIT waits for the connection like any statement, so a stream left
+ *   open on it by a fiber forked inside the body holds COMMIT until that
+ *   stream ends (or the client closes).
  * - rollback: ADBC `rollback()`. A failed rollback retires the connection and
  *   becomes a defect (`makeWithTransaction` runs it under `orDie`). After a
  *   successful rollback the connection is reused (revalidated first if a native

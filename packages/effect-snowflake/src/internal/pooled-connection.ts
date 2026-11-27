@@ -9,8 +9,9 @@
  *   failed collection). The pool revalidates a quarantined connection before
  *   lending it again.
  * - `retired` is terminal: failed revalidation, failed cleanup (statement,
- *   reader, or connection close), and later a failed COMMIT. The pool never
- *   lends a retired connection again.
+ *   reader, or connection close), a failed COMMIT, an abandoned call, or a
+ *   cancel that may still land. The pool never lends a retired connection
+ *   again and closes it when its lease ends.
  *
  * Cleanup failures are not defects here (0.3.0 raised them as defects): the
  * operation's own outcome stands, the failure retires the connection, and a
@@ -56,6 +57,7 @@ import * as Canceller from "./cancellation.ts";
 import type { ConnectionSettings } from "./config.ts";
 import {
   acquireInterruptible,
+  awaitCancelRequest,
   callNative,
   callNativeSync,
   initialState,
@@ -71,7 +73,7 @@ import type {
   ConnectionState,
   NativeCallOptions,
 } from "./native.ts";
-import { classifyError, driverError } from "./sql-error.ts";
+import { classifyError, driverError, outcomeUnknown } from "./sql-error.ts";
 import type { ClassifyOptions } from "./sql-error.ts";
 
 export type { ConnectionState, ConnectionStatus } from "./native.ts";
@@ -484,7 +486,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
 
     return yield* Effect.try({
       catch: (cause) =>
-        classifyError(cause, SnowflakeOperation.QueryRead, classify),
+        classifyError(cause, labelled(SnowflakeOperation.QueryRead), options()),
       try: () => new Table(schema, batches),
     });
   });
@@ -669,7 +671,7 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     return true;
   });
 
-  const revalidate = Effect.suspend(() => {
+  const checkReusable = Effect.suspend(() => {
     if (state.closed || state.abandoned || state.status === "retired") {
       return Effect.succeed(false);
     }
@@ -691,6 +693,10 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
       )
     );
   });
+
+  // Lent to nobody while a cancel for its session may still be sent (see
+  // `awaitCancelRequest`); one that may still land retires it.
+  const revalidate = Effect.andThen(awaitCancelRequest(state), checkReusable);
 
   if (settings.statementTimeoutSeconds !== undefined) {
     // An integer produced by config validation; never user text.
@@ -753,8 +759,13 @@ export const make = Effect.fnUntraced(function* openPooledConnection(
     state,
     transaction: {
       begin: setAutoCommit(false),
+      // Whatever stopped it, a failed COMMIT may have committed.
       commit: exclusive(
         call(SnowflakeOperation.TransactionCommit, () => native.commit())
+      ).pipe(
+        Effect.mapError((failure) =>
+          outcomeUnknown(failure, SnowflakeOperation.TransactionCommit)
+        )
       ),
       restoreAutoCommit,
       rollback,

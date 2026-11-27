@@ -175,6 +175,7 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   const gates = new Map<string, PromiseWithResolvers<boolean>>();
   const entered = new Map<string, PromiseWithResolvers<boolean>>();
   const results = new Map<string, Table>();
+  const mismatched = new Set<string>();
   const bound: Table[] = [];
   const events: string[] = [];
   const inputs: ConnectOptions[] = [];
@@ -293,7 +294,14 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     const cancel = source.cancel.bind(source);
 
     source.next = () =>
-      native(connection, ["next", `next:${sql}`], async () => await read());
+      native(connection, ["next", `next:${sql}`], async () => {
+        const result = await read();
+
+        // A batch whose schema is not the reader's: collecting it fails.
+        return mismatched.has(sql) && result.done !== true
+          ? { done: false, value: textTable("other", ["x"]).batches[0] }
+          : result;
+      });
     source.cancel = () =>
       native(connection, ["reader.close"], () => {
         cancel();
@@ -461,6 +469,10 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     layer,
     get maxOpen() {
       return maxOpen;
+    },
+    /** Make readers for this statement yield a batch of another schema. */
+    mismatch: (sql: string) => {
+      mismatched.add(sql);
     },
     get open() {
       return open;
