@@ -3,15 +3,19 @@
  * (dotted paths split, `"` doubled), multi-row `VALUES` inserts, and
  * `FROM (VALUES …) AS alias(columns)` for `updateValues`.
  *
- * Snowflake has no `RETURNING`/`OUTPUT` clause, so `.returning(…)` on an
- * insert or update helper throws while compiling (a defect, since it is a
- * programming error) instead of sending SQL Snowflake rejects with a generic,
- * sanitized syntax error.
+ * The compiler reports the `snowflake` dialect (see `./dialect.ts`).
+ *
+ * Snowflake has no `RETURNING`/`OUTPUT` clause. `SnowflakeClient` types
+ * `.returning` away; through the generic `SqlClient` type it is still
+ * callable, so `.returning(…)` on an insert or update helper throws while
+ * compiling (a defect, since it is a programming error) instead of sending
+ * SQL Snowflake rejects with a generic, sanitized syntax error.
  */
 import type { DataType } from "apache-arrow";
 import * as Statement from "effect/sql/Statement";
 
 import * as SnowflakeTypes from "../snowflake-types.ts";
+import { SnowflakeDialect } from "./dialect.ts";
 
 /**
  * A typed bind value fragment, built by `SnowflakeClient.param`.
@@ -50,16 +54,22 @@ const rejectReturning = (
 
 const escape = Statement.defaultEscape('"');
 
+// SAFETY: `Statement.Dialect` is a closed union that cannot be extended, and
+// Snowflake is none of its members. Core reads `compiler.dialect` in two
+// places: `compile` special-cases `pg` (empty `IN`) and `mssql` (`OUTPUT` on
+// a fallback path this compiler never takes, since it sets
+// `onRecordUpdateSingle`), so any other value takes the shared SQL; and
+// `Constructor.onDialect`/`onDialectOrElse`, which the client replaces with
+// `./dialect.ts`.
+const unlistedDialect = (name: string) => name as Statement.Dialect;
+
 /**
  * Snowflake compiler. `transform` renames identifiers (not values), e.g.
  * `(name) => name.toUpperCase()` to address unquoted (upper-cased) objects.
  */
 export const makeCompiler = (transform?: (name: string) => string) =>
   Statement.makeCompiler<SnowflakeParam>({
-    // effect/sql has no Snowflake dialect. `sqlite` is the one whose compiler
-    // output Snowflake accepts: `pg` would turn an empty `IN` into
-    // `= ANY('{}')`, and `mssql` would emit `OUTPUT`.
-    dialect: "sqlite",
+    dialect: unlistedDialect(SnowflakeDialect),
     onCustom: (type, placeholder) => [placeholder(type.paramA), [type.paramA]],
     onIdentifier: (value, withoutTransform) =>
       escape(

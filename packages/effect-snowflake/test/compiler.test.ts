@@ -3,7 +3,8 @@ import { Int64, TimestampNanosecond, Utf8 } from "apache-arrow";
 import { Cause, Effect, Exit, Layer, String as Str } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
-import { describe, expect } from "vitest";
+import type * as Statement from "effect/sql/Statement";
+import { describe, expect, expectTypeOf } from "vitest";
 
 import * as SnowflakeClient from "../src/snowflake-client.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
@@ -15,6 +16,9 @@ const client = (config: Partial<SnowflakeClientConfig> = {}) =>
   SnowflakeClient.make({ ...options, ...config }).pipe(
     Effect.provide(Layer.merge(fakeDriver().layer, Reactivity.layer))
   );
+
+// A dialect branch for type-level tests that are never run.
+const f = () => 0;
 
 const rows = [
   { age: 30, name: "Tim" },
@@ -110,26 +114,93 @@ describe("SnowflakeClient compiler", () => {
       }).pipe(Effect.scoped)
   );
 
-  it.effect("rejects RETURNING while compiling, before any I/O", () =>
-    Effect.gen(function* returning() {
+  it.effect(
+    "rejects RETURNING reached through SqlClient while compiling, before any I/O",
+    () =>
+      Effect.gen(function* returning() {
+        const snowflake = yield* client();
+        // `SnowflakeClient` hides `.returning`; the generic type still has it.
+        const sql: SqlClient.SqlClient = snowflake;
+
+        expect(() =>
+          sql`INSERT INTO people ${sql.insert(rows).returning("*")}`.compile()
+        ).toThrow(SnowflakeClient.ReturningNotSupportedError);
+        expect(() =>
+          sql`INSERT INTO people ${sql.insert(rows).returning("*")}`.compile()
+        ).toThrow(/no RETURNING clause.*sql\.insert/u);
+        expect(() =>
+          sql`UPDATE people SET ${sql.update({ name: "Tim" }).returning("*")}`.compile()
+        ).toThrow(/sql\.update\(\)/u);
+        expect(() =>
+          sql`UPDATE people SET name = d.name FROM ${sql.updateValues(rows, "d").returning("*")}`.compile()
+        ).toThrow(/sql\.updateValues/u);
+        expect(() =>
+          sql`INSERT INTO people ${sql.insert(rows).returning(sql`${sql("id")}`)}`.compile()
+        ).toThrow(/sql\.insert/u);
+
+        // Running the statement surfaces the same programming error as a defect.
+        const exit = yield* Effect.exit(
+          sql`INSERT INTO people ${sql.insert(rows).returning("*")}`
+        );
+
+        expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+      }).pipe(Effect.scoped)
+  );
+
+  it.effect("types .returning away and onDialect as uncallable", () =>
+    Effect.gen(function* types() {
       const sql = yield* client();
 
-      expect(() =>
-        sql`INSERT INTO people ${sql.insert(rows).returning("*")}`.compile()
-      ).toThrow(/no RETURNING clause.*sql\.insert/u);
-      expect(() =>
-        sql`UPDATE people SET ${sql.update({ name: "Tim" }).returning("*")}`.compile()
-      ).toThrow(/sql\.update\(\)/u);
-      expect(() =>
-        sql`UPDATE people SET name = d.name FROM ${sql.updateValues(rows, "d").returning("*")}`.compile()
-      ).toThrow(/sql\.updateValues/u);
+      // The helpers keep their upstream types otherwise, so they still work
+      // as template arguments and SnowflakeClient is still a SqlClient.
+      expectTypeOf(sql.insert(rows)).not.toBeNever();
+      expectTypeOf(sql.insert(rows)).toExtend<Statement.RecordInsertHelper>();
+      expectTypeOf(sql.insert(rows)).toExtend<Statement.Helper>();
+      expectTypeOf(sql.update({ a: 1 })).toExtend<Statement.Helper>();
+      expectTypeOf(sql.updateValues(rows, "d")).toExtend<Statement.Helper>();
+      expectTypeOf<SnowflakeClient.SnowflakeClient>().toExtend<SqlClient.SqlClient>();
+      expectTypeOf(sql.safe).toEqualTypeOf<SnowflakeClient.SnowflakeClient>();
+      expectTypeOf(
+        sql.withoutTransforms()
+      ).toEqualTypeOf<SnowflakeClient.SnowflakeClient>();
+      expectTypeOf(
+        sql.onDialectOrElse({ orElse: () => 1, snowflake: () => "s" })
+      ).toEqualTypeOf<number | string>();
+      expectTypeOf(
+        sql.onDialectOrElse({ orElse: () => 1, pg: () => true })
+      ).toEqualTypeOf<number>();
 
-      // Running the statement surfaces the same programming error as a defect.
-      const exit = yield* Effect.exit(
-        sql`INSERT INTO people ${sql.insert(rows).returning("*")}`
-      );
+      // Each call below is a type error; the arrow functions are never called.
+      const typeErrors = [
+        // @ts-expect-error -- Snowflake has no RETURNING (insert).
+        () => sql.insert(rows).returning("*"),
+        // @ts-expect-error -- Snowflake has no RETURNING (update).
+        () => sql.update({ a: 1 }).returning("*"),
+        // @ts-expect-error -- Snowflake has no RETURNING (updateValues).
+        () => sql.updateValues(rows, "d").returning("*"),
+        () =>
+          // @ts-expect-error -- Snowflake is none of onDialect's five dialects.
+          sql.onDialect({
+            clickhouse: f,
+            mssql: f,
+            mysql: f,
+            pg: f,
+            sqlite: f,
+          }),
+        // @ts-expect-error -- withoutTransforms() keeps the narrowing.
+        () => sql.withoutTransforms().insert(rows).returning("*"),
+        () =>
+          // @ts-expect-error -- safe keeps the narrowing.
+          sql.safe.onDialect({
+            clickhouse: f,
+            mssql: f,
+            mysql: f,
+            pg: f,
+            sqlite: f,
+          }),
+      ];
 
-      expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+      expect(typeErrors).toHaveLength(6);
     }).pipe(Effect.scoped)
   );
 
@@ -206,16 +277,123 @@ describe("SnowflakeClient compiler", () => {
     }).pipe(Effect.scoped)
   );
 
-  it.effect("reports driver snowflake and the sqlite dialect", () =>
+  it.effect("reports driver and dialect snowflake", () =>
     Effect.gen(function* dialect() {
       const sql = yield* client();
 
       expect(sql.driver).toBe("snowflake");
-      expect(
-        sql.onDialectOrElse({ orElse: () => "other", sqlite: () => "sqlite" })
-      ).toBe("sqlite");
-      expect(SnowflakeClient.makeCompiler().dialect).toBe("sqlite");
+      expect(SnowflakeClient.SnowflakeDialect).toBe("snowflake");
+      expect(SnowflakeClient.makeCompiler().dialect).toBe("snowflake");
+      expect(SnowflakeClient.makeCompiler().withoutTransform.dialect).toBe(
+        "snowflake"
+      );
       expect(SqlClient.SqlClient.key).toBe("effect/sql/SqlClient");
     }).pipe(Effect.scoped)
+  );
+
+  it.effect(
+    "runs only the snowflake or orElse branch, on every client face",
+    () =>
+      Effect.gen(function* branches() {
+        const snowflake = yield* client({
+          transformQueryNames: (name) => name.toUpperCase(),
+          transformResultNames: (name) => name.toLowerCase(),
+        });
+
+        // Seen through the generic type, as code written for SqlClient sees them.
+        const faces: readonly SqlClient.SqlClient[] = [
+          snowflake,
+          snowflake.safe,
+          snowflake.withoutTransforms(),
+          snowflake.withoutTransforms().safe,
+        ];
+
+        // Generic code can only pass a `snowflake` key through a variable.
+        const snowflakeOrElse = {
+          orElse: () => "orElse",
+          snowflake: () => "snowflake",
+          sqlite: () => "sqlite",
+        };
+
+        for (const sql of faces) {
+          expect(
+            sql.onDialectOrElse({
+              clickhouse: () => "clickhouse",
+              mssql: () => "mssql",
+              mysql: () => "mysql",
+              orElse: () => "orElse",
+              pg: () => "pg",
+              sqlite: () => "sqlite",
+            })
+          ).toBe("orElse");
+          expect(sql.onDialectOrElse(snowflakeOrElse)).toBe("snowflake");
+          expect(() =>
+            sql.onDialect({
+              clickhouse: () => "clickhouse",
+              mssql: () => "mssql",
+              mysql: () => "mysql",
+              pg: () => "pg",
+              sqlite: () => "sqlite",
+            })
+          ).toThrow(SnowflakeClient.DialectNotSupportedError);
+          expect(() =>
+            sql.onDialect({
+              clickhouse: () => "clickhouse",
+              mssql: () => "mssql",
+              mysql: () => "mysql",
+              pg: () => "pg",
+              sqlite: () => "sqlite",
+            })
+          ).toThrow(/onDialectOrElse\(\{ snowflake, orElse \}\)/u);
+          expect(() =>
+            sql`INSERT INTO t ${sql.insert(rows).returning("*")}`.compile()
+          ).toThrow(SnowflakeClient.ReturningNotSupportedError);
+        }
+
+        // A `snowflake` key reached through the generic type is honoured.
+        const generic: SqlClient.SqlClient = snowflake;
+
+        const withSnowflake = {
+          clickhouse: () => "clickhouse",
+          mssql: () => "mssql",
+          mysql: () => "mysql",
+          pg: () => "pg",
+          snowflake: () => "snowflake",
+          sqlite: () => "sqlite",
+        };
+
+        expect(generic.onDialect(withSnowflake)).toBe("snowflake");
+
+        // Inside a transaction, the client found through the SqlClient tag is
+        // the same narrowed client.
+        const inside = yield* Effect.gen(function* transaction() {
+          const sql = yield* SqlClient.SqlClient;
+
+          return sql.onDialectOrElse({
+            orElse: () => "orElse",
+            sqlite: () => "sqlite",
+          });
+        }).pipe(
+          snowflake.withTransaction,
+          Effect.provideService(SqlClient.SqlClient, generic)
+        );
+
+        expect(inside).toBe("orElse");
+
+        // A defect, not a SqlError, when it runs inside an Effect.
+        const exit = yield* Effect.exit(
+          Effect.sync(() =>
+            generic.onDialect({
+              clickhouse: () => 1,
+              mssql: () => 1,
+              mysql: () => 1,
+              pg: () => 1,
+              sqlite: () => 1,
+            })
+          )
+        );
+
+        expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+      }).pipe(Effect.scoped)
   );
 });
