@@ -1,0 +1,209 @@
+/**
+ * Connection pool over `effect/Pool`, used like mssql's (`Pool.makeWithTTL`,
+ * creation TTL, a lease loop that re-checks each connection and
+ * `Pool.invalidate`s rejects) with these additions:
+ *
+ * - Every lease is bounded by `acquireTimeout` (as `PgPool`): waiting for a
+ *   permit, connecting, and revalidating. Expiry fails with a
+ *   `ConnectionError` (operation `pool.acquire`); the lease and its permit are
+ *   returned.
+ * - `make` never fails because a handshake failed. Optional warm-up opens one
+ *   connection and logs a failure; the next lease connects again.
+ * - A quarantined connection is revalidated before it is lent; a retired one is
+ *   invalidated and closed before the next attempt, so the pool never holds
+ *   more than `maxConnections` native connections.
+ */
+import { Effect, Exit, Pool, Scope } from "effect";
+import type { SqlError } from "effect/sql/SqlError";
+
+import { AdbcDriver } from "../adbc-driver.ts";
+import type { Database } from "../adbc-driver.ts";
+import { SnowflakeOperation } from "../operations.ts";
+import type { SnowflakeError } from "../snowflake-error.ts";
+import { resolvePoolConfig } from "./config.ts";
+import type { ResolvedPoolConfig, SnowflakePoolConfig } from "./config.ts";
+import { configuration } from "./configuration.ts";
+import * as PooledConnection from "./pooled-connection.ts";
+import { classifyError, driverError } from "./sql-error.ts";
+
+export interface SnowflakePool {
+  /** A lease: the effect/sql `Acquirer` shape. The scope returns the connection. */
+  readonly acquire: Effect.Effect<
+    PooledConnection.PooledConnection,
+    SqlError,
+    Scope.Scope
+  >;
+  readonly config: ResolvedPoolConfig;
+  /** Connections currently open, leased or idle. */
+  readonly connections: ReadonlySet<PooledConnection.PooledConnection>;
+  readonly stats: Effect.Effect<Pool.Stats>;
+}
+
+const openFailure = (error: SnowflakeError, config: ResolvedPoolConfig) =>
+  classifyError(
+    error,
+    error.operation === SnowflakeOperation.DriverLoad
+      ? SnowflakeOperation.DriverLoad
+      : SnowflakeOperation.DatabaseOpen,
+    { exposeRawCause: config.exposeRawCause }
+  );
+
+const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
+  Effect.tryPromise({
+    catch: (cause) =>
+      classifyError(cause, SnowflakeOperation.DatabaseClose, {
+        exposeRawCause: config.exposeRawCause,
+      }),
+    try: () => database.close(),
+  }).pipe(
+    Effect.tapError((failure) =>
+      Effect.logWarning("Snowflake database.close failed", failure)
+    ),
+    Effect.ignore
+  );
+
+/**
+ * Open the native database and make the pool. Fails only for invalid options or
+ * a driver/database that cannot load, never for a failed handshake. Closing
+ * the scope stops new leases, waits for leased connections to be returned,
+ * closes every connection, then the database.
+ */
+export const make = Effect.fnUntraced(function* makePool(
+  options: SnowflakePoolConfig
+): Effect.fn.Return<SnowflakePool, SqlError, Scope.Scope | AdbcDriver> {
+  const config = yield* resolvePoolConfig(options);
+  const driver = yield* AdbcDriver;
+
+  const native = yield* Effect.try({
+    catch: () => driverError(SnowflakeOperation.Options, "unknown"),
+    try: () => configuration(options),
+  });
+
+  const database = yield* Effect.acquireRelease(
+    Effect.mapError(driver.open(native), (error) => openFailure(error, config)),
+    (resource) => closeDatabase(resource, config)
+  );
+
+  const connections = new Set<PooledConnection.PooledConnection>();
+
+  // Registered first, so a connection leaves the set after its native close.
+  const connect = Effect.gen(function* connect() {
+    const opened: PooledConnection.PooledConnection[] = [];
+
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        for (const connection of opened) {
+          connections.delete(connection);
+        }
+      })
+    );
+
+    const connection = yield* PooledConnection.make(database, config);
+    opened.push(connection);
+    connections.add(connection);
+
+    return connection;
+  });
+
+  const pool = yield* Pool.makeWithTTL({
+    acquire: connect,
+    max: config.maxConnections,
+    min: config.minConnections,
+    timeToLive: config.connectionTTL,
+    timeToLiveStrategy: "creation",
+  });
+
+  let open = true;
+
+  // Runs before the pool shuts down, so new leases fail instead of interrupting.
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      open = false;
+    })
+  );
+
+  // Retirement can race with the pool lending the item, so the state is
+  // checked on every lease (as mssql's `ended` latch).
+  const leaseOnce = Effect.gen(function* leaseOnce() {
+    const connection = yield* Pool.get(pool);
+    const reusable = yield* connection.revalidate;
+
+    return { connection, reusable };
+  });
+
+  // Enough to pass every connection the pool can hold, twice; the acquire
+  // timeout bounds the loop in time as well.
+  const maxAttempts = 2 * config.maxConnections + 2;
+
+  const checkout = Effect.gen(function* checkout() {
+    const parent = yield* Effect.scope;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (!open) {
+        return yield* driverError(SnowflakeOperation.Closed, "unknown");
+      }
+
+      // Each attempt leases into its own scope, so a rejected connection is
+      // released (and closed) before the next attempt opens a replacement.
+      const scope = yield* Scope.fork(parent);
+
+      const { connection, reusable } = yield* leaseOnce.pipe(
+        Scope.provide(scope),
+        Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+      );
+
+      if (reusable) {
+        return connection;
+      }
+
+      // Release first: invalidating an idle item closes it before the pool
+      // opens a replacement, while invalidating a leased one would not.
+      yield* Scope.close(scope, Exit.void);
+      yield* Pool.invalidate(pool, connection);
+      yield* Effect.yieldNow;
+    }
+
+    return yield* driverError(SnowflakeOperation.PoolAcquire, "connection");
+  });
+
+  // As PgPool: the attempt runs in a child scope, so a timeout or failure
+  // gives back any lease it already took instead of leaving it to the caller.
+  const acquire = Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* leaseWithTimeout() {
+      const scope = yield* Scope.fork(yield* Effect.scope);
+
+      return yield* checkout.pipe(
+        Scope.provide(scope),
+        Effect.timeoutOrElse({
+          duration: config.acquireTimeout,
+          orElse: () =>
+            Effect.fail(
+              driverError(SnowflakeOperation.PoolAcquire, "connection")
+            ),
+        }),
+        restore,
+        Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+      );
+    })
+  );
+
+  if (config.warmUp) {
+    yield* Effect.scoped(acquire).pipe(
+      Effect.asVoid,
+      Effect.tapError((error) =>
+        Effect.logWarning(
+          "Snowflake pool warm-up failed; connecting on demand",
+          error
+        )
+      ),
+      Effect.ignore
+    );
+  }
+
+  return {
+    acquire,
+    config,
+    connections,
+    stats: Pool.stats(pool),
+  } satisfies SnowflakePool;
+});

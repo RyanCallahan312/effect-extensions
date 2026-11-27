@@ -1,0 +1,454 @@
+import { it } from "@effect/vitest";
+import { Int64, Table, tableFromArrays, Utf8 } from "apache-arrow";
+import { Effect, Exit, Fiber, Scope, Stream } from "effect";
+import {
+  ConnectionError,
+  SqlSyntaxError,
+  UnknownError,
+} from "effect/sql/SqlError";
+import { describe, expect } from "vitest";
+
+import type { ConnectionSettings } from "../src/internal/config.ts";
+import * as PooledConnection from "../src/internal/pooled-connection.ts";
+import { SnowflakeOperation } from "../src/operations.ts";
+import {
+  adbcError,
+  batches,
+  expectSanitized,
+  fakeDriver,
+  noTransform,
+  secret,
+  secretBind,
+  secretSql,
+  textTable,
+} from "./pool-fixture.ts";
+
+const settings: ConnectionSettings = {
+  exposeRawCause: false,
+  statementTimeoutSeconds: undefined,
+  typeMapping: undefined,
+};
+
+const open = (
+  fake: ReturnType<typeof fakeDriver>,
+  overrides: Partial<ConnectionSettings> = {}
+) => PooledConnection.make(fake.database, { ...settings, ...overrides });
+
+describe("pooled connection", () => {
+  it.effect("captures the session id at connect", () =>
+    Effect.gen(function* sessionId() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake, { statementTimeoutSeconds: 60 });
+
+      expect(connection.sessionId).toBe("1001");
+      expect(connection.state.status).toBe("healthy");
+      expect(fake.connections[0]?.sql).toEqual([
+        "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 60",
+        "SELECT CURRENT_SESSION()",
+      ]);
+    })
+  );
+
+  it.effect("rejects a session id that is not digits", () =>
+    Effect.gen(function* badSession() {
+      const fake = fakeDriver();
+      fake.results.set(
+        "SELECT CURRENT_SESSION()",
+        textTable("CURRENT_SESSION()", ["1; drop"])
+      );
+      const failed = yield* Effect.flip(Effect.scoped(open(fake)));
+
+      expect(failed.reason).toBeInstanceOf(ConnectionError);
+      expect(failed.reason.operation).toBe(
+        SnowflakeOperation.ConnectionValidate
+      );
+      expect(fake.connections[0]?.closes).toBe(1);
+    })
+  );
+
+  it.effect("fails acquisition when the session query fails", () =>
+    Effect.gen(function* sessionQueryFails() {
+      const fake = fakeDriver();
+      fake.fail("query:SELECT CURRENT_SESSION()", adbcError({ code: "IO" }));
+      const failed = yield* Effect.flip(Effect.scoped(open(fake)));
+
+      expect(failed.reason).toBeInstanceOf(ConnectionError);
+      expectSanitized(failed);
+      expect(fake.connections[0]?.closes).toBe(1);
+    })
+  );
+
+  it.effect("decodes rows to plain objects with SnowflakeTypes defaults", () =>
+    Effect.gen(function* decodeRows() {
+      const fake = fakeDriver();
+      fake.results.set(
+        "rows",
+        tableFromArrays({
+          id: new BigInt64Array([9_007_199_254_740_993n, 7n]),
+          name: ["a", "b"],
+        })
+      );
+      const connection = yield* open(fake);
+      const rows = yield* connection.execute("rows", [], noTransform);
+      const values = yield* connection.executeValues("rows", []);
+
+      const transformed = yield* connection.executeUnprepared(
+        "rows",
+        [],
+        (input) => input.slice(1)
+      );
+
+      expect(rows).toEqual([
+        { id: "9007199254740993", name: "a" },
+        { id: 7, name: "b" },
+      ]);
+      expect(Object.getPrototypeOf(rows[0])).toBe(Object.prototype);
+      expect(values).toEqual([
+        ["9007199254740993", "a"],
+        [7, "b"],
+      ]);
+      expect(transformed).toEqual([{ id: 7, name: "b" }]);
+    })
+  );
+
+  it.effect(
+    "returns the Arrow table from executeRaw, keeping empty schemas",
+    () =>
+      Effect.gen(function* raw() {
+        const fake = fakeDriver();
+        fake.results.set("empty", textTable("name", []));
+        const connection = yield* open(fake);
+        const table = yield* connection.executeRaw("empty", []);
+
+        expect(table).toBeInstanceOf(Table);
+        expect(table instanceof Table ? table.schema.names : []).toEqual([
+          "name",
+        ]);
+        expect(table instanceof Table ? table.numRows : -1).toBe(0);
+      })
+  );
+
+  it.effect("binds parameters through encodeParameters", () =>
+    Effect.gen(function* bind() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      yield* connection.execute("select ?, ?", ["a", 1], noTransform);
+      const [table] = fake.bound;
+
+      expect(table?.schema.names).toEqual(["p1", "p2"]);
+      expect(table?.schema.fields.map((field) => String(field.type))).toEqual([
+        String(new Utf8()),
+        String(new Int64()),
+      ]);
+      expect(table?.toArray().map((row) => row.toJSON())).toEqual([
+        { p1: "a", p2: 1n },
+      ]);
+    })
+  );
+
+  it.effect("fails an unsupported bind value before any native call", () =>
+    Effect.gen(function* badBind() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      const before = fake.events.length;
+
+      const failed = yield* Effect.flip(
+        connection.execute("select ?", [{ secret: secretBind }], noTransform)
+      );
+
+      expect(failed.reason).toBeInstanceOf(UnknownError);
+      expect(failed.reason.operation).toBe(SnowflakeOperation.StatementBind);
+      expect(fake.events.slice(before)).toEqual([]);
+      expect(connection.state.status).toBe("healthy");
+      expectSanitized(failed);
+    })
+  );
+
+  it.effect(
+    "quarantines after a failed statement and sanitizes the error",
+    () =>
+      Effect.gen(function* failedStatement() {
+        const fake = fakeDriver();
+        fake.fail(
+          `query:${secretSql}`,
+          adbcError({ sqlState: "42000", vendorCode: 1003 })
+        );
+        const connection = yield* open(fake);
+
+        const failed = yield* Effect.flip(
+          connection.execute(secretSql, [secretBind], noTransform)
+        );
+
+        expect(failed.reason).toBeInstanceOf(SqlSyntaxError);
+        expect(failed.reason.operation).toBe(SnowflakeOperation.Query);
+        expect(connection.state.status).toBe("quarantined");
+        expectSanitized(failed);
+        expect(failed.reason.cause).toMatchObject({
+          sqlState: "42000",
+          vendorCode: 1003,
+        });
+        // Statement released even though execution failed.
+        expect(fake.events).toContain("1:statement.close");
+      })
+  );
+
+  it.effect("exposes the raw native error only when asked", () =>
+    Effect.gen(function* rawCause() {
+      const fake = fakeDriver();
+      const native = adbcError({ code: "IO" });
+      fake.fail("execute", native);
+      const connection = yield* open(fake, { exposeRawCause: true });
+      const failed = yield* Effect.flip(connection.arrow.execute(secretSql));
+
+      expect(failed.reason.cause).toBe(native);
+      expect(failed.reason).toBeInstanceOf(ConnectionError);
+      // The reason message stays generic.
+      expect(failed.reason.message).not.toContain(secret);
+    })
+  );
+
+  it.effect("returns the affected row count from arrow.execute", () =>
+    Effect.gen(function* affected() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+
+      expect(yield* connection.arrow.execute("update t set a = 1")).toBe(3);
+    })
+  );
+
+  it.effect("keeps a fully drained stream healthy", () =>
+    Effect.gen(function* drained() {
+      const fake = fakeDriver();
+      fake.results.set("many", batches(3));
+      const connection = yield* open(fake);
+      const before = fake.events.length;
+
+      const collected = yield* Stream.runCollect(
+        connection.executeStream("many", [], noTransform)
+      );
+
+      expect(collected).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
+      expect(connection.state.status).toBe("healthy");
+      // Three batches and the end of the stream.
+      expect(
+        fake.events.slice(before).filter((event) => event === "1:next")
+      ).toHaveLength(4);
+    })
+  );
+
+  it.effect("quarantines a stream abandoned after one batch", () =>
+    Effect.gen(function* abandoned() {
+      const fake = fakeDriver();
+      fake.results.set("many", batches(3));
+      const connection = yield* open(fake);
+
+      const first = yield* connection.arrow
+        .stream("many")
+        .pipe(Stream.take(1), Stream.runCollect);
+
+      expect(first).toHaveLength(1);
+      expect(connection.state.status).toBe("quarantined");
+      // Reader released before its statement.
+      const tail = fake.events.slice(-2);
+      expect(tail).toEqual(["1:reader.close", "1:statement.close"]);
+    })
+  );
+
+  it.effect("quarantines a stream that fails mid-way", () =>
+    Effect.gen(function* midway() {
+      const fake = fakeDriver();
+      fake.results.set("many", batches(3));
+      const connection = yield* open(fake);
+      fake.fail("next", adbcError({ code: "IO" }), 1);
+
+      const failed = yield* Effect.flip(
+        Stream.runCollect(connection.executeStream("many", [], noTransform))
+      );
+
+      expect(failed.reason.operation).toBe(SnowflakeOperation.StreamRead);
+      expect(connection.state.status).toBe("quarantined");
+      expectSanitized(failed);
+    })
+  );
+
+  it.effect("quarantines a stream whose consumer is interrupted", () =>
+    Effect.gen(function* interrupted() {
+      const fake = fakeDriver();
+      fake.results.set("many", batches(3));
+      const connection = yield* open(fake);
+      const held = fake.hold("next");
+
+      const fiber = yield* Effect.forkChild(
+        Stream.runDrain(connection.arrow.stream("many"))
+      );
+
+      yield* Effect.promise(() => held.entered);
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+      held.release();
+      yield* Fiber.join(interrupting);
+
+      expect(connection.state.status).toBe("quarantined");
+    })
+  );
+
+  it.effect("retires the connection when statement cleanup fails", () =>
+    Effect.gen(function* cleanupFails() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      fake.fail("statement.close", adbcError());
+      const rows = yield* connection.execute("select 1", [], noTransform);
+
+      expect(rows).toEqual([{ n: 1 }]);
+      expect(connection.state.status).toBe("retired");
+    })
+  );
+
+  it.effect("serializes concurrent statements on one connection", () =>
+    Effect.gen(function* serialized() {
+      const fake = fakeDriver();
+      fake.results.set("many", batches(2));
+      const connection = yield* open(fake);
+
+      yield* Effect.all(
+        [
+          connection.execute("a", [], noTransform),
+          connection.arrow.execute("b"),
+          Stream.runDrain(connection.arrow.stream("many")),
+          connection.executeValues("c", []),
+        ],
+        { concurrency: "unbounded" }
+      );
+
+      expect(fake.connections[0]?.maxActive).toBe(1);
+    })
+  );
+
+  it.effect("runs transaction primitives with their operation labels", () =>
+    Effect.gen(function* transaction() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      yield* connection.transaction.begin;
+
+      expect(connection.state.autoCommit).toBe(false);
+      yield* connection.transaction.commit;
+      yield* connection.transaction.rollback;
+      yield* connection.transaction.restoreAutoCommit;
+      expect(connection.state.autoCommit).toBe(true);
+      expect(fake.events.slice(-4)).toEqual([
+        "1:autocommit:false",
+        "1:commit",
+        "1:rollback",
+        "1:autocommit:true",
+      ]);
+
+      fake.fail("commit", adbcError({ code: "IO" }));
+      const commit = yield* Effect.flip(connection.transaction.commit);
+
+      expect(commit.reason.operation).toBe(
+        SnowflakeOperation.TransactionCommit
+      );
+      expect(connection.state.status).toBe("quarantined");
+
+      fake.fail("autocommit", adbcError());
+      const autocommit = yield* Effect.flip(connection.transaction.begin);
+
+      expect(autocommit.reason.operation).toBe(
+        SnowflakeOperation.TransactionAutoCommit
+      );
+      expectSanitized(autocommit);
+      yield* connection.retire;
+      expect(connection.state.status).toBe("retired");
+    })
+  );
+
+  it.effect("revalidates a quarantined connection", () =>
+    Effect.gen(function* revalidate() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      const [native] = fake.connections;
+
+      // Healthy: no round trip.
+      expect(yield* connection.revalidate).toBe(true);
+      expect(native?.sql).toEqual(["SELECT CURRENT_SESSION()"]);
+
+      yield* connection.quarantine;
+      expect(yield* connection.revalidate).toBe(true);
+      expect(connection.state.status).toBe("healthy");
+      expect(native?.sql.at(-1)).toBe("SELECT CURRENT_TRANSACTION()");
+
+      // Transaction opened through ADBC (autocommit off): rollback, restore.
+      yield* connection.transaction.begin;
+      yield* connection.quarantine;
+      expect(yield* connection.revalidate).toBe(true);
+      expect(connection.state.autoCommit).toBe(true);
+      expect(fake.events).toContain("1:rollback");
+
+      // Transaction opened with SQL BEGIN (autocommit on): SQL ROLLBACK.
+      yield* connection.arrow.execute("BEGIN");
+      yield* connection.quarantine;
+      expect(yield* connection.revalidate).toBe(true);
+      expect(native?.sql.slice(-3)).toEqual([
+        "SELECT CURRENT_TRANSACTION()",
+        "ROLLBACK",
+        "SELECT CURRENT_TRANSACTION()",
+      ]);
+    })
+  );
+
+  it.effect("retires a connection whose transaction stays open", () =>
+    Effect.gen(function* stuck() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      yield* connection.arrow.execute("BEGIN");
+      const [native] = fake.connections;
+
+      if (native !== undefined) {
+        native.stuck = true;
+      }
+
+      yield* connection.quarantine;
+      expect(yield* connection.revalidate).toBe(false);
+      expect(connection.state.status).toBe("retired");
+      // Retired is terminal.
+      expect(yield* connection.revalidate).toBe(false);
+    })
+  );
+
+  it.effect("retires a connection whose validation query fails", () =>
+    Effect.gen(function* failedValidation() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      fake.fail("query:SELECT CURRENT_TRANSACTION()", adbcError());
+      yield* connection.quarantine;
+
+      expect(yield* connection.revalidate).toBe(false);
+      expect(connection.state.status).toBe("retired");
+    })
+  );
+
+  it.effect("closes once, after the in-flight call settles", () =>
+    Effect.gen(function* closeAfterSettle() {
+      const fake = fakeDriver();
+      const scope = yield* Scope.make();
+      const connection = yield* Scope.provide(open(fake), scope);
+      const held = fake.hold("execute");
+      const running = yield* Effect.forkChild(connection.arrow.execute("slow"));
+      yield* Effect.promise(() => held.entered);
+
+      expect(connection.state.inFlight).toBeDefined();
+      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+      yield* Effect.yieldNow;
+
+      expect(fake.connections[0]?.closes).toBe(0);
+      held.release();
+      yield* Fiber.join(running);
+      yield* Fiber.join(closing);
+      expect(fake.connections[0]?.closes).toBe(1);
+      expect(connection.state.inFlight).toBeUndefined();
+
+      const closed = yield* Effect.flip(connection.arrow.query("select 1"));
+
+      expect(closed.reason.operation).toBe(SnowflakeOperation.Closed);
+    })
+  );
+});
