@@ -8,7 +8,7 @@ A Bun/Turborepo workspace for Effect packages and related projects.
 | --- | --- |
 | [`@rc312/effect-aws-imds`](packages/effect-aws-imds) | [Usage and API](packages/effect-aws-imds/README.md) |
 | [`@rc312/tss-effect-serverfn`](packages/tss-effect-serverfn) | [Quick start](packages/tss-effect-serverfn/README.md), [usage](packages/tss-effect-serverfn/docs/usage.md), [examples](packages/tss-effect-serverfn/examples/README.md), and [development](packages/tss-effect-serverfn/docs/development.md) |
-| [`@rc312/effect-snowflake`](packages/effect-snowflake) | [ADBC installation, queries, streaming, and transactions](packages/effect-snowflake/README.md) |
+| [`@rc312/effect-snowflake`](packages/effect-snowflake) | [`effect/sql` client: installation, queries, transactions, errors, type mapping, and migration from 0.3](packages/effect-snowflake/README.md) |
 
 Package-specific documentation, examples, and browser tests live inside their package directory.
 
