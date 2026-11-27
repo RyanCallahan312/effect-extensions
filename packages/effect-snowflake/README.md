@@ -438,18 +438,21 @@ Arrow's builders convert instead of failing (an `Int32` given `2 ** 40` stores `
 
 ## Cancellation and shutdown
 
-**The ADBC Node driver manager cannot cancel a statement.** Its JavaScript binding (0.24.0, and 0.25.0) has no cancel method, and closing a connection or statement does not interrupt a running call. This package therefore does the following when a fiber running a statement is interrupted:
+**The ADBC Node driver manager cannot cancel a statement.** Its JavaScript binding (`@apache-arrow/adbc-driver-manager` 0.24.0 and 0.25.0, and arrow-adbc `main` at the time of writing, November 2026) has no cancel method on any object. Closing a connection or statement while a call runs does not interrupt the call: it runs to completion, and its native handles are freed afterwards. The Snowflake ADBC driver itself implements `AdbcStatementCancel` and `AdbcConnectionCancel`, but nothing in Node can call them.
+
+### What the client does instead
+
+When a fiber running a statement is interrupted:
 
 1. The connection is quarantined.
-2. Snowflake is asked to cancel the statement with `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session id>)`, sent from a separate **control session**. This session is opened on the first cancel (or when the client is made, with `warmUpControlConnection`), belongs to the client, is outside `maxConnections`, and runs one cancel at a time. Its login is not cut short by `cancelTimeout`: a slow login still completes and serves later cancels. A failed cancel is logged at warning level (operation `statement.cancel`) and never reaches the caller.
+2. Snowflake is asked to cancel the statement with `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session id>)`, sent from a separate **control session**. The session id is read with `SELECT CURRENT_SESSION()` when each connection opens. The control session logs in through the same database options as the pool, so it is the same user. It is opened on the first cancel (or when the client is made, with `warmUpControlConnection`), belongs to the client, is outside `maxConnections`, and runs one cancel at a time. Its login is not cut short by `cancelTimeout`: a slow login still completes and serves later cancels. A failed cancel is logged at warning level (operation `statement.cancel`) and never reaches the caller. Nothing is cancelled while a connection is still logging in (it has no session id yet).
 3. The interrupted fiber waits at most `cancelTimeout` for the native call to return.
 4. **Returned in time:** the connection stays quarantined and is revalidated before reuse; an open transaction is rolled back. **Not in time:** the fiber is released anyway, the connection is retired, and its native close is deferred until the call returns.
+5. **Inside `withTransaction`:** if the statement returned in time and no cancel sent for it can still land, the transaction is rolled back normally. Otherwise it is abandoned: no ROLLBACK is sent, the connection is retired, and Snowflake rolls the transaction back when the session ends (see [Transactions](#transactions)).
 
 `SYSTEM$CANCEL_ALL_QUERIES` cancels whatever the session is running when it executes, so a cancel must never meet the next statement on that session. No cancel is sent once the interrupted call has returned (checked at the moment it would be sent; a request still waiting for the control session's login stops as soon as the call returns). Until no cancel for a session can still reach the server, that connection starts no native call and the pool lends it to nobody. A cancel that was already sent is waited for (at most `cancelTimeout`); one sent and not completed in time, or that failed, might still land later, so the connection is retired instead of reused.
 
-What a call that never returns in time keeps until it does: one libuv thread, the native statement and connection handles, the Snowflake session, the downloaded result's memory, and **Node's event loop**, so the process does not exit on its own (`process.exit()` still works). The server-side statement keeps running and using warehouse credits, unless the cancel landed, until `STATEMENT_TIMEOUT_IN_SECONDS`. Snowflake's default is two days, and by default a statement keeps running when its client goes away. **Set `statementTimeout`**: it is the only bound on server-side work when a cancel never lands. While abandoned connections are still open, the number of native connections can exceed `maxConnections` by that many.
-
-**Thread pool.** Every running native call (connect, execute, read, commit, rollback) holds a libuv threadpool thread. The pool has 4 threads by default and is shared with `fs`, `dns.lookup`, `crypto` and `zlib`. With `maxConnections` long statements running, a cancel and every file or DNS operation queue behind them. Set `UV_THREADPOOL_SIZE` to at least `maxConnections + 2` in the environment **before Node starts**; a library cannot change it afterwards. The client logs one warning when the setting is smaller.
+### Shutdown
 
 **Shutdown** (closing the layer's scope) is bounded by about two `cancelTimeout`s plus the native close calls, whatever leases are outstanding. The order below holds even when `SnowflakeClient.make` runs in a scope that closes its finalizers in parallel: the client keeps its own sequential scope.
 
@@ -458,6 +461,127 @@ What a call that never returns in time keeps until it does: one libuv thread, th
 3. The pool shuts down, outstanding cancel requests finish, the control session closes, and the database closes.
 
 Fibers holding connections are not interrupted; their next call fails with `closed`. A COMMIT whose wait is ended by shutdown is reported as a failed COMMIT (`UnknownError`, operation `transaction.commit`), so its outcome is unknown. Native `connection.close()` sends a logout request and may block the JavaScript main thread for that round trip.
+
+### Known issues
+
+- **A call that never returns in time keeps its resources until it does:** one libuv thread, the native statement and connection handles, the Snowflake session, the downloaded result's memory, and **Node's event loop**, so the process does not exit on its own (`process.exit()` still works). The server-side statement keeps running and using warehouse credits, unless the cancel landed. While abandoned connections are still open, the number of native connections can exceed `maxConnections` by that many.
+- **Thread-pool starvation.** Every running native call (connect, execute, read, commit, rollback) holds a libuv threadpool thread. The pool has 4 threads by default and is shared with `fs`, `dns.lookup`, async `crypto` and `zlib`. With `maxConnections` long statements running, the cancel itself (it runs on the control session, also through native calls) and every file or DNS operation queue behind the statements the cancel is meant to stop. Set `UV_THREADPOOL_SIZE` to at least `maxConnections + 2` in the environment **before Node starts** (see [Ways to improve it](#ways-to-improve-it)). The client logs one warning when the setting is smaller. It reads the value through Effect's `Config`, so a `ConfigProvider` that does not read the environment makes it assume 4.
+- **The first cancel pays a login.** Without `warmUpControlConnection`, the control session logs in at the first interruption, inside that cancel's `cancelTimeout`. A login slower than that sends no cancel for that interruption (logged), so the call is probably abandoned; the login still completes and serves later cancels. A control login that never completes is never retried: every later cancel waits on it and sends nothing. With interactive authenticators (`auth_ext_browser`, `auth_okta`, `auth_mfa`) that login may prompt the user at the moment of the first interruption; `warmUpControlConnection` moves it to client start.
+- **One extra Snowflake session per client**, outside `maxConnections`, for as long as the client is open after the first cancel (or from the start, with `warmUpControlConnection`).
+- **Cancels run one at a time.** Concurrent interruptions queue for the control session. Each request is bounded by its own `cancelTimeout`, counted from when it was made, so a request that waited behind others can time out before it is sent (logged); its statement is then cancelled only if it stops by itself in time, and otherwise its connection is retired.
+- **The cancel's scope is the whole session, not one statement.** `SYSTEM$CANCEL_ALL_QUERIES` cancels everything the session is running. That is the interrupted statement only because a pooled session runs one native call at a time, and because of the latch described above: nothing is sent after the call returned, and the session runs nothing else until a sent cancel has completed. This relies on a cancel affecting only statements running when it executes, which has not been verified against a live account.
+- **`statementTimeout` is unset by default.** Then Snowflake's `STATEMENT_TIMEOUT_IN_SECONDS` applies, which is 172800 seconds (two days) unless your account, user or warehouse sets less ([parameters](https://docs.snowflake.com/en/sql-reference/parameters#statement-timeout-in-seconds)). When a cancel never lands (it failed, was starved, or the process exited first), that timeout is the only bound on server-side work: by default (`ABORT_DETACHED_QUERY = FALSE`) a statement keeps running when its client goes away. **Set `statementTimeout`.**
+- **A lease can outlast `acquireTimeout`** by up to `cancelTimeout` (an interrupted login or revalidation waits that long for its native call) plus one native close (see [Connection pool](#connection-pool)).
+- **A native `close()` that never returns is unbounded.** Closes are never cancelled, only waited for: the caller releasing a retired connection, and shutdown for idle connections, wait for them.
+- **Interrupting a stream after its first batch cancels nothing server-side.** The whole result is downloaded inside `executeQuery`, before the first batch is available (see [Streams](#streams)). Interrupting during that download is a normal cancel; whether it stops a download whose query has already finished on the server has not been verified (expected: it does not). Once `executeQuery` returned, the server query is done, and closing the stream only releases the buffered result.
+- **Real Snowflake behaviour is unverified.** None of this has run against a live account (see [Verification status](#verification-status)): that a second session of the same user may cancel the first without extra grants (Snowflake documents that "a user can cancel their own running SQL operations", [SYSTEM$CANCEL_ALL_QUERIES](https://docs.snowflake.com/en/sql-reference/functions/system_cancel_all_queries)); how quickly the blocked native call then returns; that it fails with error 000604 / SQLSTATE 57014 (classified as `StatementTimeoutError`; under interruption the caller never sees it); and that Snowflake rolls back an abandoned transaction at logout.
+
+### Ways to improve it
+
+None of the following is implemented. They are options, with what each would take.
+
+**(a) Native cancel in the ADBC Node binding (upstream).** The Snowflake ADBC driver's `AdbcStatementCancel` cancels the running call's context, and its Go client then asks the server to abort the query (read from source; not run). Reaching it from Node needs a `cancel()` method in arrow-adbc's JavaScript binding, which today has none. Two locks stand in the way. The Rust driver manager's cancel waited for the operation it should interrupt ([apache/arrow-adbc#4817](https://github.com/apache/arrow-adbc/issues/4817)); that was fixed by [#4858](https://github.com/apache/arrow-adbc/pull/4858) in ADBC release 25. The Node binding also holds its own statement lock for the whole `executeQuery`, so a binding-level cancel would have to bypass that lock as well. This package bundles driver manager 0.24.x and would need to move to a release with both changes.
+
+The `AdbcDriver` seam already prefers a driver-supplied `cancel` (the statement's, then the connection's) over the control session, so such a binding would drop in through a custom driver layer. In this sketch `cancelStatement` stands for the missing binding method; nothing like it exists today:
+
+```ts
+import { AdbcDriver, SnowflakeClient } from "@rc312/effect-snowflake";
+import { Effect, Layer } from "effect";
+
+// Hypothetical: what a future ADBC Node binding would provide.
+declare const cancelStatement: (
+  statement: AdbcDriver.Statement
+) => Promise<void>;
+
+const withCancel = (database: AdbcDriver.Database): AdbcDriver.Database => ({
+  close: () => database.close(),
+  connect: async () => {
+    const connection = await database.connect();
+    const createStatement = connection.createStatement.bind(connection);
+
+    return Object.assign(connection, {
+      createStatement: async () => {
+        const statement = await createStatement();
+
+        return Object.assign(statement, {
+          cancel: () => cancelStatement(statement),
+        });
+      },
+    });
+  },
+});
+
+const CancellingDriver = Layer.effect(
+  AdbcDriver.AdbcDriver,
+  Effect.map(AdbcDriver.AdbcDriver, (standard) =>
+    AdbcDriver.AdbcDriver.of({
+      open: (options) => Effect.map(standard.open(options), withCancel),
+    })
+  )
+).pipe(Layer.provide(AdbcDriver.layer));
+
+const SnowflakeLive = SnowflakeClient.layerWithDriver({
+  account: "myorg-myaccount",
+}).pipe(Layer.provide(CancellingDriver));
+```
+
+A seam `cancel` must follow the contract in [Custom drivers and tests](#custom-drivers-and-tests): it must not wait for the call it cancels, and it must resolve only once the cancel can no longer affect a later call.
+
+**(b) Cancel through Snowflake's SQL REST API.** `POST /api/v2/statements/{statementHandle}/cancel` cancels a statement ([SQL API reference](https://docs.snowflake.com/en/developer-guide/sql-api/reference)), but the handle comes from the SQL API's own response to submitting that statement. Statements run through ADBC have no such handle here: the Node binding cannot read the driver's last query id, and the driver records it only after the statement returns. Whether that endpoint accepts the query id of a statement submitted by another client is unverified. What the API can do is run `SELECT SYSTEM$CANCEL_ALL_QUERIES(<session id>)` as an ordinary statement (`POST /api/v2/statements`), with the same privilege rule as today. Compared with the control session, this needs no native call and no extra ADBC login, so it does not wait for a native thread. It still resolves the host with `dns.lookup`, which uses the libuv threadpool, unless the lookup is avoided. The SQL API accepts only OAuth, key-pair JWT, programmatic access token and workload identity federation authentication ([authenticating](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating)), not passwords or browser SSO, so it could only serve some configurations. It could be built today, outside this package, as a connection seam `cancel` in a custom driver layer like the one above (the layer would also have to learn each connection's session id). Unverified: whether the cancel statement needs a warehouse there, its latency, and how SQL API sessions count.
+
+**(c) A larger libuv thread pool (your side).** libuv sizes its pool once, when it is first used, which for Node is usually during start-up, before any user code runs. Node documents that assigning `process.env.UV_THREADPOOL_SIZE` from inside the process "is not guaranteed to work" ([Node CLI](https://nodejs.org/docs/latest-v22.x/api/cli.html#uv_threadpool_sizesize)). A library therefore cannot fix it, and a `node --import` preload that assigns it is not a reliable substitute. Set it in the environment of the process:
+
+```sh
+UV_THREADPOOL_SIZE=12 node dist/main.js   # maxConnections 10 + 2
+```
+
+In a container image, `ENV UV_THREADPOOL_SIZE=12` does the same.
+
+**(d) `ABORT_DETACHED_QUERY`.** With `TRUE`, Snowflake aborts in-progress queries "approximately 5 minutes after client heartbeats are no longer received" ([parameters](https://docs.snowflake.com/en/sql-reference/parameters#abort-detached-query)). That covers a process that exits or dies while a statement runs and no cancel landed. It probably does not cover an abandoned call while the process is alive: the native call is still waiting on the server, so the client has not gone away (inferred, unverified). Logging out also cancels a session's running queries after a couple of minutes (same page), but the deferred close logs out only after the call has returned. The parameter can be set for the user or the account:
+
+```sql
+ALTER USER app SET ABORT_DETACHED_QUERY = TRUE;
+```
+
+`ALTER SESSION` does not help here, because session settings apply to one pooled connection only (see [Connection pool](#connection-pool)). The Snowflake ADBC driver passes database options it does not recognise to its Go client as session parameters for the login (adbc-drivers/snowflake `go/database.go`, gosnowflake `auth.go`; read from source, not verified live), so `databaseOptions` should set it for every session of the client:
+
+```ts
+import { SnowflakeClient } from "@rc312/effect-snowflake";
+import { Redacted } from "effect";
+
+const SnowflakeLive = SnowflakeClient.layer({
+  account: "myorg-myaccount",
+  // Sent as a session parameter at login (unverified against a live account).
+  databaseOptions: { ABORT_DETACHED_QUERY: Redacted.make("TRUE") },
+  password: Redacted.make("…"),
+  username: "app",
+});
+```
+
+**(e) A finite `statementTimeout`.** This is the backstop that works today: Snowflake cancels any statement that runs longer, including queue and lock time, whether or not a cancel landed. Choose a value above your longest legitimate statement. It is shown in the settings below.
+
+### Recommended production settings
+
+```ts
+import { SnowflakeClient } from "@rc312/effect-snowflake";
+import { Redacted } from "effect";
+
+// Start Node with UV_THREADPOOL_SIZE=10 or more (maxConnections + 2).
+const SnowflakeLive = SnowflakeClient.layer({
+  account: "myorg-myaccount",
+  authenticator: "auth_jwt",
+  maxConnections: 8,
+  privateKey: Redacted.make("…"),
+  // Bounds server-side work when a cancel never lands.
+  statementTimeout: "15 minutes",
+  username: "app",
+  // The first cancel does not wait for a login.
+  warmUpControlConnection: true,
+  warehouse: "APP_WH",
+});
+```
+
+`cancelTimeout` keeps its 5-second default here. Raise it if statements usually need longer to stop after a cancel; each interrupted fiber can wait that long.
 
 ## Dialect
 
@@ -478,7 +602,7 @@ const program = Effect.gen(function* () {
 ```
 
 - `onDialectOrElse` runs the `snowflake` branch when given, otherwise `orElse`, and never another database's branch.
-- On `SnowflakeClient`, `sql.onDialect` (which only names the five upstream dialects) is typed `never`, and `.returning(…)` on `sql.insert`, `sql.update` and `sql.updateValues` is typed `never`: Snowflake has no `RETURNING`. Read rows back with a separate `SELECT`.
+- On `SnowflakeClient`, `sql.onDialect` (which only names the five upstream dialects) is typed `never`, and `.returning(…)` on `sql.insert`, `sql.update` and `sql.updateValues` is typed `never`: Snowflake has no `RETURNING` (see [No `RETURNING`](#no-returning)).
 - Through the generic `SqlClient.SqlClient` tag the upstream types apply, so both still typecheck. At runtime `.returning(…)` throws `ReturningNotSupportedError` while the statement compiles, and `onDialect` without a `snowflake` key throws `DialectNotSupportedError`. Inside an Effect both are defects. Through the generic type, `onDialectOrElse` cannot take an inline `snowflake` key, but honours one passed from a variable.
 
 **`effect/sql` modules that branch on dialect do not work on Snowflake.** None of them has a `snowflake` branch, so each falls back to SQLite-flavoured SQL. From reading `effect` 4.1.2's source (not by running them), these fail on Snowflake:
@@ -490,6 +614,92 @@ const program = Effect.gen(function* () {
 - `cluster/SqlMessageStorage` and `cluster/SqlRunnerStorage`.
 
 Plain statements, the helpers above, streams, `reserve`, `withTransaction`, `SqlResolver`, `SqlSchema` and `SnowflakeArrow` are what this driver supports.
+
+### No `RETURNING`
+
+Snowflake's DML statements (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) have no `RETURNING` or `OUTPUT` clause ([INSERT](https://docs.snowflake.com/en/sql-reference/sql/insert)): a statement reports how many rows it changed, never the rows. So:
+
+- On `SnowflakeClient`, `.returning(…)` on `sql.insert`, `sql.update` and `sql.updateValues` is a type error (the member is typed `never`).
+- Through the generic `SqlClient.SqlClient` type it typechecks, and compiling the statement throws `ReturningNotSupportedError` (exported as `SnowflakeClient.ReturningNotSupportedError`); inside an Effect that is a defect. A `returning` written into the SQL text is a Snowflake syntax error.
+- In `effect/sql`, `SqlModel.makeRepository` and `makeResolvers` call `.returning("*")` for inserts, which is that defect, and write `returning *` into their update statement, which Snowflake rejects (read from `effect` 4.1.2's source, not run). The other modules listed above that put `RETURNING` in their SQL fail the same way.
+
+**Snowflake Scripting's `RETURN` is something else.** [`RETURN`](https://docs.snowflake.com/en/sql-reference/snowflake-scripting/return) returns a value, or a table with `RETURN TABLE(...)`, from a stored procedure, a Snowflake Scripting UDF or an anonymous block. It is a statement inside a block, not a clause of a DML statement, and the block returns whatever it selects; nothing tells it which rows a statement changed.
+
+**Workarounds.** None of these is a helper in this package, because none is a general, exact replacement: each needs keys that the application chooses, or setup on the table, and none returns exactly the rows one statement wrote, from any table, in that statement.
+
+**1. Choose the keys before writing, then select by them (works with this driver).** Generate the keys in the application, insert, and read the rows back by those keys. Use it to read values the database filled in, such as column defaults:
+
+```ts
+import { randomUUID } from "node:crypto";
+
+import { SnowflakeClient } from "@rc312/effect-snowflake";
+import { Array, Effect } from "effect";
+
+// sql.insert needs at least one row.
+const createOrders = (names: Array.NonEmptyReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const sql = yield* SnowflakeClient.SnowflakeClient;
+    const rows = Array.map(names, (NAME) => ({ ID: randomUUID(), NAME }));
+
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        yield* sql`insert into ${sql("ORDERS")} ${sql.insert(rows)}`;
+
+        // CREATED_AT has a column default.
+        return yield* sql<{
+          readonly ID: string;
+          readonly NAME: string;
+          readonly CREATED_AT: string;
+        }>`select ID, NAME, CREATED_AT from ${sql("ORDERS")}
+          where ${sql.in(
+            "ID",
+            rows.map((row) => row.ID)
+          )}`;
+      })
+    );
+  });
+```
+
+The transaction makes the insert and the read one unit: if the read fails, the insert is rolled back. READ COMMITTED is Snowflake's only isolation level for tables ([transactions](https://docs.snowflake.com/en/sql-reference/transactions)), so the `SELECT` returns the rows as they are when it runs. For numeric keys, use a sequence instead of an `IDENTITY`/`AUTOINCREMENT` column, whose generated values cannot be learned this way. Fetch values first; each row of the following gets a distinct value, with no guarantee of order or of no gaps ([sequences](https://docs.snowflake.com/en/user-guide/querying-sequences)). They arrive as decimal strings (see [Type mapping](#type-mapping)):
+
+```sql
+select ORDER_SEQ.nextval as ID from table(generator(rowcount => 3))
+```
+
+For an `UPDATE`, select the keys of the rows to change first, then update and read back by those keys inside the same transaction; for a `DELETE`, read the rows before deleting them.
+
+**2. A Snowflake Scripting block that writes and returns a table (one round trip; unverified with this driver).** The block still needs a way to identify the rows, here a key generated in the block with [`UUID_STRING()`](https://docs.snowflake.com/en/sql-reference/functions/uuid_string):
+
+```sql
+DECLARE
+  new_id VARCHAR DEFAULT UUID_STRING();
+  res RESULTSET;
+BEGIN
+  INSERT INTO ORDERS (ID, NAME) VALUES (:new_id, 'first');
+  res := (SELECT ID, NAME, CREATED_AT FROM ORDERS WHERE ID = :new_id);
+  RETURN TABLE(res);
+END;
+```
+
+Sent as an ordinary ``sql`…` `` statement, the returned table should arrive as the statement's rows. Not verified: that the ADBC driver accepts an [anonymous block](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/blocks) sent this way, how its result arrives, and whether `?` binds work inside a block. Application values need binds: do not splice them in with `sql.literal` or `sql.unsafe`. Wrapping the block in `EXECUTE IMMEDIATE $$…$$` puts any `?` inside a string literal, where it is not a bind.
+
+**3. Change tracking (per table; unverified with this driver).** With [change tracking](https://docs.snowflake.com/en/sql-reference/constructs/changes) on a table, a `CHANGES` query reads what a statement changed, given that statement's query id:
+
+```sql
+ALTER TABLE ORDERS SET CHANGE_TRACKING = TRUE;  -- once
+
+UPDATE ORDERS SET STATUS = 'shipped' WHERE SHIPPED_AT IS NOT NULL;
+
+SELECT *
+FROM ORDERS
+  CHANGES(INFORMATION => DEFAULT)
+  BEFORE(STATEMENT => LAST_QUERY_ID())
+  END(STATEMENT => LAST_QUERY_ID());
+```
+
+The `ALTER TABLE` is DDL: run it once, outside `withTransaction`. `LAST_QUERY_ID()` reads the session's previous statement, so both statements must run on one session: inside `sql.reserve` or `withTransaction` (consecutive statements otherwise may use different pooled connections). The result has the table's columns plus `METADATA$ACTION`, `METADATA$ISUPDATE` and `METADATA$ROW_ID`; an updated row appears as a `DELETE` and an `INSERT` pair with `METADATA$ISUPDATE` true ([streams](https://docs.snowflake.com/en/user-guide/streams-intro)). Change tracking adds hidden columns to the table, the query fails once the data is older than the table's Time Travel retention, and the query id must be at most 14 days old. Snowflake documents that `BEFORE(STATEMENT => …)` means just before the statement completed, so changes other sessions committed while it ran are included in that point ([AT | BEFORE](https://docs.snowflake.com/en/sql-reference/constructs/at-before)). Whether the interval above then holds exactly that statement's changes under concurrent writers, and whether it sees a transaction's uncommitted changes, is unverified.
+
+**4. `RESULT_SCAN(LAST_QUERY_ID())` does not help.** [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan) returns a previous statement's result set. For DML that result is the row counts (for example a `number of rows inserted` column), not the rows. The same holds for the `->>` pipe operator.
 
 ## Arrow surface
 
