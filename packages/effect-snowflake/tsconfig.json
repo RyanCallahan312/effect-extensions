@@ -5,7 +5,11 @@
       {
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": ["effect/sql/SqlError"]
+        "allowedUnstableApis": [
+          "effect/Pool",
+          "effect/sql/SqlConnection",
+          "effect/sql/SqlError"
+        ]
       }
     ]
   },
