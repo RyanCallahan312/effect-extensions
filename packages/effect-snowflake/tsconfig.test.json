@@ -10,7 +10,7 @@
       {
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": ["@effect/vitest"]
+        "allowedUnstableApis": ["@effect/vitest", "effect/sql/SqlError"]
       }
     ],
     "lib": ["ES2024"]
