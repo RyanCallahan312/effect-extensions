@@ -72,13 +72,14 @@ describe("SnowflakeClient", () => {
           tableFromArrays({ FIRST_NAME: ["Ann"], ID: [1] })
         );
 
-        const [plain, renamed, untransformed] = yield* withClient(
+        const [plain, renamed, untransformed, plainUnsafe] = yield* withClient(
           fake,
           (sql) =>
             Effect.all([
               sql.withoutTransforms()`SELECT * FROM people`,
               sql`SELECT * FROM people`,
               sql`SELECT * FROM people`.withoutTransform,
+              sql.withoutTransforms().unsafe("SELECT * FROM people"),
             ]),
           { transformResultNames: (name) => name.toLowerCase() }
         );
@@ -87,6 +88,8 @@ describe("SnowflakeClient", () => {
         expect(Object.getPrototypeOf(plain[0])).toBe(Object.prototype);
         expect(renamed).toEqual([{ first_name: "Ann", id: 1 }]);
         expect(untransformed).toEqual([{ FIRST_NAME: "Ann", ID: 1 }]);
+        // withoutTransforms() also covers its other statement constructors.
+        expect(plainUnsafe).toEqual([{ FIRST_NAME: "Ann", ID: 1 }]);
       })
   );
 

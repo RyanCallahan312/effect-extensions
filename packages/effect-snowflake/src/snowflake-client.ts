@@ -34,6 +34,7 @@ import { layer as driverLayer } from "./adbc-driver.ts";
 import type { AdbcDriver } from "./adbc-driver.ts";
 import * as InternalArrow from "./internal/arrow.ts";
 import * as Compiler from "./internal/compiler.ts";
+import * as Dialect from "./internal/dialect.ts";
 import * as Pool from "./internal/pool.ts";
 import * as PooledConnection from "./internal/pooled-connection.ts";
 import * as Transaction from "./internal/transaction.ts";
@@ -90,6 +91,19 @@ export type TypeId = typeof TypeId;
  * the deferred close (or when the session expires). Either way the result is
  * an interruption, never a defect, and nothing is committed.
  *
+ * Snowflake is not one of effect/sql's dialects (`Statement.Dialect` is a
+ * closed union), so the client reports dialect `snowflake`:
+ * `onDialectOrElse` takes an optional `snowflake` branch and otherwise runs
+ * `orElse`, never another database's branch; `onDialect`, which only names
+ * effect/sql's five dialects, is typed `never`. Snowflake has no `RETURNING`,
+ * so the insert/update helpers have no usable `.returning`.
+ *
+ * These narrowings are types on `SnowflakeClient` only. Code holding the same
+ * client as a plain `SqlClient.SqlClient` still sees upstream's types: there,
+ * `.returning(…)` throws `ReturningNotSupportedError` while the statement
+ * compiles, and `onDialect` without a `snowflake` key throws
+ * `DialectNotSupportedError` (both defects inside an Effect).
+ *
  * @since 0.4.0
  */
 // oxlint-disable-next-line no-redeclare -- The service tag below intentionally shares this interface's name.
@@ -106,7 +120,116 @@ export interface SnowflakeClient extends SqlClient.SqlClient {
     type: T,
     value: T["TValue"] | null
   ) => Statement.Fragment;
+
+  /** Insert columns and multi-row `VALUES`; see {@link RecordInsertHelper}. */
+  readonly insert: {
+    (value: Statement.RecordInsertHelper["value"]): RecordInsertHelper;
+    // oxlint-disable-next-line typescript/unified-signatures -- Mirrors the two overloads of Statement.Constructor["insert"] exactly.
+    (value: Statement.RecordUpdateHelperSingle["value"]): RecordInsertHelper;
+  };
+
+  /** Update a single row; see {@link RecordUpdateHelperSingle}. */
+  readonly update: <A extends Statement.RecordUpdateHelperSingle["value"]>(
+    value: A,
+    omit?: readonly (keyof A)[]
+  ) => RecordUpdateHelperSingle;
+
+  /**
+   * Update multiple rows from `(VALUES …) AS alias(columns)`, for
+   * `UPDATE t SET … FROM ${sql.updateValues(rows, "alias")} WHERE …`; see
+   * {@link RecordUpdateHelper}. The alias is not passed through name transforms.
+   */
+  readonly updateValues: (
+    value: Statement.RecordUpdateHelper["value"],
+    alias: string
+  ) => RecordUpdateHelper;
+
+  /**
+   * Not available: it requires a branch for each of effect/sql's five
+   * dialects and none for Snowflake. Use
+   * `sql.onDialectOrElse({ snowflake: …, orElse: … })`.
+   */
+  readonly onDialect: never;
+
+  /**
+   * Runs `snowflake` when given, otherwise `orElse`. Other dialects' branches
+   * are accepted (for code written against `SqlClient`) but never run.
+   */
+  readonly onDialectOrElse: <
+    A,
+    B = never,
+    C = never,
+    D = never,
+    E = never,
+    F = never,
+    G = never,
+  >(options: {
+    readonly orElse: () => A;
+    readonly sqlite?: () => B;
+    readonly pg?: () => C;
+    readonly mysql?: () => D;
+    readonly mssql?: () => E;
+    readonly clickhouse?: () => F;
+    readonly snowflake?: () => G;
+  }) => A | G;
 }
+
+/**
+ * `sql.insert(…)` on Snowflake: usable inside a statement
+ * (``sql`INSERT INTO t ${sql.insert(rows)}` ``), without `.returning`.
+ * @since 0.4.0
+ */
+export interface RecordInsertHelper extends Statement.RecordInsertHelper {
+  /** Not available: Snowflake has no `RETURNING`; read rows back with a `SELECT`. */
+  readonly returning: never;
+}
+
+/**
+ * `sql.updateValues(…)` on Snowflake, without `.returning`.
+ * @since 0.4.0
+ */
+export interface RecordUpdateHelper extends Statement.RecordUpdateHelper {
+  /** Not available: Snowflake has no `RETURNING`; read rows back with a `SELECT`. */
+  readonly returning: never;
+}
+
+/**
+ * `sql.update(…)` on Snowflake, without `.returning`.
+ * @since 0.4.0
+ */
+export interface RecordUpdateHelperSingle
+  extends Statement.RecordUpdateHelperSingle {
+  /** Not available: Snowflake has no `RETURNING`; read rows back with a `SELECT`. */
+  readonly returning: never;
+}
+
+/**
+ * The dialect a Snowflake compiler reports at runtime (`compiler.dialect`),
+ * outside `Statement.Dialect`'s closed union.
+ * @since 0.4.0
+ */
+// oxlint-disable-next-line no-redeclare -- The type below intentionally shares the constant's name.
+export const SnowflakeDialect: Dialect.SnowflakeDialect =
+  Dialect.SnowflakeDialect;
+
+/**
+ * @since 0.4.0
+ */
+export type SnowflakeDialect = Dialect.SnowflakeDialect;
+
+/**
+ * Thrown while compiling `.returning(…)`, reachable only through the generic
+ * `SqlClient` type.
+ * @since 0.4.0
+ */
+export const { ReturningNotSupportedError } = Compiler;
+
+/**
+ * Thrown by `onDialect` without a `snowflake` branch, reachable only through
+ * the generic `SqlClient` type.
+ * @since 0.4.0
+ */
+export const { DialectNotSupportedError } = Dialect;
 
 /**
  * @since 0.4.0
@@ -232,9 +355,8 @@ export interface SnowflakeClientConfig {
  * The Snowflake statement compiler: `?` placeholders, `"`-quoted identifiers,
  * multi-row `VALUES` for `sql.insert`, and `FROM (VALUES …) AS alias(columns)`
  * for `sql.updateValues`. `.returning(…)` throws while compiling: Snowflake
- * has no `RETURNING`. Its `dialect` is `sqlite` (effect/sql has no Snowflake
- * dialect), so branch on `sql.driver === "snowflake"` rather than
- * `onDialect`.
+ * has no `RETURNING`. Its `dialect` is `snowflake` at runtime (typed
+ * `Statement.Dialect`, which cannot name it; see {@link SnowflakeDialect}).
  * @since 0.4.0
  */
 export const makeCompiler: (
@@ -243,6 +365,31 @@ export const makeCompiler: (
 
 // Statement.make's required "no row transform" argument.
 const noRowTransform = undefined;
+
+type SnowflakeConstructor = Pick<
+  SnowflakeClient,
+  "insert" | "onDialect" | "onDialectOrElse" | "update" | "updateValues"
+>;
+
+// The members `SnowflakeClient` narrows, over an upstream constructor. Applied
+// to every constructor the client exposes (itself and `withoutTransforms()`).
+const snowflakeMembers = (
+  constructor: Statement.Constructor
+): SnowflakeConstructor => {
+  const { insert, update, updateValues } = constructor;
+
+  return {
+    // SAFETY: types only: upstream's helper, whose `returning` the type hides and the compiler rejects.
+    insert: insert as SnowflakeClient["insert"],
+    // SAFETY: typed `never` so that no call typechecks; Snowflake's version throws without a `snowflake` branch.
+    onDialect: Dialect.onDialect as never,
+    onDialectOrElse: Dialect.onDialectOrElse,
+    // SAFETY: types only: upstream's helper, whose `returning` the type hides and the compiler rejects.
+    update: update as SnowflakeClient["update"],
+    // SAFETY: types only: upstream's helper, whose `returning` the type hides and the compiler rejects.
+    updateValues: updateValues as SnowflakeClient["updateValues"],
+  };
+};
 
 const spanAttributesOf = (config: SnowflakeClientConfig) => {
   const attributes: [string, unknown][] = [
@@ -319,6 +466,7 @@ export const make = Effect.fnUntraced(function* makeClient(
 
   // SAFETY: `TypeId` is the unique symbol; the object literal only widens it.
   const snowflake: SnowflakeClient = Object.assign(client, {
+    ...snowflakeMembers(client),
     [TypeId]: TypeId as TypeId,
     arrow: InternalArrow.make(pool.acquire, transactionService, spanAttributes),
     config,
@@ -334,7 +482,12 @@ export const make = Effect.fnUntraced(function* makeClient(
         noRowTransform
       );
 
-      const plain: SnowflakeClient = Object.assign(statement, this, statement, {
+      // Spread first, as upstream does: `statement`'s own `unsafe` (no row
+      // transform) must win over the transforming client's.
+      const plain: SnowflakeClient = Object.assign(statement, {
+        ...this,
+        ...statement,
+        ...snowflakeMembers(statement),
         withoutTransforms: () => plain,
       });
 
