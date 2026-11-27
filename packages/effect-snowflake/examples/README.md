@@ -41,6 +41,9 @@ bun run --cwd packages/effect-snowflake example:arrow
 
 # Compose a reusable workflow with decoding and `sql.withTransaction` using flow.
 bun run --cwd packages/effect-snowflake example:composition
+
+# Apply two migrations with `SnowflakeMigrator`, run again (nothing pending), and drop the tables.
+bun run --cwd packages/effect-snowflake example:migrator
 ```
 
 The examples use `SnowflakeClient.layer`, which provides both `SqlClient` and `SnowflakeClient` over a connection pool. Interpolated values are bind parameters (one Arrow row, one column per `?`); the query example casts the int64 result to VARCHAR before decoding, preserving `9007199254740993`.

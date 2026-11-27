@@ -607,7 +607,7 @@ const program = Effect.gen(function* () {
 
 **`effect/sql` modules that branch on dialect do not work on Snowflake.** None of them has a `snowflake` branch, so each falls back to SQLite-flavoured SQL. From reading `effect` 4.1.2's source (not by running them), these fail on Snowflake:
 
-- `sql/Migrator`: quotes lower-case column names under `withoutTransform` and reads lower-case result keys; its DDL also commits inside the migration transaction.
+- `sql/Migrator`: quotes lower-case column names under `withoutTransform` and reads lower-case result keys; its DDL also commits inside the migration transaction. Use [`SnowflakeMigrator`](#migrations) instead; it loads the same migration files.
 - `sql/SqlModel` insert and update (`RETURNING`).
 - The SQL backends of `persistence/KeyValueStore`, `persistence/Persistence` and `persistence/PersistedQueue` (`BLOB`, `ON CONFLICT`, `CREATE INDEX`, `datetime()`).
 - `eventlog/SqlEventJournal`, `SqlEventLogServerEncrypted` and `SqlEventLogServerUnencrypted`.
@@ -701,6 +701,50 @@ The `ALTER TABLE` is DDL: run it once, outside `withTransaction`. `LAST_QUERY_ID
 
 **4. `RESULT_SCAN(LAST_QUERY_ID())` does not help.** [`RESULT_SCAN`](https://docs.snowflake.com/en/sql-reference/functions/result_scan) returns a previous statement's result set. For DML that result is the row counts (for example a `number of rows inserted` column), not the rows. The same holds for the `->>` pipe operator.
 
+## Migrations
+
+`SnowflakeMigrator` (also `@rc312/effect-snowflake/SnowflakeMigrator`) runs `effect/sql` migrations on Snowflake, in place of Effect's generic `Migrator`. Migration files and loaders are upstream's, unchanged: modules named `<id>_<name>` whose default export is an `Effect<void, unknown, SqlClient>`, loaded with `fromFileSystem`, `fromGlob`, `fromBabelGlob` or `fromRecord` (re-exported, with `MigrationError`, `Migration`, `Loader` and `MigratorOptions`). `run(options)` returns the `[id, name]` pairs it applied; `layer(options)` runs when it is built. It requires only `SqlClient.SqlClient`.
+
+```ts
+import { SnowflakeMigrator } from "@rc312/effect-snowflake";
+import { Effect, Layer, Schedule } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+const loader = SnowflakeMigrator.fromRecord({
+  "1_create_orders": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`create table ORDERS (ID number(38, 0) not null, AMOUNT number(12, 2))`;
+  }),
+});
+
+// When several instances start at once, all but one fail with `Locked` while
+// it migrates; retry, then find nothing pending.
+const MigrationsLive = Layer.effectDiscard(
+  SnowflakeMigrator.run({ loader }).pipe(
+    Effect.retry({
+      schedule: Schedule.spaced("10 seconds"),
+      times: 30,
+      while: (error) =>
+        error instanceof SnowflakeMigrator.MigrationError &&
+        error.kind === "Locked",
+    })
+  )
+);
+```
+
+Provide it with a client layer, e.g. `MigrationsLive.pipe(Layer.provide(SnowflakeLive))`.
+
+How it differs from Effect's `Migrator`:
+
+- **Table names fold like unquoted identifiers.** `table` (default `effect_sql_migrations`) may be `table`, `schema.table` or `database.schema.table`; each part must match `[A-Za-z_][A-Za-z0-9_$]*` and is upper-cased, then quoted. The default is `EFFECT_SQL_MIGRATIONS`, with columns `MIGRATION_ID NUMBER(38,0)`, `CREATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()` and `NAME VARCHAR`. Anything else fails with `MigrationError` `BadState` before any SQL is sent. The client's `transformQueryNames`/`transformResultNames` never apply to the migrator's own statements.
+- **No enclosing transaction.** Snowflake DDL commits implicitly, so each migration runs on its own and is recorded right after it succeeds. When one fails (`Failed`, with its error as `cause`), the earlier ones stay recorded and it is not, but **whatever DDL it already ran is not rolled back**. Write migrations that can be re-run (`create … if not exists`) or fix up by hand.
+- **An advisory lock** in a second table, `<table>_LOCK`, with one row. A run claims it with a `MERGE` inside a transaction and reads it back on the same connection; the row carries a random owner token and an expiry (`lockTtl`, default 5 minutes) that is extended in the background and re-checked before each migration. A run that finds it held fails with `Locked`; upstream returns `[]` instead, which here would let an application start before another instance finished migrating. The lock is released however the run ends (success, failure, interruption); a crashed runner's lock expires after `lockTtl`.
+- `schemaDirectory` is ignored (no schema dump; a warning is logged). `latestMigration({ table })` reads the newest row, `createdAt` as an exact millisecond `Date`.
+- Duplicate ids fail with `Duplicates` before the lock is taken. `MigrationError` messages carry the migration id and name, never SQL text or native messages; a defect while importing is the error's `cause`.
+
+**Unverified against a live account.** The lock relies on Snowflake's documented behaviour that UPDATE, DELETE and MERGE statements on a standard table hold a table lock until their transaction ends ([Transactions: resource locking](https://docs.snowflake.com/en/sql-reference/transactions#label-txn-locking)), and on a blocked `MERGE` seeing the row the previous holder committed. If that second assumption failed, two runners could both claim the lock; the re-check before each migration would then stop one of them, but possibly only after both had started the same migration. Under the default `READ_CONSISTENCY_MODE = 'SESSION'` another session may briefly not see a committed row ([read consistency across sessions](https://docs.snowflake.com/en/sql-reference/transactions#label-read-consistency-across-sessions)), so the latest recorded migration is read in the lock's transaction, on the session that claimed it; `ALTER ACCOUNT SET READ_CONSISTENCY_MODE = 'GLOBAL'` removes the window entirely. A runner paused longer than `lockTtl` (with `maxConnections: 1`, a migration that holds the only connection also starves the background extension) can lose the lock while a migration is running. The live suite (`e2e/migrator.test.ts`) exercises two concurrent runners; it has not been run yet.
+
 ## Arrow surface
 
 `SnowflakeArrow` skips row decoding: results stay Arrow `Table`s and `RecordBatch`es, and parameters are Arrow tables (one column per `?`, in placeholder order). Calls lease a pooled connection, or join the active `withTransaction` of the same client. They fail with the same classified, sanitized `SqlError`s. SQL text is trusted; values belong in the parameter table.
@@ -771,6 +815,8 @@ Everything in this package is unit-tested against a fake ADBC driver (real Arrow
 - Whether ADBC `rollback()` rejects while autocommit is on (the pool avoids relying on it).
 - Real thread pool starvation and `connection.close()` latency.
 - Multi-row Arrow parameter tables in `SnowflakeArrow.execute`.
+- `SnowflakeMigrator`'s advisory lock: that a `MERGE` blocked on the lock table sees the row the previous holder committed, that two runners racing on `CREATE TABLE IF NOT EXISTS` both succeed, and the `DATEADD` bind and `TO_VARCHAR` timestamp format it uses (see [Migrations](#migrations)).
+- The workarounds in [No `RETURNING`](#no-returning) other than application-chosen keys, and every option under [Ways to improve it](#ways-to-improve-it).
 
 Run the live suite with:
 
@@ -817,14 +863,14 @@ The suite runs when `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USERNAME`, `SNOWFLAKE_DATABA
 | One connection: session state (`USE`, `ALTER SESSION`, session variables, temporary tables) carried across operations | Statements may run on different pooled connections. Use `sql.reserve` or `withTransaction` for one connection, `databaseOptions` for session settings, and regular or transient tables instead of temporary ones |
 | Operations on one client were serialized | Statements run concurrently on up to `maxConnections` connections |
 | Spans without SQL text | Statement spans carry `db.query.text` (SQL with `?`, including text spliced with `sql.literal`/`sql.unsafe`; never bind values), as in every Effect driver; so do `SnowflakeArrow` spans (the SQL text passed to them) |
-| Subpath `@rc312/effect-snowflake/adbc-driver` | Unchanged; also available as `@rc312/effect-snowflake/AdbcDriver`. New subpaths: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes` |
+| Subpath `@rc312/effect-snowflake/adbc-driver` | Unchanged; also available as `@rc312/effect-snowflake/AdbcDriver`. New subpaths: `./SnowflakeClient`, `./SnowflakeArrow`, `./SnowflakeTypes`, `./SnowflakeMigrator` |
 | `AdbcDriver` `Statement` and `Connection` seam types | Unchanged, plus an optional `cancel` |
 
 Rows from ``sql`…` `` are plain objects decoded with the [type mapping](#type-mapping). For example, `NUMBER` columns are exact strings and timestamps are ISO strings, not Arrow values.
 
 ## Runnable examples
 
-The [examples guide](examples/README.md) covers environment setup and runnable programs for queries, streams, transactions, the Arrow surface, and composition:
+The [examples guide](examples/README.md) covers environment setup and runnable programs for queries, streams, transactions, the Arrow surface, composition, and migrations:
 
 ```sh
 bun run --cwd packages/effect-snowflake example:check
@@ -833,6 +879,7 @@ bun run --cwd packages/effect-snowflake example:stream
 bun run --cwd packages/effect-snowflake example:transaction
 bun run --cwd packages/effect-snowflake example:arrow
 bun run --cwd packages/effect-snowflake example:composition
+bun run --cwd packages/effect-snowflake example:migrator
 ```
 
 ## Development

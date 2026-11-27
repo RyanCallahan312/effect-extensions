@@ -23,6 +23,7 @@
     "./AdbcDriver": "./dist/adbc-driver.js",
     "./SnowflakeArrow": "./dist/snowflake-arrow.js",
     "./SnowflakeClient": "./dist/snowflake-client.js",
+    "./SnowflakeMigrator": "./dist/snowflake-migrator.js",
     "./SnowflakeTypes": "./dist/snowflake-types.js",
     "./adbc-driver": "./dist/adbc-driver.js"
   },
@@ -46,7 +47,8 @@
     "example:check": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/check.js",
     "test:e2e": "bun run build:examples && node --env-file-if-exists=.env --test --test-concurrency=1 .cache/examples/e2e/*.test.js",
     "test:cli": "bun run build:examples && node --test test/*.test.mjs",
-    "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js"
+    "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js",
+    "example:migrator": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/migrator.js"
   },
   "dependencies": {
     "@apache-arrow/adbc-driver-manager": "~0.24.0"

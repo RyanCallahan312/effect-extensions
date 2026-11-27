@@ -96,6 +96,22 @@ export interface FakeConnection {
 
 type Failure = AdbcError | Error;
 
+/** One bound parameter as Arrow reads it back (Int64 as `bigint`). */
+export type BoundValue = string | number | bigint | boolean | null;
+
+/** A scripted answer: a fixed table, or one computed from the statement. */
+export type Response =
+  | Table
+  | ((sql: string, parameters: readonly BoundValue[]) => Table);
+
+/** The values of a one-row parameter table, in placeholder order. */
+const boundValues = (parameters: Table | undefined): BoundValue[] =>
+  Array.from({ length: parameters?.numCols ?? 0 }, (_, index) => {
+    const value: BoundValue | undefined = parameters?.getChildAt(index)?.get(0);
+
+    return value ?? null;
+  });
+
 /** Which seam objects get an optional native `cancel` (none by default). */
 export interface FakeDriverOptions {
   readonly seamCancel?: "statement" | "connection" | undefined;
@@ -175,7 +191,7 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   const gates = new Map<string, PromiseWithResolvers<boolean>>();
   const entered = new Map<string, PromiseWithResolvers<boolean>>();
   const results = new Map<string, Table>();
-  const patterns: (readonly [RegExp, Table])[] = [];
+  const patterns: (readonly [RegExp, Response])[] = [];
   const mismatched = new Set<string>();
   const bound: Table[] = [];
   const events: string[] = [];
@@ -271,12 +287,20 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     }
   };
 
-  const respond = (connection: FakeConnection, sql: string) => {
+  const respond = (
+    connection: FakeConnection,
+    sql: string,
+    parameters: Table | undefined
+  ) => {
     const scripted =
       results.get(sql) ?? patterns.find(([pattern]) => pattern.test(sql))?.[1];
 
-    if (scripted !== undefined) {
+    if (scripted instanceof Table) {
       return scripted;
+    }
+
+    if (scripted !== undefined) {
+      return scripted(sql, boundValues(parameters));
     }
 
     if (sql === "SELECT CURRENT_SESSION()") {
@@ -319,11 +343,13 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
 
   const statement = (connection: FakeConnection): Statement => {
     let sql = "";
+    let current: Table | undefined;
 
     const value: Statement = {
       bind: (parameters) =>
         native(connection, ["bind"], () => {
           bound.push(parameters);
+          current = parameters;
         }),
       close: () =>
         native(connection, ["statement.close"], () => {
@@ -333,7 +359,7 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
         native(connection, ["query", `query:${sql}`], () => {
           connection.sql.push(sql);
 
-          return reader(connection, respond(connection, sql), sql);
+          return reader(connection, respond(connection, sql, current), sql);
         }),
       executeUpdate: () =>
         native(connection, ["execute", `execute:${sql}`], () => {
@@ -469,9 +495,12 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     /** Options passed to `AdbcDriver.open`, one per opened database. */
     inputs,
     layer,
-    /** Answer every statement whose text matches `pattern` with `table`. */
-    match: (pattern: RegExp, table: Table) => {
-      patterns.push([pattern, table]);
+    /**
+     * Answer every statement whose text matches `pattern` with `response`
+     * (a table, or a function of the SQL and its bound values).
+     */
+    match: (pattern: RegExp, response: Response) => {
+      patterns.push([pattern, response]);
     },
     get maxOpen() {
       return maxOpen;

@@ -1,6 +1,12 @@
 import { it } from "@effect/vitest";
 import { AdbcDriver, SnowflakeClient } from "@rc312/effect-snowflake";
-import { tableFromArrays, Type } from "apache-arrow";
+import {
+  Table,
+  tableFromArrays,
+  Type,
+  Utf8,
+  vectorFromArray,
+} from "apache-arrow";
 import { ConfigProvider, Effect, Layer, Redacted } from "effect";
 import { describe, expect } from "vitest";
 
@@ -8,6 +14,7 @@ import { optionsFromEnv } from "../examples/options.ts";
 import {
   arrowExample,
   compositionExample,
+  migratorExample,
   queryExample,
   streamExample,
   transactionExample,
@@ -337,6 +344,75 @@ describe("runnable example scenarios (fake driver)", () => {
         expect(
           fake.events.filter((event) => event.endsWith(":commit"))
         ).toHaveLength(1);
+      })
+  );
+
+  it.effect(
+    "applies, re-runs and drops its own tables in the migrator example",
+    () =>
+      Effect.gen(function* runMigratorExample() {
+        const fake = fakeDriver();
+        // Just enough of Snowflake: the lock row's owner and the latest id.
+        let owner: string | null = null;
+        let latest: string | undefined;
+
+        fake.match(/^MERGE INTO /u, (_sql, [claimant]) => {
+          owner ??= String(claimant);
+
+          return textTable("status", ["ok"]);
+        });
+        fake.match(/^SELECT "OWNER" FROM /u, () => textTable("OWNER", [owner]));
+        fake.match(/^UPDATE .* SET "OWNER" = NULL/u, () => {
+          owner = null;
+
+          return textTable("status", ["ok"]);
+        });
+        fake.match(/^INSERT INTO "EFFECT_SNOWFLAKE_EXAMPLE_/u, (_sql, [id]) => {
+          latest = String(id);
+
+          return textTable("status", ["ok"]);
+        });
+        fake.match(/^SELECT TO_VARCHAR\("MIGRATION_ID"\)/u, () => {
+          const rows = latest === undefined ? [] : [latest];
+
+          return new Table({
+            CREATED_AT: vectorFromArray(
+              rows.map(() => "2026-11-27T00:00:00.000+00:00"),
+              new Utf8()
+            ),
+            MIGRATION_ID: vectorFromArray(rows, new Utf8()),
+            NAME: vectorFromArray(
+              rows.map(() => "seed"),
+              new Utf8()
+            ),
+          });
+        });
+
+        const result = yield* migratorExample().pipe(client(fake));
+
+        const statements = fake.connections.flatMap(
+          (connection) => connection.sql
+        );
+
+        const drops = statements.filter((text) => text.startsWith("drop "));
+
+        expect(result).toEqual({
+          again: [],
+          applied: [
+            [1, "create_table"],
+            [2, "seed"],
+          ],
+        });
+        expect(drops).toHaveLength(3);
+        expect(drops[1]).toBe(drops[0]?.replace(/"$/u, '_LOCK"'));
+
+        for (const drop of drops) {
+          expect(drop).toMatch(
+            /^drop table if exists "EFFECT_SNOWFLAKE_EXAMPLE_[0-9A-F]{12}(?:_LOCK)?"$/u
+          );
+        }
+
+        expect(owner).toBeNull();
       })
   );
 });
