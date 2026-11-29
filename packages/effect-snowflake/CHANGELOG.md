@@ -1,5 +1,15 @@
 # @rc312/effect-snowflake
 
+## Unreleased
+
+### Minor Changes
+
+- Replace the single-connection `Snowflake` service with an `effect/sql` `SqlClient` driver (`SnowflakeClient`, `SnowflakeArrow`, `SnowflakeTypes`, `SnowflakeMigrator`, and `AdbcDriver`, with corresponding subpath exports).
+  - **Breaking changes:** Remove or replace all 0.3.x exports other than `AdbcDriver`, `SnowflakeError`, and `SnowflakeOperation`; `SnowflakeClient.layer` / `layerConfig` now provide the standard ADBC driver (use `layerWithDriver` / `layerConfigWithDriver` for a custom driver); switch the error channel to `SqlError` (with sanitized `SnowflakeError` on `reason.cause` unless `exposeRawCause` is set); remove `onOutcome`; run statements concurrently across pooled connections; and log cleanup failures instead of turning them into defects.
+  - **Pool, cancellation, and transactions:** Add bounded connection leasing (`acquireTimeout`), quarantine and revalidation via `SELECT CURRENT_TRANSACTION()`, best-effort server-side cancellation requests on interruption via `SYSTEM$CANCEL_ALL_QUERIES` with an interruption wait bounded by `cancelTimeout` (and `statementTimeout` as the server-side bound if a cancel does not land), bounded client shutdown that closes the native database only after all connections close, and `withTransaction` with non-retryable `UnknownError` on failed `COMMIT` (fiber interruption during `COMMIT` waits for finalization and can still observe interruption after commit).
+  - **Types and SQL compilation:** Decode Arrow results losslessly with configurable `typeMapping`, support explicit typed binds via `client.param(type, value)`, bind finite fractional and out-of-int64 `number` values as `Utf8` numeric text with `CAST(? AS DOUBLE)` in compiled SQL, report the `snowflake` dialect, reject `.returning()`, and align statement and `SnowflakeArrow` spans with Effect SQL drivers.
+  - **Migrations:** Add `SnowflakeMigrator` (`./SnowflakeMigrator`) with `run`, `layer`, and `latestMigration`, per-migration recording outside enclosing transactions, and an advisory lock table (`<table>_LOCK`) with background renewal and `MigrationError` `Locked` reporting.
+
 ## 0.3.1
 
 ### Patch Changes
