@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
 
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative, resolve, sep } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
+
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import { Config, Console, Effect, FileSystem } from "effect";
+import type { PlatformError } from "effect";
 import * as ts from "typescript/unstable/ast";
 
 const defaultSkillRoot = resolve(import.meta.dir, "..");
-const skillRoot = resolve(Bun.env.EFFECT_SKILL_ROOT ?? defaultSkillRoot);
 const repoRoot = resolve(defaultSkillRoot, "../../..");
 const sourceRoot = join(
   repoRoot,
@@ -92,7 +95,7 @@ const scannedFenceLanguagePattern =
 // TypeScript 7 exposes a scanner, but no in-process createSourceFile API.
 // Ignore comments and strings when inspecting member references; full example
 // typechecking belongs to typecheck-examples.ts.
-const tokens = (code: string) => {
+const tokens = Effect.fnUntraced(function* tokens(code: string) {
   const scanner = ts.createScanner(true, ts.LanguageVariant.Standard, code);
   const output: Array<{ text: string; line: number }> = [];
   let line = 0;
@@ -105,7 +108,7 @@ const tokens = (code: string) => {
   ) {
     const start = scanner.getTokenStart();
     if (start <= previousStart) {
-      throw new Error(
+      return yield* Effect.fail(
         "verify-apis: scanner did not advance; typecheck this example directly"
       );
     }
@@ -120,12 +123,10 @@ const tokens = (code: string) => {
     previousEnd = start;
   }
   return output;
-};
+});
 
-const exportedSymbols = new Map<string, Set<string>>();
-for (const [namespace, path] of Object.entries(apiSources)) {
-  const file = join(sourceRoot, path);
-  const source = readFileSync(file, "utf8")
+const exportedNames = (text: string) => {
+  const source = text
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/.*$/gm, "");
   const symbols = new Set<string>();
@@ -144,8 +145,8 @@ for (const [namespace, path] of Object.entries(apiSources)) {
       }
     }
   }
-  exportedSymbols.set(namespace, symbols);
-}
+  return symbols;
+};
 
 type SourceUnit = {
   readonly code: string;
@@ -154,9 +155,8 @@ type SourceUnit = {
   readonly validateSyntax: boolean;
 };
 
-const markdownUnits = (file: string): SourceUnit[] => {
-  const source = relative(skillRoot, file);
-  const lines = readFileSync(file, "utf8").split("\n");
+const markdownUnits = (source: string, markdown: string): SourceUnit[] => {
+  const lines = markdown.split("\n");
   const units: SourceUnit[] = [];
   let fenceMarker: string | undefined;
   let fenceLanguage = "";
@@ -226,40 +226,19 @@ const importedNamespaces = (source: string) => {
   return imports;
 };
 
-function* contentFiles(directory: string): Generator<string> {
-  for (const entry of readdirSync(directory)) {
-    const path = join(directory, entry);
-    const stats = statSync(path);
-    if (stats.isDirectory()) {
-      yield* contentFiles(path);
-    } else if ([".md", ".ts", ".tsx"].includes(extname(path))) {
-      yield path;
-    }
+const verifyApis = Effect.gen(function* verifyApis() {
+  const skillRoot = resolve(
+    yield* Config.String("EFFECT_SKILL_ROOT").pipe(Config.withDefault(defaultSkillRoot))
+  );
+  const fs = yield* FileSystem.FileSystem;
+  const exportedSymbols = new Map<string, Set<string>>();
+  for (const [namespace, path] of Object.entries(apiSources)) {
+    const text = yield* fs.readFileString(join(sourceRoot, path));
+    exportedSymbols.set(namespace, exportedNames(text));
   }
-}
 
-const failures: string[] = [];
-for (const file of contentFiles(skillRoot)) {
-  // Validator implementations are not Effect examples. Scan the Markdown
-  // examples and any standalone examples outside scripts/ instead.
-  if (
-    relative(skillRoot, file).startsWith(`scripts${sep}`) ||
-    file.endsWith(".test.ts")
-  ) {
-    continue;
-  }
-  const units =
-    extname(file) === ".md"
-      ? markdownUnits(file)
-      : [
-          {
-            code: readFileSync(file, "utf8"),
-            line: 1,
-            source: relative(skillRoot, file),
-            validateSyntax: true,
-          },
-        ];
-  for (const unit of units) {
+  const failures: string[] = [];
+  const checkUnit = Effect.fnUntraced(function* checkUnit(unit: SourceUnit) {
     for (const [pattern, replacement] of banned) {
       pattern.lastIndex = 0;
       const match = pattern.exec(unit.code);
@@ -283,17 +262,17 @@ for (const file of contentFiles(skillRoot)) {
           }
         }
       }
-      continue;
+      return;
     }
     const imports = importedNamespaces(unit.code);
-    const sourceTokens = tokens(unit.code);
+    const sourceTokens = yield* tokens(unit.code);
     for (let index = 0; index < sourceTokens.length - 2; index++) {
       const token = sourceTokens[index];
       const dot = sourceTokens[index + 1];
       const member = sourceTokens[index + 2];
-       if (!token || dot?.text !== "." || !member) {
-         continue;
-       }
+      if (!token || dot?.text !== "." || !member) {
+        continue;
+      }
       const namespace = imports.get(token.text);
       const symbols = namespace ? exportedSymbols.get(namespace) : undefined;
       if (namespace && symbols && !symbols.has(member.text)) {
@@ -302,14 +281,53 @@ for (const file of contentFiles(skillRoot)) {
         );
       }
     }
+  });
+
+  const visit = Effect.fnUntraced(function* visitDirectory(
+    directory: string
+  ): Effect.fn.Return<void, PlatformError.PlatformError | string> {
+    for (const entry of yield* fs.readDirectory(directory)) {
+      // The skill's own validators aren't examples.
+      if (directory === skillRoot && entry === "scripts") continue;
+      const path = join(directory, entry);
+      if ((yield* fs.stat(path)).type === "Directory") {
+        yield* visit(path);
+        continue;
+      }
+      const extension = extname(path);
+      if (
+        ![".md", ".ts", ".tsx"].includes(extension) ||
+        path.endsWith(".test.ts")
+      )
+        continue;
+      const source = relative(skillRoot, path);
+      const code = yield* fs.readFileString(path);
+      if (extension === ".md") {
+        for (const unit of markdownUnits(source, code)) yield* checkUnit(unit);
+      } else {
+        yield* checkUnit({ source, code, line: 1, validateSyntax: true });
+      }
+    }
+  });
+  yield* visit(skillRoot);
+
+  if (failures.length > 0) {
+    return yield* Effect.fail(
+      `verify-apis: ${failures.length} stale API reference(s)\n${failures.join("\n")}`
+    );
   }
-}
+});
 
-if (failures.length > 0) {
-  console.error(
-    `verify-apis: ${failures.length} stale API reference(s)\n${failures.join("\n")}`
-  );
-  process.exit(1);
-}
-
-console.log("verify-apis: installed Effect API references resolve");
+NodeRuntime.runMain(
+  verifyApis.pipe(
+    Effect.provide(NodeFileSystem.layer),
+    Effect.matchEffect({
+      onFailure: (error) => {
+        process.exitCode = 1;
+        return Console.error(error);
+      },
+      onSuccess: () =>
+        Console.log("verify-apis: installed Effect API references resolve"),
+    })
+  )
+);
