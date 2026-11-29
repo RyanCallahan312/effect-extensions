@@ -58,6 +58,6 @@ Packages are versioned and published manually with Changesets (nothing publishes
 
 1. `bun run changeset` — record a changeset and commit it with your change.
 2. `bun run version-packages` — consume changesets, bump versions, and update changelogs, then run `bun install` to refresh `bun.lock`.
-3. `bun run release` — runs `bun run check && bun run build && changeset publish`.
+3. `bun run release` — checks and builds the workspace, tests the packed Snowflake driver with its exact minimum peer versions, then publishes through Changesets.
 
 See [`.changeset/README.md`](.changeset/README.md) for the full authoring, check, versioning, and publishing workflow.

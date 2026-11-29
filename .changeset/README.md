@@ -51,4 +51,4 @@ Authenticate with npm (`npm login`), then publish from the repository root:
 bun run release
 ```
 
-`bun run release` runs `bun run check && bun run build && changeset publish`. Changesets publishes only packages whose current version is not yet on npm and creates git tags for the released versions. Push the commits and tags to `main` after publishing.
+`bun run release` checks and builds the workspace, then imports the packed Snowflake driver in a clean consumer with its exact minimum peer versions. Run `bun run --cwd packages/effect-snowflake test:packed` to run that check on its own. Changesets publishes only packages whose current version is not yet on npm and creates git tags for the released versions. Push the commits and tags to `main` after publishing.
