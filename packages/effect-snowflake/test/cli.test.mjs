@@ -258,6 +258,10 @@ const runWorkerFixtures = Effect.fnUntraced(function* runWorkers(
   const directory = yield* fs.makeTempDirectoryScoped();
   const tests = path.join(directory, ".cache/examples/e2e");
   yield* fs.makeDirectory(tests, { recursive: true });
+  yield* fs.writeFileString(
+    path.join(directory, "package.json"),
+    JSON.stringify({ type: "module" })
+  );
 
   for (const [index, source] of sources.entries()) {
     yield* fs.writeFileString(path.join(tests, `${index}.test.js`), source);

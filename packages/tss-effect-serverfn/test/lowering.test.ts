@@ -1,3 +1,4 @@
+import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "@effect/vitest";
@@ -362,17 +363,21 @@ describe("binding-aware lowering", () => {
 
   it.effect("returns Node's ENOENT when a resolved module is missing", () =>
     Effect.gen(function* missingFile() {
-      const path = `${id}.missing.ts`;
+      const resolvedId = `${id}.missing.ts`;
 
       const failure = yield* Effect.flip(
         lower(
           'import { factory } from "./missing.js"; factory().handler(() => program);',
           effectServerFns(),
-          () => Promise.resolve({ id: path })
+          () => Promise.resolve({ id: resolvedId })
         )
       );
 
-      expect(failure).toMatchObject({ code: "ENOENT", path, syscall: "open" });
+      expect(failure).toMatchObject({
+        code: "ENOENT",
+        path: nodePath.normalize(resolvedId),
+        syscall: "open",
+      });
     })
   );
 

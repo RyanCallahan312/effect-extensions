@@ -18,7 +18,7 @@
     "check": "bun run lint && bun run typecheck && bun run test",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "bun run check && bun run build && changeset publish",
+    "release": "bun run check && bun run build && bun run --cwd packages/effect-snowflake test:packed && changeset publish",
     "fix": "ultracite fix",
     "prepare": "effect-tsgo patch --typescript"
   },

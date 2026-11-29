@@ -1,5 +1,11 @@
 # @rc312/effect-snowflake
 
+## 0.4.1
+
+### Patch Changes
+
+- Require Apache Arrow 21.2.0 or newer within Arrow 21. The driver imports Arrow's `BinaryView` at startup and uses type predicates introduced in 21.2.0. If you stay on `@rc312/effect-snowflake@0.4.0`, pin Arrow to 21.2.0 to avoid the import error.
+
 ## 0.4.0
 
 ### Minor Changes

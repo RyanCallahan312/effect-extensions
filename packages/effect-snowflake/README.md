@@ -10,10 +10,10 @@ An [`effect/sql`](https://effect.website/docs/v4/api/effect/sql) `SqlClient` for
 
 To try this checkout before publication, run `bun install && bun run --cwd packages/effect-snowflake build` from the repository root. See the [runnable examples](#runnable-examples).
 
-To install the 0.4.x API from npm once available:
+To install the 0.4.x API from npm:
 
 ```sh
-bun add '@rc312/effect-snowflake@^0.4.0' 'effect@^4.1.7' 'apache-arrow@^21.1.0'
+bun add '@rc312/effect-snowflake@^0.4.1' 'effect@^4.1.7' 'apache-arrow@^21.2.0'
 ```
 
 This is a server-only package for **Node.js 22.19 or newer**. It bundles the ADBC driver manager (`@apache-arrow/adbc-driver-manager` 0.24.x), while the Snowflake ADBC driver itself is a native shared library installed separately:

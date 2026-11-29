@@ -1,6 +1,6 @@
 {
   "name": "@rc312/effect-snowflake",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Effect 4 effect/sql SqlClient for Snowflake over Apache Arrow ADBC, with a connection pool, lossless type mapping, and an Arrow surface.",
   "license": "MIT",
   "repository": {
@@ -37,6 +37,7 @@
     "typecheck": "bun run build && tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.examples.json --noEmit && bun run typecheck:readme",
     "typecheck:readme": "node scripts/readme-snippets.mjs && tsc -p tsconfig.readme.json",
     "test": "bun run build && vitest run && bun run test:cli",
+    "test:packed": "node scripts/check-packed-peers.mjs",
     "prepack": "bun run build",
     "test:coverage": "bun run build && vitest run --coverage",
     "build:examples": "bun run build && tsc -p tsconfig.examples.json",
@@ -61,7 +62,7 @@
     "vitest": "^5.0.4"
   },
   "peerDependencies": {
-    "apache-arrow": "^21.1.0",
+    "apache-arrow": "^21.2.0",
     "effect": "^4.1.7"
   },
   "engines": {
