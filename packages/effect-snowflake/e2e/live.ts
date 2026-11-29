@@ -1,16 +1,28 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { it } from "node:test";
+import { after, it } from "node:test";
 import type { TestContext } from "node:test";
 import { inspect } from "node:util";
 
 import { SnowflakeClient, SnowflakeError } from "@rc312/effect-snowflake";
 import type { SnowflakeClientConfig } from "@rc312/effect-snowflake/SnowflakeClient";
-import { Effect, Layer, ManagedRuntime, Schedule } from "effect";
+import {
+  Cause,
+  Data,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Schedule,
+} from "effect";
+import type { Scope } from "effect";
+import { SecureRandom } from "effect/crypto";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { optionsFromEnv } from "../examples/options.ts";
+import { e2eMode, missingCredential, missingTarget } from "./environment.ts";
+import { getWorkerShutdown } from "./worker.ts";
 
 /**
  * Gate for the live suite. Read once per test file:
@@ -18,28 +30,11 @@ import { optionsFromEnv } from "../examples/options.ts";
  * - `SNOWFLAKE_E2E=0` skips every live test, even with credentials present.
  * - `SNOWFLAKE_E2E=1` runs it; missing settings then fail the tests instead
  *   of skipping them.
- * - Otherwise it runs only when the connection settings and one credential
- *   are present, and skips with the names of the missing variables.
+ * - Otherwise it runs only when the connection settings and any credential
+ *   required by the authenticator are present.
  */
-const required = [
-  "SNOWFLAKE_ACCOUNT",
-  "SNOWFLAKE_USERNAME",
-  "SNOWFLAKE_DATABASE",
-  "SNOWFLAKE_SCHEMA",
-  "SNOWFLAKE_WAREHOUSE",
-];
-
-const credentials = [
-  "SNOWFLAKE_PASSWORD",
-  "SNOWFLAKE_PRIVATE_KEY",
-  "SNOWFLAKE_PRIVATE_KEY_PATH",
-  "SNOWFLAKE_TOKEN",
-];
-
-const present = (name: string) => (process.env[name] ?? "") !== "";
-
-const gate = () => {
-  const optIn = process.env.SNOWFLAKE_E2E;
+const gate = Effect.gen(function* gate() {
+  const optIn = yield* e2eMode;
 
   if (optIn === "0") {
     return "SNOWFLAKE_E2E=0 disables the live Snowflake suite";
@@ -49,25 +44,77 @@ const gate = () => {
     return;
   }
 
-  const missing = required.filter((name) => !present(name));
+  const missing: string[] = yield* missingTarget;
 
-  if (!credentials.some(present)) {
-    missing.push(credentials.join(" | "));
+  const credential = yield* missingCredential;
+
+  if (credential !== null) {
+    missing.push(credential);
   }
 
   return missing.length === 0
     ? undefined
     : `no live Snowflake credentials (missing ${missing.join(", ")})`;
-};
+});
 
 /** Why live tests are skipped, or `undefined` when they run. */
-export const skipReason = gate();
+const skipReason = Effect.runSync(gate);
 
 /** A live test: skipped with {@link skipReason}, two-minute harness timeout. */
-export const liveTest = (
+export const liveTest = <E>(
   name: string,
-  run: (context: TestContext) => Promise<void>
-) => it(name, { skip: skipReason ?? false, timeout: 120_000 }, run);
+  run: (
+    context: TestContext
+  ) => Effect.Effect<void, E, Scope.Scope | SecureRandom.SecureRandom>
+) =>
+  it(name, { skip: skipReason ?? false }, (context) => {
+    const shutdown = getWorkerShutdown();
+
+    if (shutdown.isOpen()) {
+      context.skip("live worker is shutting down");
+
+      return;
+    }
+
+    const work = Effect.scoped(
+      Effect.suspend(() =>
+        shutdown.isOpen() || context.signal.aborted
+          ? Effect.interrupt
+          : run(context)
+      )
+    ).pipe(Effect.provide(SecureRandom.layerWebCrypto));
+
+    const fiber = Effect.runFork(work, { signal: context.signal });
+    const awaitWork = Fiber.await(fiber);
+
+    // node:test may stop awaiting the body on timeout; still join its cleanup.
+    context.after(() => Effect.runPromise(awaitWork));
+
+    return Effect.runPromise(
+      Effect.gen(function* superviseTest() {
+        // Race the wait, not the work: interrupting a race loser drops its exit.
+        const trigger = yield* Effect.raceFirst(
+          awaitWork,
+          Effect.as(shutdown.await, null)
+        ).pipe(Effect.timeout("2 minutes"), Effect.exit);
+
+        if (Exit.isSuccess(trigger) && trigger.value !== null) {
+          return yield* trigger.value;
+        }
+
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* awaitWork;
+
+        if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+          return yield* exit;
+        }
+
+        return yield* Exit.isFailure(trigger)
+          ? Effect.failCause(trigger.cause)
+          : Effect.interrupt;
+      })
+    );
+  });
 
 type Overrides = Partial<SnowflakeClientConfig>;
 
@@ -92,15 +139,27 @@ export const liveLayer = (overrides: Overrides = {}) =>
   );
 
 /**
- * A client built on first use and kept for one test file; call `dispose` in
- * `after`. Building nothing when every test is skipped.
+ * Each call owns an independent file-scoped pool. Providing its context keeps
+ * queries in the test fiber (including its interruption and finalizers).
  */
-export const liveRuntime = (overrides: Overrides = {}) =>
-  ManagedRuntime.make(liveLayer(overrides));
+export const liveClient = (overrides: Overrides = {}) => {
+  const runtime = ManagedRuntime.make(liveLayer(overrides));
+  after(() => runtime.dispose());
+
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    runtime.contextEffect.pipe(
+      Effect.flatMap((services) => Effect.provide(effect, services))
+    );
+};
 
 /** An upper-case object name unique to this run, safe unquoted or quoted. */
 export const uniqueName = (label: string) =>
-  `EFFECT_SNOWFLAKE_E2E_${label}_${randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase()}`;
+  SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+    Effect.map(
+      (id) =>
+        `EFFECT_SNOWFLAKE_E2E_${label}_${id.replaceAll("-", "").slice(0, 12).toUpperCase()}`
+    )
+  );
 
 /** `CURRENT_SESSION()` of the connection the statement ran on. */
 export const currentSession = Effect.gen(function* currentSession() {
@@ -132,10 +191,11 @@ export const withTable = <A, E, R>(
   columns: string,
   use: (table: string) => Effect.Effect<A, E, R>
 ) =>
-  withSql((sql) => {
-    const name = uniqueName("T");
+  Effect.gen(function* useTransientTable() {
+    const sql = yield* SqlClient.SqlClient;
+    const name = yield* uniqueName("T");
 
-    return Effect.acquireUseRelease(
+    return yield* Effect.acquireUseRelease(
       sql.unsafe(`create transient table ${name} (${columns})`),
       () => use(name),
       () => Effect.orDie(sql.unsafe(`drop table if exists ${name}`))
@@ -189,27 +249,71 @@ export const causeOf = (error: SqlError) => {
   return cause;
 };
 
-/**
- * Snowflake's query history for one session, newest first, retried while the
- * marked query is not visible yet (history lags by a few seconds).
- */
-export const queryHistory = (sessionId: string, marker: string) =>
+class HistoryNotVisible extends Data.TaggedError("HistoryNotVisible")<{
+  readonly message: string;
+}> {}
+
+const UnexpectedHistoryStatus = Data.TaggedError("UnexpectedHistoryStatus")<{
+  readonly message: string;
+}>;
+
+/** Observe the marked statement from a client other than the one running it. */
+export const queryHistory = (
+  sessionId: string,
+  marker: string,
+  phase: "running" | "terminal"
+) =>
   withSql((sql) => {
     // Table function arguments must be constants; the id is digits only.
     assert.match(sessionId, /^[0-9]+$/u);
 
+    // Omitting END_TIME_RANGE_END includes queries that have not finished.
     return sql<{
       readonly ERROR_CODE: string | null;
       readonly EXECUTION_STATUS: string;
     }>`select error_code::varchar as "ERROR_CODE", execution_status as "EXECUTION_STATUS"
-       from table(information_schema.query_history_by_session(session_id => ${sql.literal(sessionId)}, result_limit => 100))
-       where query_text like ${`%${marker}%`} and query_text not like '%query_history_by_session%'
-       order by start_time desc`.pipe(
-      Effect.flatMap((rows) =>
-        rows.length > 0 && rows[0]?.EXECUTION_STATUS !== "RUNNING"
-          ? Effect.succeed(rows[0])
-          : Effect.fail("not visible yet")
+        from table(information_schema.query_history_by_session(session_id => ${sql.literal(sessionId)}, result_limit => 100))
+        where contains(query_text, ${marker})
+        order by start_time desc`.pipe(
+      Effect.flatMap(
+        Effect.fnUntraced(function* readHistory([row]) {
+          const status = row?.EXECUTION_STATUS.toLowerCase() ?? "not visible";
+
+          const terminal =
+            status === "success" ||
+            status === "failed_with_error" ||
+            status === "failed_with_incident";
+
+          if (
+            row !== undefined &&
+            (phase === "running" ? status === "running" : terminal)
+          ) {
+            return row;
+          }
+
+          if (
+            row === undefined ||
+            status === "queued" ||
+            status === "resuming_warehouse" ||
+            status === "blocked" ||
+            status === "running"
+          ) {
+            return yield* new HistoryNotVisible({
+              message: `Waiting for ${marker} to be ${phase}; last status: ${status}`,
+            });
+          }
+
+          return yield* new UnexpectedHistoryStatus({
+            message: `Expected ${marker} to be ${phase}, found ${status}`,
+          });
+        })
       ),
-      Effect.retry({ schedule: Schedule.spaced("2 seconds"), times: 30 })
+      Effect.retry({
+        schedule: Schedule.spaced(
+          phase === "running" ? "1 second" : "2 seconds"
+        ),
+        times: 30,
+        while: (error) => error instanceof HistoryNotVisible,
+      })
     );
   });

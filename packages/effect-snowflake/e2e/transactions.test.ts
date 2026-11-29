@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, describe } from "node:test";
+import { describe } from "node:test";
 
 import { Data, Effect, Ref } from "effect";
 import type * as SqlClient from "effect/sql/SqlClient";
@@ -10,7 +10,7 @@ import {
   currentSession,
   currentTransaction,
   idsOf,
-  liveRuntime,
+  liveClient,
   liveTest,
   uniqueName,
   withTable,
@@ -18,15 +18,10 @@ import {
 } from "./live.ts";
 
 // One connection, so reuse (or replacement) shows in CURRENT_SESSION().
-const runtime = liveRuntime({ maxConnections: 1 });
+const db = liveClient({ maxConnections: 1 });
 
 // A separate client: another Snowflake session, which sees only committed rows.
-const observer = liveRuntime({ maxConnections: 1 });
-
-after(async () => {
-  await runtime.dispose();
-  await observer.dispose();
-});
+const observer = liveClient({ maxConnections: 1 });
 
 /**
  * The session's AUTOCOMMIT parameter. `SHOW PARAMETERS LIKE '<pattern>' IN
@@ -47,21 +42,20 @@ class Abort extends Data.TaggedError("Abort") {}
 const insert = (table: string, id: number) =>
   withSql((sql) => sql`insert into ${sql(table)} ${sql.insert({ ID: id })}`);
 
-const run = <A, E>(
+const withTestTable = <A, E>(
   use: (
     table: string,
     sql: SqlClient.SqlClient
   ) => Effect.Effect<A, E, SqlClient.SqlClient>
 ) =>
-  runtime.runPromise(
+  db(
     withTable("ID number(38, 0)", (table) => withSql((sql) => use(table, sql)))
   );
 
 describe("live: transactions", { concurrency: false }, () => {
-  liveTest(
-    "commits, restores autocommit and reuses the connection",
-    async () => {
-      const result = await run((table, sql) =>
+  liveTest("commits, restores autocommit and reuses the connection", () =>
+    Effect.gen(function* testCommit() {
+      const result = yield* withTestTable((table, sql) =>
         Effect.gen(function* commit() {
           const before = yield* currentSession;
 
@@ -84,10 +78,8 @@ describe("live: transactions", { concurrency: false }, () => {
           yield* insert(table, 3);
           const writer = yield* currentSession;
 
-          const observed = yield* Effect.promise(() =>
-            observer.runPromise(
-              Effect.all({ ids: idsOf(table), session: currentSession })
-            )
+          const observed = yield* observer(
+            Effect.all({ ids: idsOf(table), session: currentSession })
           );
 
           return {
@@ -112,86 +104,89 @@ describe("live: transactions", { concurrency: false }, () => {
       assert.deepEqual(result.observed.ids, ["1", "2", "3"]);
       // CURRENT_TRANSACTION() inside a transaction: a decimal id as text.
       assert.match(String(result.inside), /^[0-9]+$/u);
-    }
+    })
   );
 
-  liveTest("rolls back a typed failure", async () => {
-    const result = await run((table, sql) =>
-      Effect.gen(function* rollback() {
-        const error = yield* insert(table, 1).pipe(
-          Effect.andThen(Effect.fail(new Abort())),
-          sql.withTransaction,
-          Effect.flip
-        );
-
-        return { error, ids: yield* idsOf(table) };
-      })
-    );
-
-    assert.ok(result.error instanceof Abort);
-    assert.deepEqual(result.ids, []);
-  });
-
-  liveTest(
-    "rolls back after a failed statement and revalidates the same connection",
-    async () => {
-      const result = await run((table, sql) =>
-        Effect.gen(function* failedStatement() {
-          const before = yield* currentSession;
-
+  liveTest("rolls back a typed failure", () =>
+    Effect.gen(function* testRollback() {
+      const result = yield* withTestTable((table, sql) =>
+        Effect.gen(function* rollback() {
           const error = yield* insert(table, 1).pipe(
-            Effect.andThen(sql.unsafe("selec 1")),
+            Effect.andThen(Effect.fail(new Abort())),
             sql.withTransaction,
             Effect.flip
           );
-
-          return {
-            after: yield* currentSession,
-            before,
-            error,
-            idle: yield* currentTransaction,
-            ids: yield* idsOf(table),
-          };
-        })
-      );
-
-      assert.ok(result.error.reason instanceof SqlSyntaxError);
-      assert.deepEqual(result.ids, []);
-      assert.equal(result.idle, null);
-      // Quarantined, then revalidated with SELECT CURRENT_TRANSACTION(): not retired.
-      assert.equal(result.after, result.before);
-    }
-  );
-
-  liveTest(
-    "fails a nested transaction without running it; the outer one still commits",
-    async () => {
-      const result = await run((table, sql) =>
-        Effect.gen(function* nested() {
-          const error = yield* Effect.gen(function* outer() {
-            yield* insert(table, 1);
-
-            return yield* insert(table, 2).pipe(
-              sql.withTransaction,
-              Effect.flip
-            );
-          }).pipe(sql.withTransaction);
 
           return { error, ids: yield* idsOf(table) };
         })
       );
 
-      assert.ok(result.error.reason instanceof UnknownError);
-      assert.equal(result.error.reason.operation, "transaction.nested");
-      assert.equal(causeOf(result.error).operation, "transaction.nested");
-      assert.deepEqual(result.ids, ["1"]);
-    }
+      assert.ok(result.error instanceof Abort);
+      assert.deepEqual(result.ids, []);
+    })
   );
 
   liveTest(
-    "an uncaught nested failure rolls back the outer transaction",
-    async () => {
-      const result = await run((table, sql) =>
+    "rolls back after a failed statement and revalidates the same connection",
+    () =>
+      Effect.gen(function* testFailedStatement() {
+        const result = yield* withTestTable((table, sql) =>
+          Effect.gen(function* failedStatement() {
+            const before = yield* currentSession;
+
+            const error = yield* insert(table, 1).pipe(
+              Effect.andThen(sql.unsafe("selec 1")),
+              sql.withTransaction,
+              Effect.flip
+            );
+
+            return {
+              after: yield* currentSession,
+              before,
+              error,
+              idle: yield* currentTransaction,
+              ids: yield* idsOf(table),
+            };
+          })
+        );
+
+        assert.ok(result.error.reason instanceof SqlSyntaxError);
+        assert.deepEqual(result.ids, []);
+        assert.equal(result.idle, null);
+        // Quarantined, then revalidated with SELECT CURRENT_TRANSACTION(): not retired.
+        assert.equal(result.after, result.before);
+      })
+  );
+
+  liveTest(
+    "fails a nested transaction without running it; the outer one still commits",
+    () =>
+      Effect.gen(function* testNested() {
+        const result = yield* withTestTable((table, sql) =>
+          Effect.gen(function* nested() {
+            const error = yield* Effect.gen(function* outer() {
+              yield* insert(table, 1);
+
+              return yield* insert(table, 2).pipe(
+                sql.withTransaction,
+                Effect.flip
+              );
+            }).pipe(sql.withTransaction);
+
+            return { error, ids: yield* idsOf(table) };
+          })
+        );
+
+        assert.ok(result.error.reason instanceof UnknownError);
+        assert.equal(result.error.reason.operation, "transaction.nested");
+        assert.equal(causeOf(result.error).operation, "transaction.nested");
+        assert.deepEqual(result.ids, ["1"]);
+      })
+  );
+
+  liveTest("an uncaught nested failure rolls back the outer transaction", () =>
+    Effect.gen(function* testNestedUncaught() {
+      const result = yield* withTestTable((table, sql) =>
         Effect.gen(function* nestedUncaught() {
           const error = yield* insert(table, 1).pipe(
             Effect.andThen(insert(table, 2).pipe(sql.withTransaction)),
@@ -205,101 +200,107 @@ describe("live: transactions", { concurrency: false }, () => {
 
       assert.equal(result.error.reason.operation, "transaction.nested");
       assert.deepEqual(result.ids, []);
-    }
+    })
   );
 
   liveTest(
     "documents Snowflake behaviour: DDL inside a transaction commits the work before it",
-    async () => {
-      const other = uniqueName("DDL");
+    () =>
+      Effect.gen(function* testDdl() {
+        const other = yield* uniqueName("DDL");
 
-      const result = await run((table, sql) =>
-        Effect.gen(function* ddl() {
-          const error = yield* insert(table, 1).pipe(
-            Effect.andThen(
-              sql.unsafe(`create transient table ${other} (ID number)`)
-            ),
-            Effect.andThen(insert(table, 2)),
-            Effect.andThen(Effect.fail(new Abort())),
-            sql.withTransaction,
-            Effect.flip
-          );
+        const result = yield* withTestTable((table, sql) =>
+          Effect.gen(function* ddl() {
+            const error = yield* insert(table, 1).pipe(
+              Effect.andThen(
+                sql.unsafe(`create transient table ${other} (ID number)`)
+              ),
+              Effect.andThen(insert(table, 2)),
+              Effect.andThen(Effect.fail(new Abort())),
+              sql.withTransaction,
+              Effect.flip
+            );
 
-          return { error, ids: yield* idsOf(table) };
-        }).pipe(
-          Effect.ensuring(
-            withSql((client) =>
-              Effect.orDie(client.unsafe(`drop table if exists ${other}`))
+            return { error, ids: yield* idsOf(table) };
+          }).pipe(
+            Effect.ensuring(
+              withSql((client) =>
+                client
+                  .unsafe(`drop table if exists ${other}`)
+                  .pipe(Effect.orDie)
+              )
             )
           )
-        )
-      );
+        );
 
-      assert.ok(result.error instanceof Abort);
-      // ID 1 was committed by the CREATE TABLE; ID 2 was rolled back.
-      assert.deepEqual(result.ids, ["1"]);
-    }
+        assert.ok(result.error instanceof Abort);
+        // ID 1 was committed by the CREATE TABLE; ID 2 was rolled back.
+        assert.deepEqual(result.ids, ["1"]);
+      })
   );
 
   liveTest(
     "revalidation rolls back a transaction opened with SQL BEGIN before reuse",
-    async () => {
-      const result = await run((_table, sql) =>
-        Effect.gen(function* revalidate() {
-          const before = yield* currentSession;
-          // Leaves a transaction open on the (only) connection…
-          yield* sql`begin`;
-          const open = yield* currentTransaction;
-          // …then a failure quarantines the connection.
-          yield* Effect.flip(sql.unsafe("selec 1"));
+    () =>
+      Effect.gen(function* testRevalidation() {
+        const result = yield* withTestTable((_table, sql) =>
+          Effect.gen(function* revalidate() {
+            const before = yield* currentSession;
+            // Leaves a transaction open on the (only) connection…
+            yield* sql`begin`;
+            const open = yield* currentTransaction;
+            // …then a failure quarantines the connection.
+            yield* Effect.flip(sql.unsafe("selec 1"));
 
-          return {
-            after: yield* currentSession,
-            before,
-            idle: yield* currentTransaction,
-            open,
-          };
+            return {
+              after: yield* currentSession,
+              before,
+              idle: yield* currentTransaction,
+              open,
+            };
+          })
+        );
+
+        assert.match(String(result.open), /^[0-9]+$/u);
+        // The next lease saw the open transaction, sent ROLLBACK, and reused it.
+        assert.equal(result.idle, null);
+        assert.equal(result.after, result.before);
+      })
+  );
+
+  liveTest("afterCommit runs only once the transaction committed", () =>
+    Effect.gen(function* testAfterCommit() {
+      const result = yield* withTestTable((table, sql) =>
+        Effect.gen(function* afterCommit() {
+          const seen = yield* Ref.make<readonly string[]>([]);
+
+          yield* insert(table, 1).pipe(
+            Effect.andThen(
+              sql.afterCommit(
+                idsOf(table).pipe(
+                  Effect.orDie,
+                  Effect.flatMap((ids) => Ref.set(seen, ids))
+                )
+              )
+            ),
+            sql.withTransaction
+          );
+
+          yield* insert(table, 2).pipe(
+            Effect.andThen(
+              sql.afterCommit(Ref.set(seen, ["rolled back, must not run"]))
+            ),
+            Effect.andThen(Effect.fail(new Abort())),
+            sql.withTransaction,
+            Effect.ignore
+          );
+
+          return yield* Ref.get(seen);
         })
       );
 
-      assert.match(String(result.open), /^[0-9]+$/u);
-      // The next lease saw the open transaction, sent ROLLBACK, and reused it.
-      assert.equal(result.idle, null);
-      assert.equal(result.after, result.before);
-    }
+      // The callback ran after COMMIT, on a connection that sees the row.
+      assert.deepEqual(result, ["1"]);
+    })
   );
-
-  liveTest("afterCommit runs only once the transaction committed", async () => {
-    const result = await run((table, sql) =>
-      Effect.gen(function* afterCommit() {
-        const seen = yield* Ref.make<readonly string[]>([]);
-
-        yield* insert(table, 1).pipe(
-          Effect.andThen(
-            sql.afterCommit(
-              idsOf(table).pipe(
-                Effect.orDie,
-                Effect.flatMap((ids) => Ref.set(seen, ids))
-              )
-            )
-          ),
-          sql.withTransaction
-        );
-
-        yield* insert(table, 2).pipe(
-          Effect.andThen(
-            sql.afterCommit(Ref.set(seen, ["rolled back, must not run"]))
-          ),
-          Effect.andThen(Effect.fail(new Abort())),
-          sql.withTransaction,
-          Effect.ignore
-        );
-
-        return yield* Ref.get(seen);
-      })
-    );
-
-    // The callback ran after COMMIT, on a connection that sees the row.
-    assert.deepEqual(result, ["1"]);
-  });
 });

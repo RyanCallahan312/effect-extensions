@@ -1,20 +1,36 @@
 // Write every ```ts block of README.md, verbatim, to .cache/readme/ so that
 // `tsc -p tsconfig.readme.json` typechecks the documented API usage.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-const readme = readFileSync(new URL("../README.md", import.meta.url), "utf-8");
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import { Console, Effect, FileSystem } from "effect";
+
 const directory = new URL("../.cache/readme/", import.meta.url);
-const blocks = [...readme.matchAll(/^```ts\n(?<source>[\s\S]*?)^```$/gmu)];
+const directoryPath = fileURLToPath(directory);
 
-rmSync(directory, { force: true, recursive: true });
+const generateSnippets = Effect.gen(function* writeSnippets() {
+  const fs = yield* FileSystem.FileSystem;
 
-mkdirSync(directory, { recursive: true });
-
-for (const [index, block] of blocks.entries()) {
-  writeFileSync(
-    new URL(`block-${index + 1}.ts`, directory),
-    block.groups?.source ?? ""
+  const readme = yield* fs.readFileString(
+    fileURLToPath(new URL("../README.md", import.meta.url))
   );
-}
 
-console.info(`README.md: ${blocks.length} TypeScript blocks`);
+  const blocks = [...readme.matchAll(/^```ts\n(?<source>[\s\S]*?)^```$/gmu)];
+
+  yield* fs.remove(directoryPath, { force: true, recursive: true });
+  yield* fs.makeDirectory(directoryPath, { recursive: true });
+
+  for (const [index, block] of blocks.entries()) {
+    yield* fs.writeFileString(
+      fileURLToPath(new URL(`block-${index + 1}.ts`, directory)),
+      block.groups?.source ?? ""
+    );
+  }
+
+  yield* Console.info(`README.md: ${blocks.length} TypeScript blocks`);
+});
+
+NodeRuntime.runMain(
+  generateSnippets.pipe(Effect.provide(NodeFileSystem.layer))
+);

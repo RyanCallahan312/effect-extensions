@@ -13,6 +13,12 @@
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
         "allowedUnstableApis": [
+          "@effect/platform-node/NodeRuntime",
+          "@effect/platform-node/NodeServices",
+          "effect/FileSystem",
+          "effect/crypto/SecureRandom",
+          "effect/process/ChildProcess",
+          "effect/process/ChildProcessSpawner",
           "effect/reactivity/Reactivity",
           "effect/sql/Migrator",
           "effect/sql/MigratorFileSystem",

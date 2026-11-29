@@ -13,6 +13,7 @@
         "allowedUnstableApis": [
           "@effect/vitest",
           "effect/Pool",
+          "effect/crypto/SecureRandom",
           "effect/reactivity/Reactivity",
           "effect/sql/Migrator",
           "effect/sql/MigratorFileSystem",
