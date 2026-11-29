@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import {
   dirname,
   extname,
@@ -11,10 +10,13 @@ import {
   sep,
 } from "node:path";
 
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import { Config, Console, Effect, FileSystem } from "effect";
+import type { PlatformError } from "effect";
+
 const defaultSkillRoot = resolve(import.meta.dir, "..");
-const skillRoot = resolve(Bun.env.EFFECT_SKILL_ROOT ?? defaultSkillRoot);
 const repoRoot = resolve(defaultSkillRoot, "../../..");
-const allowedRoot = Bun.env.EFFECT_SKILL_ROOT ? skillRoot : repoRoot;
 const linkPattern = /(?<!!)\[[^\]]+\]\(([^)]+)\)/g;
 const headingPattern = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/;
 const fencePattern = /^\s{0,3}(`{3,}|~{3,})/;
@@ -28,11 +30,10 @@ const slug = (heading: string) =>
     .replace(/[^\p{L}\p{N}\s-]/gu, "")
     .replace(/\s+/g, "-");
 
-const markdownAnchors = (file: string) => {
-  const anchors = new Set<string>();
-  const duplicates = new Map<string, number>();
+function* proseLines(markdown: string) {
   let fenceMarker: string | undefined;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  for (const entry of markdown.split("\n").entries()) {
+    const [, line] = entry;
     const fence = line.match(fencePattern)?.[1];
     if (fence) {
       if (!fenceMarker) {
@@ -45,9 +46,14 @@ const markdownAnchors = (file: string) => {
       }
       continue;
     }
-    if (fenceMarker) {
-      continue;
-    }
+    if (!fenceMarker) yield entry;
+  }
+}
+
+const markdownAnchors = (markdown: string) => {
+  const anchors = new Set<string>();
+  const duplicates = new Map<string, number>();
+  for (const [, line] of proseLines(markdown)) {
     const heading = line.match(headingPattern)?.[1];
     if (!heading) {
       continue;
@@ -60,80 +66,77 @@ const markdownAnchors = (file: string) => {
   return anchors;
 };
 
-function* markdownFiles(directory: string): Generator<string> {
-  for (const entry of readdirSync(directory)) {
-    const path = join(directory, entry);
-    const stats = statSync(path);
-    if (stats.isDirectory()) {
-      yield* markdownFiles(path);
-    } else if (extname(path) === ".md") {
-      yield path;
-    }
-  }
-}
-
-const failures: string[] = [];
-for (const file of markdownFiles(skillRoot)) {
-  const lines = readFileSync(file, "utf8").split("\n");
-  let fenceMarker: string | undefined;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index] ?? "";
-    const fence = line.match(fencePattern)?.[1];
-    if (fence) {
-      if (!fenceMarker) {
-        fenceMarker = fence;
-      } else if (
-        fence[0] === fenceMarker[0] &&
-        fence.length >= fenceMarker.length
-      ) {
-        fenceMarker = undefined;
-      }
-      continue;
-    }
-    if (fenceMarker) {
-      continue;
-    }
-    for (const match of line.matchAll(linkPattern)) {
-      const rawTarget = match[1] ?? "";
-      if (!rawTarget || /^[a-z]+:/i.test(rawTarget)) {
-        continue;
-      }
-      const [targetPath = "", encodedFragment] = rawTarget.split("#", 2);
-      const resolved = resolve(dirname(file), targetPath || file);
-      const fromAllowedRoot = relative(allowedRoot, resolved);
-      if (
-        isAbsolute(fromAllowedRoot) ||
-        fromAllowedRoot === ".." ||
-        fromAllowedRoot.startsWith(`..${sep}`)
-      ) {
-        failures.push(
-          `${relative(skillRoot, file)}:${index + 1} -> ${rawTarget}`
-        );
-        continue;
-      }
-      if (!existsSync(resolved)) {
-        failures.push(
-          `${relative(skillRoot, file)}:${index + 1} -> ${rawTarget}`
-        );
-        continue;
-      }
-      if (encodedFragment && extname(resolved) === ".md") {
-        const fragment = decodeURIComponent(encodedFragment).toLowerCase();
-        if (!markdownAnchors(resolved).has(fragment)) {
-          failures.push(
-            `${relative(skillRoot, file)}:${index + 1} -> ${rawTarget}`
-          );
+const checkLinks = Effect.gen(function* checkLinks() {
+  const override = yield* Config.String("EFFECT_SKILL_ROOT").pipe(
+    Config.withDefault(undefined)
+  );
+  const skillRoot = resolve(override ?? defaultSkillRoot);
+  const allowedRoot = override ? skillRoot : repoRoot;
+  const fs = yield* FileSystem.FileSystem;
+  const failures: string[] = [];
+  const checkFile = Effect.fnUntraced(function* checkFile(file: string) {
+    const markdown = yield* fs.readFileString(file);
+    for (const [index, line] of proseLines(markdown)) {
+      for (const [, rawTarget] of line.matchAll(linkPattern)) {
+        if (!rawTarget || /^[a-z]+:/i.test(rawTarget)) continue;
+        const [targetPath = "", encodedFragment] = rawTarget.split("#", 2);
+        const resolved = resolve(dirname(file), targetPath || file);
+        const fromAllowedRoot = relative(allowedRoot, resolved);
+        const diagnostic = `${relative(skillRoot, file)}:${index + 1} -> ${rawTarget}`;
+        if (
+          isAbsolute(fromAllowedRoot) ||
+          fromAllowedRoot === ".." ||
+          fromAllowedRoot.startsWith(`..${sep}`) ||
+          !(yield* Effect.isSuccess(fs.access(resolved)))
+        ) {
+          failures.push(diagnostic);
+          continue;
+        }
+        if (encodedFragment && extname(resolved) === ".md") {
+          const fragment = yield* Effect.try({
+            try: () => decodeURIComponent(encodedFragment).toLowerCase(),
+            catch: () =>
+              `check-links: invalid fragment encoding\n${diagnostic}`,
+          });
+          const target =
+            resolved === file ? markdown : yield* fs.readFileString(resolved);
+          if (!markdownAnchors(target).has(fragment)) failures.push(diagnostic);
         }
       }
     }
+  });
+
+  const visit = Effect.fnUntraced(function* visitDirectory(
+    directory: string
+  ): Effect.fn.Return<void, PlatformError.PlatformError | string> {
+    for (const entry of yield* fs.readDirectory(directory)) {
+      const path = join(directory, entry);
+      if ((yield* fs.stat(path)).type === "Directory") {
+        yield* visit(path);
+      } else if (extname(path) === ".md") {
+        yield* checkFile(path);
+      }
+    }
+  });
+  yield* visit(skillRoot);
+
+  if (failures.length > 0) {
+    return yield* Effect.fail(
+      `check-links: ${failures.length} broken link(s)\n${failures.join("\n")}`
+    );
   }
-}
+});
 
-if (failures.length > 0) {
-  console.error(
-    `check-links: ${failures.length} broken link(s)\n${failures.join("\n")}`
-  );
-  process.exit(1);
-}
-
-console.log("check-links: all relative markdown links resolve");
+NodeRuntime.runMain(
+  checkLinks.pipe(
+    Effect.provide(NodeFileSystem.layer),
+    Effect.matchEffect({
+      onFailure: (error) => {
+        process.exitCode = 1;
+        return Console.error(error);
+      },
+      onSuccess: () =>
+        Console.log("check-links: all relative markdown links resolve"),
+    })
+  )
+);

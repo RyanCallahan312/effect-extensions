@@ -1,44 +1,63 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "bun:test";
+import { dirname, join } from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem, Stream } from "effect";
+import { ChildProcess } from "effect/process";
 
 const repoRoot = join(import.meta.dir, "../../../../");
-const temporaryDirectories: string[] = [];
-
-const makeSkill = (files: Record<string, string>) => {
-  const directory = mkdtempSync(join(tmpdir(), "effect-skill-test-"));
-  temporaryDirectories.push(directory);
+const runScript = Effect.fnUntraced(function* runScript(
+  name: string,
+  files: Record<string, string>
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const directory = yield* fs.makeTempDirectoryScoped({
+    prefix: "effect-skill-test-",
+  });
   for (const [path, content] of Object.entries(files)) {
     const target = join(directory, path);
-    mkdirSync(join(target, ".."), { recursive: true });
-    writeFileSync(target, content);
+    yield* fs.makeDirectory(dirname(target), { recursive: true });
+    yield* fs.writeFileString(target, content);
   }
-  return directory;
-};
 
-const runScript = (name: string, skillRoot: string) => {
-  const process = Bun.spawnSync(["bun", join(import.meta.dir, name)], {
-    cwd: repoRoot,
-    env: { ...Bun.env, EFFECT_SKILL_ROOT: skillRoot },
-    stderr: "pipe",
-    stdout: "pipe",
-  });
-  return {
-    exitCode: process.exitCode,
-    output: `${process.stdout.toString()}${process.stderr.toString()}`,
-  };
-};
+  const child = yield* ChildProcess.make(
+    process.execPath,
+    [join(import.meta.dir, name)],
+    {
+      cwd: repoRoot,
+      env: { EFFECT_SKILL_ROOT: directory },
+      extendEnv: true,
+    }
+  );
+  const [exitCode, output] = yield* Effect.all(
+    [child.exitCode, Stream.mkString(Stream.decodeText(child.all))],
+    { concurrency: 2 }
+  );
+  return { directory, exitCode, output };
+}, Effect.scoped);
 
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
+const testScript = (
+  title: string,
+  script: string,
+  files: Record<string, string>,
+  check: (result: { exitCode: number; output: string }) => void
+) =>
+  it(title, () =>
+    Effect.runPromise(
+      Effect.gen(function* checkValidator() {
+        const fs = yield* FileSystem.FileSystem;
+        const result = yield* runScript(script, files);
+        expect(yield* fs.exists(result.directory)).toBe(false);
+        check(result);
+      }).pipe(Effect.provide(NodeServices.layer))
+    )
+  );
 
 describe("effect skill validators", () => {
-  it("typechecks each markdown example as an isolated module", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "typechecks each markdown example as an isolated module",
+    "typecheck-examples.ts",
+    {
       "SKILL.md": [
         "```ts",
         "const declarationFromAnotherExample = 1",
@@ -48,60 +67,85 @@ describe("effect skill validators", () => {
         "declarationFromAnotherExample.toFixed()",
         "```",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.output).toContain("declarationFromAnotherExample");
+    }
+  );
 
-    const result = runScript("typecheck-examples.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("declarationFromAnotherExample");
-  });
-
-  it("rejects compiler suppression directives in examples", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "rejects compiler suppression directives in examples",
+    "typecheck-examples.ts",
+    {
       "SKILL.md": [
         "```ts",
         "// @ts-ignore",
         "const value: string = 1",
         "```",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.output).toContain("suppression directive");
+    }
+  );
 
-    const result = runScript("typecheck-examples.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("suppression directive");
-  });
-
-  it("recognizes TypeScript fence variants", () => {
-    const skillRoot = makeSkill({
-      "SKILL.md": [
+  testScript(
+    "discovers TypeScript fence variants in nested Markdown files",
+    "typecheck-examples.ts",
+    {
+      "references/components.md": [
         "```TSX",
         "const Component = () => null",
         "const value = <Component />",
         "```",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).toBe(0);
+      expect(result.output).toContain(
+        "1 isolated TypeScript example(s) compile"
+      );
+    }
+  );
 
-    const result = runScript("typecheck-examples.ts", skillRoot);
-
-    expect(result.exitCode).toBe(0);
-    expect(result.output).toContain("1 isolated TypeScript example(s) compile");
-  });
-
-  it("rejects links to missing markdown fragments", () => {
-    const skillRoot = makeSkill({
-      "SKILL.md": "[missing](./reference.md#does-not-exist)\n",
+  testScript(
+    "reports missing fragments and files with their nested Markdown source lines",
+    "check-links.ts",
+    {
+      "guides/page.md":
+        "# Guide\n[missing anchor](../reference.md#does-not-exist)\n[missing file](./absent.md)\n",
       "reference.md": "# Existing heading\n",
-    });
+    },
+    (result) => {
+      expect(result.exitCode).toBe(1);
+      expect(result.output.trim()).toBe(
+        [
+          "check-links: 2 broken link(s)",
+          `${join("guides", "page.md")}:2 -> ../reference.md#does-not-exist`,
+          `${join("guides", "page.md")}:3 -> ./absent.md`,
+        ].join("\n")
+      );
+    }
+  );
 
-    const result = runScript("check-links.ts", skillRoot);
+  testScript(
+    "rejects a link to the existing parent of an overridden skill root",
+    "check-links.ts",
+    { "SKILL.md": "[parent](..)\n" },
+    (result) => {
+      expect(result.exitCode).toBe(1);
+      expect(result.output.trim()).toBe(
+        "check-links: 1 broken link(s)\nSKILL.md:1 -> .."
+      );
+    }
+  );
 
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("does-not-exist");
-  });
-
-  it("ignores markdown links and headings inside code fences", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "ignores markdown links and headings inside code fences",
+    "check-links.ts",
+    {
       "SKILL.md": [
         "```md",
         "# Not a rendered heading",
@@ -111,126 +155,142 @@ describe("effect skill validators", () => {
         "# Real heading",
         "",
         "[self](#real-heading)",
+        "[reference](./references/guide.md#next-section)",
       ].join("\n"),
-    });
+      "references/guide.md": "## Next section\n",
+    },
+    (result) => {
+      expect(result.exitCode).toBe(0);
+    }
+  );
 
-    const result = runScript("check-links.ts", skillRoot);
-
-    expect(result.exitCode).toBe(0);
-  });
-
-  it("rejects Effect API symbols absent from the installed source", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "rejects Effect API symbols absent from the installed source",
+    "verify-apis.ts",
+    {
       "SKILL.md": [
         "```ts",
         'import { Effect } from "effect"',
         "Effect.thisApiDoesNotExist()",
         "```",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.output).toContain("Effect.thisApiDoesNotExist");
+    }
+  );
 
-    const result = runScript("verify-apis.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("Effect.thisApiDoesNotExist");
-  });
-
-  it("rejects stale Effect APIs in inline code", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "rejects stale Effect APIs in inline code",
+    "verify-apis.ts",
+    {
       "SKILL.md": "Use `Effect.catchAll` to recover.\n",
-    });
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.output).toContain("Effect.catchAll");
+    }
+  );
 
-    const result = runScript("verify-apis.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("Effect.catchAll");
-  });
-
-  it("accepts shorthand exports from installed Effect modules", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "accepts shorthand exports from installed Effect modules",
+    "verify-apis.ts",
+    {
       "SKILL.md": [
         "```ts",
         'import { Schema } from "effect"',
         "declare const error: Schema.SchemaError",
         "```",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).toBe(0);
+    }
+  );
 
-    const result = runScript("verify-apis.ts", skillRoot);
-
-    expect(result.exitCode).toBe(0);
-  });
-
-  it("accepts stable Effect 4 constructors and subpath imports", () => {
-    const skillRoot = makeSkill({
-      "SKILL.md": [
+  testScript(
+    "accepts stable Effect 4 constructors and subpath imports",
+    "verify-apis.ts",
+    {
+      "references/services.md": [
         "```ts",
         'import { Config, Schema, Schedule } from "effect"',
         'import { HttpClient } from "effect/http"',
         'Config.Redacted("API_KEY")',
-        'Schema.TaggedError',
-        'Schedule.upTo({ times: 3 })',
-        'HttpClient.filterStatusOk',
+        "Schema.TaggedError",
+        "Schedule.upTo({ times: 3 })",
+        "HttpClient.filterStatusOk",
         "```",
       ].join("\n"),
-    });
+      "scripts/validator.ts": "Effect.catchAll()",
+      "examples/ignored.test.ts": "Effect.catchAll()",
+    },
+    (result) => {
+      expect(result.exitCode).toBe(0);
+    }
+  );
 
-    expect(runScript("verify-apis.ts", skillRoot).exitCode).toBe(0);
-  });
-
-  it("rejects beta constructors and old module paths", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "rejects beta constructors and old module paths",
+    "verify-apis.ts",
+    {
       "SKILL.md": [
         "Use `Schema.TaggedErrorClass`, `Config.string`, and `Schedule.both`.",
-        'Import from `effect/unstable/http`.',
+        "Import from `effect/unstable/http`.",
       ].join("\n"),
-    });
-
-    const result = runScript("verify-apis.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    for (const stale of [
-      "TaggedErrorClass",
-      "Config.string",
-      "Schedule.both",
-      "effect/unstable/",
-    ]) {
-      expect(result.output).toContain(stale);
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      for (const stale of [
+        "TaggedErrorClass",
+        "Config.string",
+        "Schedule.both",
+        "effect/unstable/",
+      ]) {
+        expect(result.output).toContain(stale);
+      }
     }
-  });
+  );
 
-  it("checks aliased imports and subpath API members", () => {
-    const skillRoot = makeSkill({
-      "SKILL.md": [
-        "```ts",
+  testScript(
+    "checks aliased imports and subpath API members",
+    "verify-apis.ts",
+    {
+      "examples/aliased.tsx": [
         'import { Effect as Fx } from "effect"',
         'import { HttpClient } from "effect/http"',
-        'Fx.thisApiDoesNotExist()',
-        'HttpClient.thisApiDoesNotExist()',
-        "```",
+        "Fx.thisApiDoesNotExist()",
+        "HttpClient.thisApiDoesNotExist()",
       ].join("\n"),
-    });
+    },
+    (result) => {
+      expect(result.exitCode).toBe(1);
+      const file = join("examples", "aliased.tsx");
+      expect(result.output.trim()).toBe(
+        [
+          "verify-apis: 2 stale API reference(s)",
+          `${file}:3 Effect.thisApiDoesNotExist is not exported by installed Effect`,
+          `${file}:4 HttpClient.thisApiDoesNotExist is not exported by installed HttpClient`,
+        ].join("\n")
+      );
+    }
+  );
 
-    const result = runScript("verify-apis.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("Effect.thisApiDoesNotExist");
-    expect(result.output).toContain("HttpClient.thisApiDoesNotExist");
-  });
-
-  it("typechecks examples against stable Effect 4, not beta declarations", () => {
-    const skillRoot = makeSkill({
+  testScript(
+    "typechecks examples against stable Effect 4, not beta declarations",
+    "typecheck-examples.ts",
+    {
       "SKILL.md": [
         "```ts",
         'import { Config } from "effect"',
         'export const key = Config.redacted("API_KEY")',
         "```",
       ].join("\n"),
-    });
-
-    const result = runScript("typecheck-examples.ts", skillRoot);
-
-    expect(result.exitCode).not.toBe(0);
-    expect(result.output).toContain("redacted");
-  });
+    },
+    (result) => {
+      expect(result.exitCode).not.toBe(0);
+      expect(result.output).toContain("redacted");
+    }
+  );
 });
