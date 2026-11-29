@@ -1,11 +1,10 @@
 # @rc312/effect-aws-imds
 
-## Unreleased
+## 0.2.2
 
 ### Patch Changes
 
-- Scope IMDS HTTP transport responses so unread error bodies are released before retrying or returning a terminal status.
-- Fix concurrent cache-population and token-invalidation races in `AwsImdsToken` and `InstanceIdentity` by publishing pending cache entries before reading and running `invalidateWhen` checks atomically.
+- 5ba34b7: Scope IMDS HTTP transport responses so unread error bodies are released before retrying or returning a terminal status, and fix concurrent cache-population and token-invalidation races in `AwsImdsToken` and `InstanceIdentity`.
 
 ## 0.2.1
 

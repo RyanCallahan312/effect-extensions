@@ -2,18 +2,18 @@
 
 An [`effect/sql`](https://effect.website/docs/v4/api/effect/sql) `SqlClient` for Snowflake over Apache Arrow ADBC. It provides a pooled client with connection validation and retirement, lossless Arrow-to-row decoding, classified Snowflake errors with sanitized causes, server-side cancellation on fiber interruption, a Snowflake-safe migrator, and a lower-level Arrow surface.
 
-> **Unreleased API (0.4.0) / Upgrading from 0.3.x:** This documentation covers the upcoming 0.4.0 pooled `effect/sql` `SqlClient` API, which is not yet published to npm (`package.json` is still `0.3.1`). It replaces the 0.3.x single-connection `Snowflake` service and moves Arrow operations to `SnowflakeArrow`. See [Migrating from 0.3.x](#migrating-from-03x).
+> **Upgrading from 0.3.x?** In 0.4.0, the pooled `effect/sql` `SqlClient` replaces the single-connection `Snowflake` service, and Arrow operations move to `SnowflakeArrow`. See [Migrating from 0.3.x](#migrating-from-03x).
 
 **Contents:** [Install](#install) · [Quick start](#quick-start) · [Queries](#queries) · [Transactions](#transactions) · [Configuration](#configuration) · [Connection pool](#connection-pool) · [Errors](#errors) · [Type mapping](#type-mapping) · [Cancellation and shutdown](#cancellation-and-shutdown) · [Dialect](#dialect) · [Migrations](#migrations) · [Arrow surface](#arrow-surface) · [Custom drivers and tests](#custom-drivers-and-tests) · [Verification status](#verification-status) · [Migrating from 0.3.x](#migrating-from-03x) · [Runnable examples](#runnable-examples) · [Development](#development)
 
 ## Install
 
-> **Not yet published on npm:** Running `bun add @rc312/effect-snowflake` currently installs the published `0.3.x` single-connection package, which does not include this pooled `SqlClient` API. To try this checkout locally, install workspace dependencies and build from the repository root (`bun install && bun run --cwd packages/effect-snowflake build`) or run the [runnable examples](#runnable-examples).
+To try this checkout before publication, run `bun install && bun run --cwd packages/effect-snowflake build` from the repository root. See the [runnable examples](#runnable-examples).
 
-Once `0.4.0` is published, install the package and its peer dependencies (`effect` and `apache-arrow`):
+To install the 0.4.x API from npm once available:
 
 ```sh
-bun add @rc312/effect-snowflake effect@^4.1.7 apache-arrow@^21.1.0
+bun add '@rc312/effect-snowflake@^0.4.0' 'effect@^4.1.7' 'apache-arrow@^21.1.0'
 ```
 
 This is a server-only package for **Node.js 22.19 or newer**. It bundles the ADBC driver manager (`@apache-arrow/adbc-driver-manager` 0.24.x), while the Snowflake ADBC driver itself is a native shared library installed separately:

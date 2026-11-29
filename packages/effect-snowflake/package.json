@@ -1,6 +1,6 @@
 {
   "name": "@rc312/effect-snowflake",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Effect 4 effect/sql SqlClient for Snowflake over Apache Arrow ADBC, with a connection pool, lossless type mapping, and an Arrow surface.",
   "license": "MIT",
   "repository": {
