@@ -1,3 +1,4 @@
+import { getRequest } from "@tanstack/react-start/server";
 import { notFound, redirect } from "@tanstack/router-core";
 import {
   Context,
@@ -5,70 +6,98 @@ import {
   Effect,
   Layer,
   ManagedRuntime,
+  Ref,
   Schema,
 } from "effect";
 
 export const Notes = Context.Service("http-fixture/Notes");
 
-export const PublicError = Schema.Struct({
+export const publicError = Schema.Struct({
   code: Schema.Literal("MISSING"),
   message: Schema.String,
 });
 
 const entered = Deferred.makeUnsafe();
 const released = Deferred.makeUnsafe();
+export const finalizeRename = Ref.makeUnsafe(() => Effect.void);
 
-export const runtime = ManagedRuntime.make(
-  Layer.succeed(Notes, {
-    rename: (id, title) => {
-      if (id === "response") {
-        return Effect.succeed(new Response("raw", { status: 201 }));
-      }
+const notes = {
+  rename: (id, title) => {
+    if (id === "held-finalizer") {
+      const { signal } = getRequest();
 
-      if (id === "denied") {
-        return Effect.fail(new Response("denied", { status: 403 }));
-      }
+      return Effect.succeed({ id, title }).pipe(
+        Effect.ensuring(
+          Ref.get(finalizeRename).pipe(
+            Effect.flatMap((finalize) => finalize(title, signal))
+          )
+        )
+      );
+    }
 
-      if (id === "redirect") {
-        return Effect.fail(redirect({ href: "/login" }));
-      }
+    if (id === "response") {
+      return Effect.succeed(new Response("raw", { status: 201 }));
+    }
 
-      if (id === "notFound") {
-        return Effect.fail(notFound());
-      }
+    if (id === "denied") {
+      return Effect.fail(new Response("denied", { status: 403 }));
+    }
 
-      if (id === "wait-entered") {
-        return Deferred.await(entered).pipe(Effect.as("entered"));
-      }
+    if (id === "redirect") {
+      return Effect.fail(redirect({ href: "/login" }));
+    }
 
-      if (id === "wait-released") {
-        return Deferred.await(released).pipe(Effect.as("released"));
-      }
+    if (id === "notFound") {
+      return Effect.fail(notFound());
+    }
 
-      if (id === "wait") {
-        return Effect.gen(function* wait() {
-          yield* Effect.acquireRelease(Effect.void, () =>
-            Deferred.succeed(released, true)
-          );
-          yield* Deferred.succeed(entered, true);
+    if (id === "wait-entered") {
+      return Deferred.await(entered).pipe(Effect.as("entered"));
+    }
 
-          return yield* Effect.never;
-        });
-      }
+    if (id === "wait-released") {
+      return Deferred.await(released).pipe(Effect.as("released"));
+    }
 
-      if (id === "missing") {
-        return Effect.fail({
-          code: "MISSING",
-          message: "Not found",
-          privateValue: "never-send-this",
-        });
-      }
+    if (id === "wait") {
+      return Effect.gen(function* wait() {
+        yield* Effect.acquireRelease(Effect.void, () =>
+          Deferred.succeed(released, true)
+        );
+        yield* Deferred.succeed(entered, true);
 
-      if (id === "defect") {
-        return Effect.die(new Error("never-send-this"));
-      }
+        return yield* Effect.never;
+      });
+    }
 
-      return Effect.succeed({ id, title });
-    },
-  })
+    if (id === "missing") {
+      return Effect.fail({
+        code: "MISSING",
+        message: "Not found",
+        privateValue: "never-send-this",
+      });
+    }
+
+    if (id === "defect") {
+      return Effect.die(new Error("never-send-this"));
+    }
+
+    return Effect.succeed({ id, title });
+  },
+};
+
+export const runtimeEvents = [];
+
+export const { disposeEffect, runPromiseExit } = ManagedRuntime.make(
+  Layer.effect(
+    Notes,
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        runtimeEvents.push("layer acquired");
+
+        return notes;
+      }),
+      () => Effect.sync(() => runtimeEvents.push("layer released"))
+    )
+  )
 );

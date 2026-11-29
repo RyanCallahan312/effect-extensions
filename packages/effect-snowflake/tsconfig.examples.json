@@ -7,7 +7,28 @@
     "declarationMap": false,
     "outDir": ".cache/examples",
     "rootDir": ".",
-    "types": ["node"]
+    "types": ["node"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "namespaceImportPackages": ["effect", "@effect/*"],
+        "allowedUnstableApis": [
+          "@effect/platform-node/NodeRuntime",
+          "@effect/platform-node/NodeServices",
+          "effect/FileSystem",
+          "effect/crypto/SecureRandom",
+          "effect/process/ChildProcess",
+          "effect/process/ChildProcessSpawner",
+          "effect/reactivity/Reactivity",
+          "effect/sql/Migrator",
+          "effect/sql/MigratorFileSystem",
+          "effect/sql/SqlClient",
+          "effect/sql/SqlConnection",
+          "effect/sql/SqlError",
+          "effect/sql/Statement"
+        ]
+      }
+    ]
   },
   "include": ["examples", "e2e"]
 }

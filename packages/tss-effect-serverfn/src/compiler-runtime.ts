@@ -1,6 +1,6 @@
-import { Effect, Predicate, Schema } from "effect";
+import { Effect, Predicate, Ref, Schema } from "effect";
 
-import { executionKey } from "./execution.ts";
+import { executionKey, ExecutionPhase } from "./execution.ts";
 import type { ExecutionCapability } from "./execution.ts";
 
 /**
@@ -58,18 +58,18 @@ export const effectHandler =
 
     const program = Effect.gen(function* executeProgram() {
       if (context.data instanceof PendingInput) {
-        execution.beginInput();
+        const phase = yield* ExecutionPhase;
+        yield* Ref.set(phase, "input");
         // Update the native context so post-handler middleware also sees decoded data.
         context.data = yield* context.data.decode;
+        yield* Ref.set(phase, "execution");
       }
-
-      execution.beginExecution();
 
       return yield* Effect.suspend(() => handler(context));
     });
 
     // SAFETY: The configured builder checks handler and decoder services; lowering erases that shared environment at this single execution edge.
     return execution.run(
-      program as Effect.Effect<A, E | Schema.SchemaError, never>
+      program as Effect.Effect<A, E | Schema.SchemaError, ExecutionPhase>
     );
   };

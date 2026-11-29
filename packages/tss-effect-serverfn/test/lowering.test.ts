@@ -1,11 +1,24 @@
 import { fileURLToPath } from "node:url";
 
-import { Predicate } from "effect";
+import { beforeAll, describe, expect, it } from "@effect/vitest";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Latch,
+  Predicate,
+  Scope,
+} from "effect";
+import type { FileSystem } from "effect/FileSystem";
 import { createServer, normalizePath } from "vite";
-import type { ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Plugin, ViteDevServer } from "vite";
+import { vi } from "vitest";
 
+import { compilerPlugin } from "../src/internal/vite-plugin.ts";
 import { effectServerFns } from "../src/vite.ts";
+import { closeViteServer } from "./start-fixture.ts";
 
 const id = normalizePath(
   fileURLToPath(new URL("fixtures/compiler-gate/virtual.ts", import.meta.url))
@@ -13,121 +26,426 @@ const id = normalizePath(
 
 let server: ViteDevServer;
 
-beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    server: { middlewareMode: true },
-  });
-});
+const acquireServer = (plugins: Plugin[] = []) =>
+  Effect.acquireRelease(
+    Effect.tryPromise(() =>
+      createServer({
+        configFile: false,
+        plugins,
+        server: { middlewareMode: true, ws: false },
+      })
+    ),
+    closeViteServer
+  );
 
-afterAll(async () => {
-  await server.close();
-});
+beforeAll(() =>
+  acquireServer().pipe(
+    Effect.tap((vite) =>
+      Effect.sync(() => {
+        server = vite;
+      })
+    )
+  )
+);
 
 const imports =
   'import { createEffectServerFn as base } from "@rc312/tss-effect-serverfn";';
 
-const lower = (code: string) => {
-  const plugin = effectServerFns();
+const lower = (
+  code: string,
+  plugin = effectServerFns(),
+  resolve = (source: string, importer: string) =>
+    server.environments.ssr.pluginContainer.resolveId(source, importer)
+) => {
   const { transform } = plugin;
 
   if (!Predicate.isFunction(transform)) {
-    throw new TypeError("Expected a transform hook");
+    return Effect.die(new TypeError("Expected a transform hook"));
   }
 
   // SAFETY: This transform uses only resolve from Vite's context; full builds exercise Vite itself.
-  const context = {
-    resolve: (source: string, importer: string) =>
-      server.environments.ssr.pluginContainer.resolveId(source, importer),
-  } as ThisParameterType<typeof transform>;
+  const context = { resolve } as ThisParameterType<typeof transform>;
 
-  return transform.call(context, code, id);
+  return Effect.tryPromise(() =>
+    Promise.resolve(transform.call(context, code, id))
+  ).pipe(Effect.mapError((failure) => failure.cause));
 };
 
 describe("binding-aware lowering", () => {
-  it("keeps schema evaluation outside the handler and produces source maps", async () => {
-    const output = await lower(
-      `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`
-    );
+  it.effect(
+    "awaits Vite shutdown and preserves a rejected close hook as the sole defect",
+    () =>
+      Effect.gen(function* rejectedClose() {
+        const runClose = Effect.runPromiseWith(yield* Effect.context<never>());
+        const entered = yield* Latch.make();
+        const release = yield* Latch.make();
+        const rejection = new Error("Vite close hook failed");
+        const scope = yield* Scope.fork(yield* Scope.Scope);
 
-    if (
-      !output ||
-      Predicate.isString(output) ||
-      !Predicate.isString(output.code)
-    ) {
-      throw new Error("Missing generated code");
-    }
+        yield* Scope.provide(
+          acquireServer([
+            {
+              closeServer: () =>
+                runClose(
+                  entered.open.pipe(
+                    Effect.andThen(release.await),
+                    Effect.andThen(Effect.fail(rejection))
+                  )
+                ),
+              name: "reject-close",
+            },
+          ]),
+          scope
+        );
 
-    expect(output.code).toContain("prepareInput(makeSchema())");
-    expect(output.code).toContain("effectHandler(() => program)");
-    expect(output.map).toMatchObject({ sources: [id] });
-    expect(await lower(output.code)).toBeUndefined();
-  });
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
-  it("respects shadowed bindings and leaves ordinary handlers alone", async () => {
-    const code = `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`;
-    expect(await lower(code)).toBeUndefined();
-  });
+        const beforeRelease = yield* Effect.raceFirst(
+          entered.await,
+          Fiber.await(closing)
+        ).pipe(
+          Effect.map(() => closing.pollUnsafe()),
+          Effect.ensuring(release.open)
+        );
 
-  it("recognizes namespace imports and transparent configured factory re-exports", async () => {
-    const namespace = await lower(
-      'import * as Adapter from "@rc312/tss-effect-serverfn"; export const call = Adapter.createEffectServerFn().handler(() => program);'
-    );
+        const exit = yield* Fiber.await(closing);
+        expect(beforeRelease).toBeUndefined();
+        const reasons = Exit.isFailure(exit) ? exit.cause.reasons : [];
+        expect(reasons).toHaveLength(1);
+        expect(reasons.find(Cause.isDieReason)?.defect).toBe(rejection);
+      })
+  );
 
-    expect(namespace).toMatchObject({
-      code: expect.stringContaining("effectHandler"),
-    });
+  it.effect(
+    "keeps schema evaluation outside the handler and produces source maps",
+    () =>
+      Effect.gen(function* sourceMaps() {
+        const output = yield* lower(
+          `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`
+        );
 
-    const reexport = await lower(
-      'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);'
-    );
+        if (
+          !output ||
+          Predicate.isString(output) ||
+          !Predicate.isString(output.code)
+        ) {
+          return yield* Effect.die(new Error("Missing generated code"));
+        }
 
-    expect(reexport).toMatchObject({
-      code: expect.stringContaining("effectHandler"),
-    });
-  });
+        expect(output.code).toContain("prepareInput(makeSchema())");
+        expect(output.code).toContain("effectHandler(() => program)");
+        expect(output.map).toMatchObject({ sources: [id] });
+        expect(yield* lower(output.code)).toBeUndefined();
+      })
+  );
 
-  it.each([
+  it.effect(
+    "respects shadowed bindings and leaves ordinary handlers alone",
+    () =>
+      Effect.gen(function* shadowedBindings() {
+        const code = `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`;
+        expect(yield* lower(code)).toBeUndefined();
+      })
+  );
+
+  it.effect(
+    "recognizes namespace imports and transparent configured factory re-exports",
+    () =>
+      Effect.gen(function* configuredFactories() {
+        const namespace = yield* lower(
+          'import * as Adapter from "@rc312/tss-effect-serverfn"; export const call = Adapter.createEffectServerFn().handler(() => program);'
+        );
+
+        expect(namespace).toMatchObject({
+          code: expect.stringContaining("effectHandler"),
+        });
+
+        const reexport = yield* lower(
+          'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);'
+        );
+
+        expect(reexport).toMatchObject({
+          code: expect.stringContaining("effectHandler"),
+        });
+      })
+  );
+
+  it.effect.each([
     'base()["handler"](() => program)',
     "base().unknown().handler(() => program)",
     "wrapper().handler(() => program)",
-  ])("rejects unsupported composition %s", async (expression) => {
-    await expect(
-      lower(
-        `${imports}\nconst wrapper = () => base(); export const call = ${expression};`
-      )
-    ).rejects.toThrow(/unsupported|not supported/iu);
-  });
-
-  it("follows explicit re-exports before export stars", async () => {
-    expect(
-      await lower(
-        'import { configured } from "./exports.js"; export const call = configured().handler(() => program);'
-      )
-    ).toMatchObject({ code: expect.stringContaining("effectHandler") });
-    expect(
-      await lower(
-        'import { createEffectServerFn } from "./exports.js"; export const call = createEffectServerFn().handler(() => program);'
-      )
-    ).toBeUndefined();
-  });
-
-  it.each(["base as Factory", "base satisfies Factory", "base!"])(
-    "traces TypeScript aliases: %s",
-    async (expression) => {
-      expect(
-        await lower(
-          `${imports}\nconst configured = (${expression}); export const call = configured().handler(() => program);`
+  ])("rejects unsupported composition %s", (expression) =>
+    Effect.gen(function* unsupported() {
+      const failure = yield* Effect.flip(
+        lower(
+          `${imports}\nconst wrapper = () => base(); export const call = ${expression};`
         )
-      ).toMatchObject({ code: expect.stringContaining("effectHandler") });
-    }
+      );
+
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).toMatchObject({
+        message: expect.stringMatching(/unsupported|not supported/iu),
+      });
+    })
   );
 
-  it("rejects reassigned factories", async () => {
-    await expect(
-      lower(
-        `${imports}\nlet configured = base(); configured = other; export const call = configured.handler(() => program);`
-      )
-    ).rejects.toThrow("Mutable Effect factory");
-  });
+  it.effect("follows explicit re-exports before export stars", () =>
+    Effect.gen(function* explicitReexports() {
+      expect(
+        yield* lower(
+          'import { configured } from "./exports.js"; export const call = configured().handler(() => program);'
+        )
+      ).toMatchObject({ code: expect.stringContaining("effectHandler") });
+      expect(
+        yield* lower(
+          'import { createEffectServerFn } from "./exports.js"; export const call = createEffectServerFn().handler(() => program);'
+        )
+      ).toBeUndefined();
+    })
+  );
+
+  it.effect("skips a cyclic export star while tracing a sibling export", () =>
+    Effect.gen(function* cyclicExports() {
+      const plugin = compilerPlugin((path) =>
+        Effect.succeed(
+          Buffer.from(
+            path.endsWith("/entry.js")
+              ? 'export * from "./entry.js"; export * from "./factory.js";'
+              : `${imports}\nexport const factory = base;`
+          )
+        )
+      );
+
+      const output = yield* lower(
+        'import { factory } from "./entry.js"; factory().handler(() => program);',
+        plugin,
+        (source) => Promise.resolve({ id: `${id}/${source}` })
+      );
+
+      expect(output).toMatchObject({
+        code: expect.stringContaining("effectHandler"),
+      });
+    })
+  );
+
+  it.effect("bounds overlapping reads while lowering wide re-exports", () =>
+    Effect.gen(function* wideReexports() {
+      const leaves = Array.from({ length: 12 }, (_, i) => `leaf-${i}.js`);
+
+      const barrel = leaves
+        .map((leaf) => `export * from "./${leaf}";`)
+        .join("\n");
+
+      const candidates = Array.from({ length: 6 }, (_, i) => i);
+
+      const entry = (prefix: string) =>
+        candidates
+          .map(
+            (i) => `
+          import { factory as f${i}, ordinary as o${i} } from "./${prefix}-${i}.barrel.js";
+          f${i}().handler(() => ${i}); o${i}().handler(() => ${i});
+        `
+          )
+          .join("\n");
+
+      const firstWave = yield* Latch.make();
+      let active = 0;
+      let peak = 0;
+
+      const plugin = compilerPlugin(
+        Effect.fnUntraced(function* read(path: string) {
+          active += 1;
+          peak = Math.max(peak, active);
+
+          if (active === 4) {
+            yield* firstWave.open;
+          }
+
+          yield* firstWave.await;
+          yield* Effect.yieldNow;
+          active -= 1;
+
+          if (path.endsWith(".barrel.js")) {
+            return Buffer.from(barrel);
+          }
+
+          if (path.endsWith("/leaf-0.js")) {
+            return Buffer.from("export const ordinary = () => other;");
+          }
+
+          if (path.endsWith("/leaf-11.js")) {
+            return Buffer.from(`${imports}\nexport const factory = base;`);
+          }
+
+          return Buffer.from("export {};");
+        })
+      );
+
+      const transform = (prefix: string) =>
+        lower(entry(prefix), plugin, (source, importer) =>
+          Promise.resolve({ id: `${importer}/${source}` })
+        );
+
+      const outputs = yield* Effect.all(
+        [transform("first"), transform("second")],
+        { concurrency: 2 }
+      );
+
+      expect(peak).toBe(4);
+
+      for (const output of outputs) {
+        for (const i of candidates) {
+          expect(output).toMatchObject({
+            code: expect.stringContaining(
+              `f${i}().handler(_effectHandler(() => ${i}))`
+            ),
+          });
+          expect(output).toMatchObject({
+            code: expect.stringContaining(`o${i}().handler(() => ${i})`),
+          });
+        }
+      }
+    })
+  );
+
+  it.effect.each(["base as Factory", "base satisfies Factory", "base!"])(
+    "traces TypeScript aliases: %s",
+    (expression) =>
+      Effect.gen(function* factoryAlias() {
+        expect(
+          yield* lower(
+            `${imports}\nconst configured = (${expression}); export const call = configured().handler(() => program);`
+          )
+        ).toMatchObject({ code: expect.stringContaining("effectHandler") });
+      })
+  );
+
+  it.effect("rejects reassigned factories", () =>
+    Effect.gen(function* reassignedFactory() {
+      const failure = yield* Effect.flip(
+        lower(
+          `${imports}\nlet configured = base(); configured = other; export const call = configured.handler(() => program);`
+        )
+      );
+
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).toMatchObject({
+        message: expect.stringContaining("Mutable Effect factory"),
+      });
+    })
+  );
+
+  it.effect("returns the original Vite resolver rejection", () =>
+    Effect.gen(function* resolverRejection() {
+      const error = new Error("Vite resolution failed");
+
+      expect(
+        yield* Effect.flip(
+          lower(
+            'import { factory } from "./local.js"; factory().handler(() => program);',
+            effectServerFns(),
+            () => Promise.reject(error)
+          )
+        )
+      ).toBe(error);
+    })
+  );
+
+  it.effect("preserves the Babel parse error and source location", () =>
+    Effect.gen(function* parseFailure() {
+      expect(yield* Effect.flip(lower("const handler = ;"))).toMatchObject({
+        code: "BABEL_PARSE_ERROR",
+        loc: { column: 16, line: 1 },
+      });
+    })
+  );
+
+  it.effect("returns Node's ENOENT when a resolved module is missing", () =>
+    Effect.gen(function* missingFile() {
+      const path = `${id}.missing.ts`;
+
+      const failure = yield* Effect.flip(
+        lower(
+          'import { factory } from "./missing.js"; factory().handler(() => program);',
+          effectServerFns(),
+          () => Promise.resolve({ id: path })
+        )
+      );
+
+      expect(failure).toMatchObject({ code: "ENOENT", path, syscall: "open" });
+    })
+  );
+
+  it.effect.each(["at read dispatch", "while the read is suspended"])(
+    "retains the updated module when watchChange fires %s",
+    (timing) =>
+      Effect.gen(function* invalidateDuringRead() {
+        const moduleId = `${id}.watch-factory.ts`;
+
+        const code = `import { factory } from "./watch-factory.js";
+      factory().handler(() => first);`;
+
+        const parallel = `${code}\nfactory().handler(() => second);`;
+        const resolve = () => Promise.resolve({ id: moduleId });
+        const started = yield* Deferred.make<true>();
+        const pending = yield* Latch.make();
+
+        const load = vi
+          .fn<FileSystem["readFile"]>()
+          .mockReturnValueOnce(
+            Effect.gen(function* read() {
+              yield* Deferred.succeed(started, true);
+              yield* pending.await;
+
+              return Buffer.from("export const factory = () => ordinary;");
+            })
+          )
+          .mockReturnValue(
+            Effect.succeed(
+              Buffer.from(`${imports}\nexport const factory = base;`)
+            )
+          );
+
+        const plugin = compilerPlugin(load);
+        const { watchChange } = plugin;
+
+        if (!Predicate.isFunction(watchChange)) {
+          return yield* Effect.die(
+            new TypeError("Expected a watchChange hook")
+          );
+        }
+
+        const transform = (input: string) => lower(input, plugin, resolve);
+
+        const original = yield* Effect.forkScoped(transform(code));
+
+        // SAFETY: The hook only invalidates the cache; it does not use its Vite context.
+        const context = {} as ThisParameterType<typeof watchChange>;
+
+        yield* Effect.gen(function* invalidate() {
+          yield* Deferred.await(started);
+
+          if (timing === "while the read is suspended") {
+            yield* Effect.yieldNow;
+          }
+
+          yield* Effect.tryPromise(() =>
+            Promise.resolve(
+              watchChange.call(context, moduleId, { event: "update" })
+            )
+          );
+          expect(yield* transform(parallel)).toMatchObject({
+            code: expect.stringContaining("effectHandler(() => second)"),
+          });
+          expect(original.pollUnsafe()).toBeUndefined();
+          expect(load.mock.calls).toEqual([[moduleId], [moduleId]]);
+        }).pipe(Effect.ensuring(pending.open));
+
+        expect(yield* Fiber.join(original)).toBeUndefined();
+        expect(yield* transform(code)).toMatchObject({
+          code: expect.stringContaining("effectHandler(() => first)"),
+        });
+        expect(load.mock.calls).toEqual([[moduleId], [moduleId]]);
+      })
+  );
 });

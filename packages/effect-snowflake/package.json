@@ -1,7 +1,7 @@
 {
   "name": "@rc312/effect-snowflake",
-  "version": "0.3.1",
-  "description": "Scoped Effect 4 Snowflake client with Apache Arrow ADBC queries, streams, and transactions.",
+  "version": "0.4.0",
+  "description": "Effect 4 effect/sql SqlClient for Snowflake over Apache Arrow ADBC, with a connection pool, lossless type mapping, and an Arrow surface.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -20,6 +20,11 @@
   "exports": {
     ".": "./dist/index.js",
     "./package.json": "./package.json",
+    "./AdbcDriver": "./dist/adbc-driver.js",
+    "./SnowflakeArrow": "./dist/snowflake-arrow.js",
+    "./SnowflakeClient": "./dist/snowflake-client.js",
+    "./SnowflakeMigrator": "./dist/snowflake-migrator.js",
+    "./SnowflakeTypes": "./dist/snowflake-types.js",
     "./adbc-driver": "./dist/adbc-driver.js"
   },
   "publishConfig": {
@@ -29,7 +34,8 @@
   "scripts": {
     "build": "tsc -b tsconfig.json",
     "dev": "tsc -b tsconfig.json --watch",
-    "typecheck": "bun run build && tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.examples.json --noEmit",
+    "typecheck": "bun run build && tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.examples.json --noEmit && bun run typecheck:readme",
+    "typecheck:readme": "node scripts/readme-snippets.mjs && tsc -p tsconfig.readme.json",
     "test": "bun run build && vitest run && bun run test:cli",
     "prepack": "bun run build",
     "test:coverage": "bun run build && vitest run --coverage",
@@ -37,15 +43,18 @@
     "example:query": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/query.js",
     "example:stream": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/stream.js",
     "example:transaction": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/transaction.js",
+    "example:arrow": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/arrow.js",
     "example:check": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/check.js",
-    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env --test .cache/examples/e2e/*.test.js",
+    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env.e2e .cache/examples/e2e/run.js",
     "test:cli": "bun run build:examples && node --test test/*.test.mjs",
-    "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js"
+    "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js",
+    "example:migrator": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/migrator.js"
   },
   "dependencies": {
     "@apache-arrow/adbc-driver-manager": "~0.24.0"
   },
   "devDependencies": {
+    "@effect/platform-node": "4.1.7",
     "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.5",
     "@vitest/coverage-v8": "5.0.4",

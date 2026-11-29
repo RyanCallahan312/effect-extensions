@@ -1,8 +1,14 @@
-import { createFileRoute, useHydrated } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  isRedirect,
+  useHydrated,
+  useRouter,
+} from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { Effect, Schema } from "effect";
 import { useEffect, useRef, useState } from "react";
 
+import { useComponentRunner } from "../../../use-component-runner.ts";
 import { browserPath, environment } from "../environment.ts";
 import {
   getDoGreeting,
@@ -65,10 +71,12 @@ type Attempt = { input: GreetingInput; style: typeof Style.Type } & (
 export const Route = createFileRoute("/")({
   component: () => {
     const hydrated = useHydrated();
+    const run = useComponentRunner();
     const initial = Route.useLoaderData();
     const [style, setStyle] = useState<typeof Style.Type>("gen");
     const greet = useServerFn(greetings[style]);
-    const goToAbout = useServerFn(visitAbout);
+    const router = useRouter();
+    const [redirectFailed, setRedirectFailed] = useState(false);
     const [name, setName] = useState("Ada");
     const [count, setCount] = useState("2");
     const [result, setResult] = useState(initial);
@@ -83,31 +91,55 @@ export const Route = createFileRoute("/")({
       }
     }, [attempt]);
 
-    const runGreeting = async (input: GreetingInput) => {
+    // useServerFn would navigate inside its Promise, outside the component's fiber.
+    const goToAbout = () =>
+      run(
+        Effect.tryPromise((signal) => visitAbout({ signal })).pipe(
+          Effect.catchTag("UnknownError", ({ cause }) =>
+            isRedirect(cause)
+              ? Effect.tryPromise(() =>
+                  router.navigate(router.resolveRedirect(cause).options)
+                )
+              : Effect.fail(cause)
+          ),
+          Effect.match({
+            onFailure: () => setRedirectFailed(true),
+            onSuccess: () => setRedirectFailed(false),
+          })
+        )
+      );
+
+    const runGreeting = (input: GreetingInput) => {
       setAttempt({ input, state: "pending", style });
 
-      try {
-        const value = await greet({ data: input });
-        setResult(value);
-        setAttempt({
-          input,
-          payload: JSON.stringify(value, null, 2),
-          state: "success",
-          style,
-        });
-      } catch (error) {
-        const failure = Schema.is(Failure)(error)
-          ? { ...error, message: error.message }
-          : { message: String(error) };
+      return run(
+        Effect.tryPromise((signal) => greet({ data: input, signal })).pipe(
+          Effect.match({
+            onFailure: ({ cause }) => {
+              const failure = Schema.is(Failure)(cause)
+                ? { ...cause, message: cause.message }
+                : { message: String(cause) };
 
-        setAttempt({
-          input,
-          message: failure.message,
-          payload: JSON.stringify(failure, null, 2),
-          state: "failure",
-          style,
-        });
-      }
+              setAttempt({
+                input,
+                message: failure.message,
+                payload: JSON.stringify(failure, null, 2),
+                state: "failure",
+                style,
+              });
+            },
+            onSuccess: (value) => {
+              setResult(value);
+              setAttempt({
+                input,
+                payload: JSON.stringify(value, null, 2),
+                state: "success",
+                style,
+              });
+            },
+          })
+        )
+      );
     };
 
     return (
@@ -160,9 +192,10 @@ export const Route = createFileRoute("/")({
               same shape.
             </p>
             <form
-              onSubmit={async (event) => {
+              onSubmit={(event) => {
                 event.preventDefault();
-                await runGreeting({ count, name });
+
+                return runGreeting({ count, name });
               }}
             >
               <fieldset disabled={!hydrated || pending}>
@@ -301,30 +334,31 @@ export const Route = createFileRoute("/")({
             <button
               type="button"
               disabled={!hydrated}
-              onClick={async () => {
-                const value = await Effect.runPromise(
+              onClick={() =>
+                run(
                   Effect.gen(function* checkBrowser() {
-                    return `${yield* environment()} ${yield* browserPath()}`;
+                    setBrowser(
+                      `${yield* environment()} ${yield* browserPath()}`
+                    );
                   })
-                );
-
-                setBrowser(value);
-              }}
+                )
+              }
             >
               Check browser utilities
             </button>
-            <button
-              type="button"
-              disabled={!hydrated}
-              onClick={() => goToAbout()}
-            >
+            <button type="button" disabled={!hydrated} onClick={goToAbout}>
               Server redirect
             </button>
           </div>
+          {redirectFailed && <p role="alert">Could not open the About page.</p>}
           <output aria-label="Browser utilities">{browser}</output>
         </section>
       </>
     );
   },
-  loader: () => getGreeting({ data: { count: "1", name: "SSR" } }),
+  loader: ({ abortController }) =>
+    getGreeting({
+      data: { count: "1", name: "SSR" },
+      signal: abortController.signal,
+    }),
 });

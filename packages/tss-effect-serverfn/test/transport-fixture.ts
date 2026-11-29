@@ -33,27 +33,10 @@ const startContext = () => ({
   startOptions: {},
 });
 
-const withServerFunctionBase = <A>(run: () => A): A => {
-  const previous = process.env.TSS_SERVER_FN_BASE;
-  process.env.TSS_SERVER_FN_BASE = "/_server/";
-
-  try {
-    return run();
-  } finally {
-    if (previous === undefined) {
-      delete process.env.TSS_SERVER_FN_BASE;
-    } else {
-      process.env.TSS_SERVER_FN_BASE = previous;
-    }
-  }
-};
-
-const clientRpc = (id: string) =>
-  withServerFunctionBase(() => createClientRpc(id));
-
 /**
  * Invokes the real Start client RPC helper while supplying only the network
- * boundary. Responses come from Start's generated HTTP handler.
+ * boundary. The supplied fetch routes to the real endpoint discovered via SSR,
+ * so the RPC helper's synthetic URL is used only for its query string.
  */
 export const invokeClientRpc = (
   id: string,
@@ -62,7 +45,7 @@ export const invokeClientRpc = (
   method: "GET" | "POST" = "POST"
 ): Promise<TransportResult> =>
   runWithStartContext(startContext(), () =>
-    clientRpc(id)({ data, fetch, method })
+    createClientRpc(id)({ data, fetch, method })
   );
 
 type CompiledClientHandler = (
@@ -90,7 +73,10 @@ export const invokeTransformedClientServerFn = (
   const compiledHandler = builder.handler as typeof builder.handler &
     CompiledClientHandler;
 
-  const serverFn = compiledHandler(clientRpc(id), ({ data: input }) => input);
+  const serverFn = compiledHandler(
+    createClientRpc(id),
+    ({ data: input }) => input
+  );
 
   return runWithStartContext(startContext(), () => serverFn({ data, fetch }));
 };

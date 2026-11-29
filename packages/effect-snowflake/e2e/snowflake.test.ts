@@ -1,95 +1,80 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe } from "node:test";
 
-import { make } from "@rc312/effect-snowflake";
-import type { SnowflakeClient } from "@rc312/effect-snowflake";
-import { Effect } from "effect";
+import { Effect, Exit, Layer, Scope } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
-import { optionsFromEnv } from "../examples/options.ts";
 import {
+  arrowExample,
   queryExample,
   streamExample,
   transactionExample,
 } from "../examples/scenarios.ts";
+import { liveLayer, liveTest } from "./live.ts";
 
-const live = <A, E>(use: (client: SnowflakeClient) => Effect.Effect<A, E>) =>
-  Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* connectAndRun() {
-        const options = yield* optionsFromEnv();
+// Each case builds its own client (and pool) from the environment, exactly as
+// the runnable examples do.
+const layer = liveLayer();
 
-        return yield* use(yield* make(options));
-      })
-    )
+describe("live: runnable examples", { concurrency: false }, () => {
+  liveTest("binds a precision-sensitive int64, text, boolean, and null", () =>
+    Effect.gen(function* checkQueryExample() {
+      assert.deepEqual(yield* queryExample().pipe(Effect.provide(layer)), {
+        enabled: true,
+        id: "9007199254740993",
+        label: "hello ? -- Snowflake",
+        optional: null,
+      });
+    })
   );
 
-// Opt in at the test-process boundary. Ordinary unit tests never contact Snowflake.
-describe(
-  "Snowflake ADBC live examples",
-  { concurrency: false, skip: process.env.SNOWFLAKE_E2E !== "1" },
-  () => {
-    it(
-      "binds a precision-sensitive int64, text, boolean, and typed null",
-      { timeout: 120_000 },
-      async () => {
-        assert.deepEqual(await live(queryExample), {
-          enabled: true,
-          id: "9007199254740993",
-          label: "hello ? -- Snowflake",
-          optional: null,
+  liveTest(
+    "drains a row stream and reuses the pool after early termination",
+    () =>
+      Effect.gen(function* checkStreamExample() {
+        assert.deepEqual(yield* streamExample().pipe(Effect.provide(layer)), {
+          firstRows: 10,
+          status: "ok",
+          totalRows: 1000,
         });
-      }
-    );
+      })
+  );
 
-    it(
-      "drains batches and reuses a connection after early termination",
-      { timeout: 120_000 },
-      async () => {
-        const result = await live(streamExample);
-        assert.equal(result.totalRows, 1000);
-        assert.ok(
-          result.firstBatchRows > 0 && result.firstBatchRows <= 100_000
-        );
-        assert.equal(result.status, "ok");
-      }
-    );
-
-    it(
-      "commits one insert, rolls another back, and cleans up its temporary table",
-      { timeout: 120_000 },
-      async () => {
-        assert.deepEqual(await live(transactionExample), [{ id: "1" }]);
-      }
-    );
-
-    it(
-      "retains schema when a native query returns no rows",
-      { timeout: 120_000 },
-      async () => {
-        const table = await live((client) =>
-          client.query('select 1::varchar as "id" where false')
-        );
-
-        assert.equal(table.numRows, 0);
+  liveTest(
+    "commits a multi-row insert, fails a nested transaction, rolls back another, and drops its table",
+    () =>
+      Effect.gen(function* checkTransactionExample() {
         assert.deepEqual(
-          table.schema.fields.map((field) => field.name),
-          ["id"]
+          yield* transactionExample().pipe(Effect.provide(layer)),
+          {
+            ids: [{ id: "1" }, { id: "2" }],
+            nested: "transaction.nested",
+          }
         );
-      }
-    );
+      })
+  );
 
-    it(
-      "rejects a retained client after the owning scope closes",
-      { timeout: 120_000 },
-      async () => {
-        const client = await live((db) => Effect.succeed(db));
+  liveTest(
+    "binds Arrow parameters and retains schema for an empty Arrow result",
+    () =>
+      Effect.gen(function* checkArrowExample() {
+        assert.deepEqual(yield* arrowExample().pipe(Effect.provide(layer)), {
+          emptyColumns: ["id"],
+          emptyRows: 0,
+          id: "9007199254740993",
+        });
+      })
+  );
 
-        const error = await Effect.runPromise(
-          client.query("select 1").pipe(Effect.flip)
-        );
+  liveTest("rejects a retained client after the owning scope closes", () =>
+    Effect.gen(function* retainClient() {
+      const scope = yield* Scope.fork(yield* Scope.Scope);
+      const context = yield* Layer.buildWithScope(layer, scope);
+      const sql = yield* Effect.provide(SqlClient.SqlClient, context);
+      yield* Scope.close(scope, Exit.void);
 
-        assert.equal(error.operation, "closed");
-      }
-    );
-  }
-);
+      const error = yield* Effect.flip(sql`select 1`);
+      assert.equal(error.reason.operation, "closed");
+    })
+  );
+});

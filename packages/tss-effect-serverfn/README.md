@@ -1,40 +1,46 @@
 # @rc312/tss-effect-serverfn
 
-Write TanStack Start server functions with **Effect Schemas and Effect handlers**. Call them with Start's normal Promise API.
+Write TanStack React Start server functions with **Effect Schemas and Effect handlers**, while keeping Start's standard Promise API on the client.
+
+## Requirements
+
+- **Node.js** `>=22.19.0`
+- **Peer dependencies**: `@tanstack/react-start@^1.169.2`, `@tanstack/router-core@^1.171.37`, `effect@^4.1.7`, and optionally `vite@^8.3.4` (see [`package.json`](package.json))
 
 ## Quick start
 
-In an existing **TanStack React Start** app using **Effect 4**:
+In an existing TanStack React Start app on Effect 4, install the package (when developing inside this monorepo, example apps consume it via `workspace:*`; changes on the current branch may not yet be published to npm):
 
 ```sh
-bun add @rc312/tss-effect-serverfn 'effect@^4.1.2'
+bun add @rc312/tss-effect-serverfn 'effect@^4.1.7'
 ```
 
 ### 1. Register the Vite plugin
 
-Add `effectServerFns()` **before** `tanstackStart()` in your existing config. Keep your other plugins and your usual Vite dev/build commands.
+Place `effectServerFns()` **before** `tanstackStart()` in `vite.config.ts`, keeping your React and other plugins as usual. Restart the dev server after changing Vite config.
 
 ```ts
-import { effectServerFns } from "@rc312/tss-effect-serverfn/vite";
 // vite.config.ts
+import { effectServerFns } from "@rc312/tss-effect-serverfn/vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [effectServerFns(), tanstackStart()],
+  plugins: [effectServerFns(), tanstackStart(), react()],
 });
 ```
 
-### 2. Configure a shared factory
+### 2. Create a shared factory
 
-Create this file once. `createEffectMiddleware` runs your Effects and catches failures. This starter needs no application services and returns a safe fallback for unexpected failures.
+Define one configured factory for your app. `createEffectMiddleware` supplies the Effect runner, manages per-request `Scope` and cancellation, and enforces safe failure boundaries.
 
 ```ts
+// src/effect-server-fn.ts
 import {
   createEffectMiddleware,
   createEffectServerFn as base,
 } from "@rc312/tss-effect-serverfn";
-// src/effect-server-fn.ts
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { Effect } from "effect";
 
@@ -48,11 +54,11 @@ export const createEffectServerFn = base().middleware([
 ]);
 ```
 
-Already have a `ManagedRuntime`? Use its `runPromiseExit` here; see [application services](docs/usage.md#application-services).
+Using a `ManagedRuntime` for application services? Export `runPromiseExit` (and optional `publicError` / `reportFailure`) from a server module and load it inside `resolve`; see [application services](docs/usage.md#application-services).
 
-### 3. Write a server function
+### 3. Define a server function
 
-Import the **configured factory from your app**, pass the Schema directly, and return an Effect.
+Import **your app's configured factory**, pass an Effect `Schema` directly to `.validator(...)`, and return an `Effect` from `.handler(...)`:
 
 ```ts
 // src/greeting.functions.ts
@@ -72,7 +78,7 @@ export const getGreeting = createEffectServerFn({ method: "GET" })
 
 ### 4. Call it
 
-Call the function from a loader, component event handler, or another server function:
+Call the endpoint from route loaders, components, or other server functions with Start's normal Promise API:
 
 ```ts
 import { getGreeting } from "./greeting.functions";
@@ -81,47 +87,64 @@ const greeting = await getGreeting({ data: { name: "Ada" } });
 // { message: "Hello, Ada!" }
 ```
 
-That's the setup. The plugin handles compilation; the middleware handles execution, request cancellation, cleanup, and safe failures.
+In a route loader, forward TanStack Router's `abortController.signal` so superseding navigation cancels in-flight Effect work:
 
-## Everyday usage
+```ts
+loader: ({ abortController }) =>
+  getGreeting({ data: { name: "Ada" }, signal: abortController.signal }),
+```
 
-| You want to… | Use |
+## Exported entry points
+
+| Entry point | Exports | Purpose |
+| --- | --- | --- |
+| `@rc312/tss-effect-serverfn` | `createEffectServerFn`, `createEffectMiddleware`, and types (`CreateEffectServerFn`, `EffectServerFnBuilder`, `EffectConfiguration`, `EffectMiddlewareOptions`, `FailureReport`) | Configure a shared factory and define Effect server functions |
+| `@rc312/tss-effect-serverfn/vite` | `effectServerFns` | Vite pre-transform plugin that adapts Effect Schemas and handlers before `tanstackStart()` extracts RPCs |
+| `@rc312/tss-effect-serverfn/server` | `getServerFnFailureCause`, `getServerFnFailureDisposition`, `acceptServerFnErrorEvent` | Server-only provenance hooks for outer framework error reporting ([details](docs/usage.md#reporting-and-observability)) |
+| `@rc312/tss-effect-serverfn/compiler-runtime` | Internal generated-code bridge | Used by compiled output; do not import directly |
+
+## Everyday patterns
+
+| Need | Approach |
 | --- | --- |
-| Accept and transform input | `.validator(schema)`; callers pass `Encoded`, handlers receive `Type` |
-| Use application services | Supply `runtime.runPromiseExit` in the shared factory |
-| Add authentication/context | Native `.middleware([authMiddleware])`; read `context` in the handler |
-| Acquire request resources | `Effect.acquireRelease` or `Effect.forkScoped`; Scope is provided |
-| Return an approved business error | Native Schema error + a `publicError` schema in `resolve` |
-| Add logs or traces | Native Effect annotations, `Effect.fn`, and `Effect.withSpan` |
-| Handle router redirects/not-found in components | TanStack's `useServerFn` |
+| Validate and transform input | `.validator(schema)` — callers pass `Encoded`, handlers receive decoded `Type` |
+| Inject application services | Return a shared `ManagedRuntime`'s `runPromiseExit` from `resolve` ([usage](docs/usage.md#application-services)) |
+| Add auth or request context | Chain Start's native `.middleware([...])` and read `context` in `.handler` ([usage](docs/usage.md#middleware-and-request-services)) |
+| Acquire per-request resources | `Effect.acquireRelease` or `Effect.forkScoped` — `Scope.Scope` and `HttpServerRequest` are provided per request |
+| Expose selected business errors | Return a `publicError` Schema from `resolve` ([usage](docs/usage.md#public-errors)) |
+| Compose handlers | `Effect.gen`, `pipe`, `flow`, `Effect.fn`, `Effect.Do`, `Effect.catchTag` ([composition](docs/composition.md)) |
+| Handle redirects and not-found | Return `Effect.fail(redirect(...))` or `Effect.fail(notFound())`; handle with `useServerFn` or inside a scoped fiber when unmount must cancel navigation |
 
-Invalid schema input rejects with `{ code: "INVALID_INPUT", message: "Invalid input" }` and HTTP 400. Other unapproved failures reject with your `fallbackFailure`. Detailed Causes stay on the server.
+### Failure & cancellation boundaries
 
-**Common setup mistakes:**
+- **Invalid input**: endpoint Schema failures reject with `{ code: "INVALID_INPUT", message: "Invalid input" }` and HTTP 400 before the handler runs.
+- **Unapproved failures & defects**: unapproved business errors, defects, mixed `Cause`s, and cleanup defects reject with `fallbackFailure`. Full `Cause`s stay server-local.
+- **Cancellation & cleanup**: request aborts interrupt Effect work and await request-`Scope` finalizers before the handler Promise settles. See [execution and cancellation](docs/usage.md#execution-and-cancellation) for resolver signals, middleware revocation, and `Effect.ensuring` vs. `Scope` finalizers.
 
-- Place `effectServerFns()` before `tanstackStart()`, then restart the dev server after changing Vite config.
-- Import your configured factory in endpoints. The package's bare factory needs `createEffectMiddleware`, configured locally as above or through Start's global function middleware.
-- Export configured builders directly, as in step 2. Keep factory calls and method names static so the compiler can find them.
-- Keep runtime initialization and private configuration inside the `createServerOnlyFn` resolver.
+### Common setup pitfalls
+
+- Register `effectServerFns()` **before** `tanstackStart()` in `vite.config.ts`.
+- Import your configured factory in endpoints (or install `createEffectMiddleware` via Start's global function middleware). The bare package factory cannot execute without it.
+- Export configured builders directly and keep factory calls and method chains static so the compiler plugin can rewrite them ([compiler support](docs/usage.md#compiler-support)).
+- Keep runtime construction and private server imports inside `createServerOnlyFn`.
 
 ## Other Start function utilities
 
-Use Start's native helpers directly from `@tanstack/react-start`:
+Import Start's environment helpers directly from `@tanstack/react-start` — their generic signatures preserve whatever your callback returns (plain values, Promises, or `Effect`s):
 
-| Utility | Effect support |
+| Utility | Behavior when returning an `Effect` |
 | --- | --- |
-| `createServerFn` | Use `createEffectServerFn` for raw Schemas and automatically executed Effect handlers. Ordinary native server functions also work alongside it. |
-| `createServerOnlyFn` | Preserves an Effect-returning function; calling it on the client throws. |
-| `createClientOnlyFn` | Preserves an Effect-returning function; calling it on the server throws. |
-| `createIsomorphicFn` | Selects an Effect-returning `.server()` or `.client()` implementation. |
+| `createServerFn` | Keeps Start's standard value/Promise API; works alongside `createEffectServerFn` |
+| `createServerOnlyFn` | Preserves an Effect-returning callback on the server; throws synchronously if called on the client |
+| `createClientOnlyFn` | Preserves an Effect-returning callback on the client; throws synchronously if called on the server |
+| `createIsomorphicFn` | Picks `.server()` or `.client()` at build time, strips the other branch, and preserves the Effect union type |
 
-The three environment helpers return lazy Effects for composition. Use `yield*` inside your Effect handler; the handler's runtime executes them. [Examples and execution details →](docs/usage.md#start-function-utilities)
+When a callback returns an `Effect`, these three helpers return it lazily without executing it — compose it with `yield*` inside your Effect handlers or run it at a client event boundary. See [Start function utilities](docs/usage.md#start-function-utilities).
 
-## More
+## Documentation
 
-- [Composition examples: pipe, flow, Effect.fn, and combinators](docs/composition.md)
-- [Runnable basic and service examples](examples)
-- [Application services, errors, reporting, and execution details](docs/usage.md)
-- [Workspace development](docs/development.md)
-
-Tested with Effect 4.1.2, React Start 1.169.2, and Vite 8.3.4. Supported peer ranges are in `package.json`.
+- [Usage reference](docs/usage.md) — `ManagedRuntime`, middleware, cancellation, public errors, reporting, and compiler rules
+- [Composition guide](docs/composition.md) — `pipe`, `flow`, `Effect.fn`, do notation, and `catchTag` recovery
+- [Runnable examples](examples/README.md) — `basic` and `services` TanStack Start apps
+- [Browser E2E tests](e2e/README.md) — Playwright dev/preview test matrix and debugging
+- [Package development](docs/development.md) — workspace scripts, TypeScript setup, and release process

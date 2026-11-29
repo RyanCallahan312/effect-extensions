@@ -1,7 +1,8 @@
 import { createMiddleware, createServerOnlyFn } from "@tanstack/react-start";
 import type { ServerFnMeta } from "@tanstack/react-start";
 import type { ValidateSerializableInput } from "@tanstack/router-core";
-import type { Cause, Duration, Effect, Exit, Schema } from "effect";
+import { Effect } from "effect";
+import type { Cause, Duration, Exit, Schema } from "effect";
 import type { HttpServerRequest } from "effect/http";
 
 import { bootstrapFailure } from "./bootstrap.server.ts";
@@ -102,8 +103,12 @@ export interface EffectMiddlewareOptions<
    * Resolve configuration when the generated handler requests execution.
    * Native middleware that rejects or replaces the handler does not invoke this
    * callback. Reuse an application runtime rather than creating one per request.
+   * Forward the supplied signal to request-specific lookup work so it can stop
+   * on disconnect or revocation.
    */
-  readonly resolve: () =>
+  readonly resolve: (
+    signal?: AbortSignal
+  ) =>
     | EffectConfiguration<R, RuntimeError, P>
     | PromiseLike<EffectConfiguration<R, RuntimeError, P>>;
 }
@@ -152,20 +157,21 @@ export const createEffectMiddleware = <
   options: EffectMiddlewareOptions<R, RuntimeError, P, F>
 ) =>
   createMiddleware({ type: "function" }).server<ExecutionCapability<R>>(
-    async ({ next, context, method, serverFnMeta }) => {
-      let boundary: Awaited<ReturnType<typeof loadBoundary>>;
-
-      try {
-        boundary = await loadBoundary();
-      } catch (error) {
-        throw makeBootstrapFailure<F>(options.fallbackFailure, error);
-      }
-
-      return boundary.execute(
-        options,
-        { method, serverFnMeta },
-        context,
-        (execution) => next({ context: execution })
-      );
-    }
+    ({ next, context, method, serverFnMeta }) =>
+      Effect.runPromise(
+        Effect.tryPromise({
+          catch: (error) =>
+            makeBootstrapFailure<F>(options.fallbackFailure, error),
+          try: loadBoundary,
+        }).pipe(
+          Effect.flatMap((boundary) =>
+            boundary.execute(
+              options,
+              { method, serverFnMeta },
+              context,
+              (execution) => next({ context: execution })
+            )
+          )
+        )
+      )
   );

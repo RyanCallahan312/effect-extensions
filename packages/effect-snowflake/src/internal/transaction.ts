@@ -1,133 +1,136 @@
-import { Effect, Exit, Semaphore } from "effect";
+/**
+ * `withTransaction` over `SqlClient.makeWithTransaction` with ADBC's
+ * transaction primitives instead of SQL `BEGIN`/`COMMIT`/`SAVEPOINT` text.
+ *
+ * - begin: `setAutoCommit(false)`. A provided `SqlClient.BeginTransaction`
+ *   statement is ignored, as by the other drivers that do not start
+ *   transactions with SQL (mssql, libsql). A failed begin retires the
+ *   connection: whether the session's AUTOCOMMIT changed is unknown.
+ * - commit: ADBC `commit()`. A failed COMMIT has an unknown outcome, so
+ *   `onCommitFailure` attempts a rollback and then retires the connection
+ *   **even when the rollback succeeded**: it is closed when the lease ends
+ *   and never goes back to the pool. The caller sees an `UnknownError`
+ *   (`outcomeUnknown`: never retryable, whatever the native failure); if the
+ *   rollback failed too, `makeWithTransaction` turns both into defects.
+ *   COMMIT waits for the connection like any statement, so a stream left
+ *   open on it by a fiber forked inside the body holds COMMIT until that
+ *   stream ends; closing the client ends the wait, and the COMMIT fails
+ *   (cause operation `closed`) without running.
+ * - rollback: ADBC `rollback()`. A failed rollback retires the connection and
+ *   becomes a defect (`makeWithTransaction` runs it under `orDie`). After a
+ *   successful rollback the connection is reused (revalidated first if a native
+ *   call failed during the transaction). On a connection whose interrupted
+ *   call never settled, whose sent cancel may still land, or that was closed
+ *   by client shutdown, no ROLLBACK is sent: the transaction is abandoned (Snowflake rolls it back when the
+ *   session ends), the connection is retired, and the rollback succeeds, so an
+ *   interruption stays an interruption rather than a defect.
+ * - nested levels: Snowflake has no savepoints. `savepoint` fails with
+ *   operation `transaction.nested` before the nested body runs; nothing was
+ *   started, so the outer transaction is untouched and can still commit if the
+ *   caller catches the error.
+ * - autocommit is restored when the transaction's lease ends, before the
+ *   connection goes back to the pool; a failed restore retires it.
+ */
+import { Effect, Option } from "effect";
+import type { Scope } from "effect";
+import * as SqlClient from "effect/sql/SqlClient";
+import type { Connection } from "effect/sql/SqlConnection";
+import type { SqlError } from "effect/sql/SqlError";
 
-import type {
-  SnowflakeClient,
-  SnowflakeSession,
-  SnowflakeTransactionOptions,
-  SnowflakeTransactionOutcome,
-} from "../models.ts";
 import { SnowflakeOperation } from "../operations.ts";
-import { failure } from "../snowflake-error.ts";
-import type { Connection } from "./connection.ts";
-import { asCleanup, owned } from "./lifecycle.ts";
-import { call } from "./native.ts";
-import * as Session from "./session.ts";
+import type { SnowflakePool } from "./pool.ts";
+import * as PooledConnection from "./pooled-connection.ts";
+import { driverError } from "./sql-error.ts";
 
-/** The callback owns its session; closing its scope expires escaped operations. */
-const acquireSession = Effect.fnUntraced(function* acquireTransactionSession(
-  connection: Connection
-) {
-  let active = true;
-  const owner = yield* Effect.scope;
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      active = false;
+const nested = Effect.fail(
+  driverError(SnowflakeOperation.TransactionNested, "unknown")
+);
+
+const retireOnFailure = <A>(
+  pooled: PooledConnection.PooledConnection,
+  effect: Effect.Effect<A, SqlError>
+) => Effect.tapError(effect, () => pooled.retire);
+
+// Runs when the transaction's lease scope closes: after COMMIT or ROLLBACK,
+// before the connection goes back to the pool. A retired connection is never
+// lent again, so its autocommit does not matter.
+const restoreAutoCommit = (pooled: PooledConnection.PooledConnection) =>
+  Effect.suspend(() =>
+    pooled.state.autoCommit || pooled.state.status === "retired"
+      ? Effect.void
+      : pooled.transaction.restoreAutoCommit.pipe(
+          Effect.tapError((failure) =>
+            Effect.andThen(
+              pooled.retire,
+              Effect.logWarning(
+                "Snowflake transaction.autocommit restore failed; connection retired",
+                failure
+              )
+            )
+          ),
+          Effect.ignore
+        )
+  );
+
+const run =
+  (
+    step: (
+      pooled: PooledConnection.PooledConnection
+    ) => Effect.Effect<void, SqlError>
+  ) =>
+  (connection: Connection) =>
+    Effect.flatMap(PooledConnection.internalsOf(connection), step);
+
+/** Look up a user operation's connection, never borrowing past a transaction. */
+export const connection = (
+  acquire: Effect.Effect<Connection, SqlError, Scope.Scope>,
+  service: SqlClient.SqlClient["transactionService"]
+) =>
+  Effect.flatMap(
+    Effect.serviceOption(service),
+    Option.match({
+      onNone: () => acquire,
+      onSome: SqlClient.activeTransactionConnection,
     })
   );
-  const lock = yield* Semaphore.make(1);
 
-  return Session.make(
-    connection,
-    owner,
-    lock,
-    () => active && connection.isOpen()
-  );
-});
-
-/** Serialize the whole transaction and finish native finalization before interruption. */
+/** `withTransaction` for one client, leasing from `pool`. */
 export const make = (
-  connection: Connection,
-  mutex: Semaphore.Semaphore
-): SnowflakeClient["transaction"] => {
-  const begin = Effect.suspend(() =>
-    connection.isOpen()
-      ? connection.setAutoCommit(false)
-      : Effect.fail(failure(SnowflakeOperation.Closed)())
-  );
+  pool: SnowflakePool,
+  transactionService: SqlClient.SqlClient["transactionService"],
+  spanAttributes: readonly (readonly [string, unknown])[]
+) =>
+  SqlClient.makeWithTransaction({
+    acquireConnection: (restore) =>
+      Effect.gen(function* acquireTransactionConnection() {
+        const pooled = yield* restore(pool.acquire);
+        // Registered after the lease, so it runs before the lease is released.
+        yield* Effect.addFinalizer(() => restoreAutoCommit(pooled));
 
-  const nativeCommit = call(SnowflakeOperation.TransactionCommit, () =>
-    connection.native.commit()
-  );
-
-  const nativeRollback = connection.cleanup(
-    SnowflakeOperation.TransactionRollback,
-    () => connection.native.rollback()
-  );
-
-  const restoreAutoCommit = Effect.suspend(() =>
-    connection.isHealthy()
-      ? connection.setAutoCommit(true).pipe(asCleanup)
-      : Effect.void
-  );
-
-  const runBody = <A, E, R>(
-    use: (session: SnowflakeSession) => Effect.Effect<A, E, R>
-  ) => acquireSession(connection).pipe(Effect.flatMap(use), Effect.scoped);
-
-  const transact = <A, E, R>(
-    use: (session: SnowflakeSession) => Effect.Effect<A, E, R>,
-    options?: SnowflakeTransactionOptions
-  ) =>
-    Effect.uninterruptibleMask((restore) => {
-      let status: SnowflakeTransactionOutcome["status"] = "notStarted";
-
-      const commit = Effect.suspend(() =>
-        connection.isHealthy()
-          ? nativeCommit.pipe(
-              Effect.onExit((exit) =>
-                Effect.sync(() => {
-                  status = Exit.isSuccess(exit) ? "committed" : "unknown";
-                })
-              )
-            )
-          : Effect.fail(failure(SnowflakeOperation.TransactionInvalidated)())
-      );
-
-      const rollback = nativeRollback.pipe(
-        Effect.onExit((exit) =>
-          Effect.sync(() => {
-            // A successful rollback cannot resolve an earlier failed commit.
-            status =
-              status === "unknown" || Exit.isFailure(exit)
-                ? "unknown"
-                : "rolledBack";
-          })
-        )
-      );
-
-      // The callback is interruptible and its scope closes before commit.
-      const body = restore(runBody(use)).pipe(
-        Effect.tap(() => commit),
-        Effect.onExit((exit) =>
-          Exit.isFailure(exit) ? rollback : Effect.void
-        ),
-        Effect.ensuring(restoreAutoCommit)
-      );
-
-      const attempt = begin.pipe(Effect.andThen(body));
-      const onOutcome = options?.onOutcome;
-
-      return onOutcome === undefined
-        ? attempt
-        : attempt.pipe(
-            Effect.ensuring(
-              Effect.suspend(() =>
-                onOutcome({
-                  connectionReusable: connection.isOpen(),
-                  status,
-                })
-              )
-            )
-          );
-    });
-
-  return Effect.fn("Snowflake.transaction")(
-    <A, E, R>(
-      use: (session: SnowflakeSession) => Effect.Effect<A, E, R>,
-      options?: SnowflakeTransactionOptions
-    ) =>
-      transact(use, options).pipe(mutex.withPermit, (self) =>
-        owned(self, connection.owner, connection.isOpen)
-      )
-  );
-};
+        return yield* PooledConnection.lease(
+          pooled,
+          Effect.flatMap(
+            Effect.serviceOption(transactionService),
+            Option.match({
+              onNone: () => Effect.void,
+              onSome: (current) =>
+                Effect.asVoid(SqlClient.activeTransactionConnection(current)),
+            })
+          )
+        );
+      }),
+    begin: run((pooled) => retireOnFailure(pooled, pooled.transaction.begin)),
+    commit: run((pooled) => pooled.transaction.commit),
+    onCommitFailure: run((pooled) =>
+      Effect.ensuring(pooled.transaction.rollback, pooled.retire)
+    ),
+    rollback: run((pooled) =>
+      retireOnFailure(pooled, pooled.transaction.rollback)
+    ),
+    // Never reached: `savepoint` fails first, so no nested level starts. Fail
+    // as well rather than pretend a savepoint was rolled back.
+    rollbackSavepoint: () => nested,
+    savepoint: () => nested,
+    spanAttributes,
+    transactionService,
+  });

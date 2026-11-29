@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.examples.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // README blocks declare values for illustration without using them.
+    "noUnusedLocals": false
+  },
+  "include": [".cache/readme"]
+}

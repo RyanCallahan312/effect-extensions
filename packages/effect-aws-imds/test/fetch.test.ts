@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
@@ -20,79 +21,92 @@ const header = (request: IncomingMessage, name: string) => {
   return Array.isArray(value) ? value.join(",") : value;
 };
 
-const decodeAddress = Schema.decodeUnknownSync(
+const decodeAddress = Schema.decodeUnknownEffect(
   Schema.Struct({ port: Schema.Int })
 );
 
 // A loopback IMDS that issues "loopback-token" and serves `/ok` and `/hang`.
-const loopbackImds = (stallBody?: "PUT" | "GET") =>
-  Effect.acquireRelease(
-    Effect.callback<{
-      readonly endpoint: string;
-      readonly seen: SeenRequest[];
-      readonly close: Effect.Effect<undefined>;
-    }>((resume) => {
-      const seen: SeenRequest[] = [];
+const loopbackImds = Effect.fnUntraced(function* loopbackImds({
+  stallBody,
+  port = 0,
+}: { stallBody?: "PUT" | "GET"; port?: number } = {}) {
+  const seen: SeenRequest[] = [];
 
-      const server = createServer(
-        (request: IncomingMessage, response: ServerResponse) => {
-          seen.push({
-            method: request.method ?? "",
-            token: header(request, "x-aws-ec2-metadata-token"),
-            ttl: header(request, "x-aws-ec2-metadata-token-ttl-seconds"),
-            url: request.url ?? "",
-          });
-
-          if (request.method === stallBody) {
-            response.writeHead(200, { "content-type": "text/plain" });
-            response.flushHeaders();
-
-            return;
-          }
-
-          if (request.method === "PUT") {
-            response.end("loopback-token");
-
-            return;
-          }
-
-          if (request.url === "/ok") {
-            response.end("served over fetch");
-
-            return;
-          }
-
-          if (request.url === "/drop") {
-            request.socket.destroy();
-          }
-        }
-      );
-
-      server.listen(0, "127.0.0.1", () => {
-        const { port } = decodeAddress(server.address());
-
-        resume(
-          Effect.succeed({
-            close: Effect.callback<undefined>((closed) => {
-              server.closeAllConnections();
-              server.close(() => closed(Effect.undefined));
-            }),
-            endpoint: `http://127.0.0.1:${port}`,
-            seen,
-          })
-        );
+  const server = createServer(
+    (request: IncomingMessage, response: ServerResponse) => {
+      seen.push({
+        method: request.method ?? "",
+        token: header(request, "x-aws-ec2-metadata-token"),
+        ttl: header(request, "x-aws-ec2-metadata-token-ttl-seconds"),
+        url: request.url ?? "",
       });
 
-      // Interrupted before listening: release the socket instead of leaking it.
-      return Effect.sync(() => server.close());
-    }),
-    (imds) => imds.close
+      if (request.method === stallBody) {
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.flushHeaders();
+
+        return;
+      }
+
+      if (request.method === "PUT") {
+        response.end("loopback-token");
+
+        return;
+      }
+
+      if (request.url === "/ok") {
+        response.end("served over fetch");
+
+        return;
+      }
+
+      if (request.url === "/drop") {
+        request.socket.destroy();
+      }
+    }
   );
+
+  yield* Effect.acquireRelease(
+    Effect.tryPromise(() =>
+      once(server.listen(port, "127.0.0.1"), "listening")
+    ),
+    () =>
+      Effect.callback((resume) => {
+        server.close((error) =>
+          resume(error ? Effect.die(error) : Effect.void)
+        );
+        server.closeAllConnections();
+      })
+  );
+
+  const address = yield* decodeAddress(server.address());
+
+  return {
+    endpoint: `http://127.0.0.1:${address.port}`,
+    port: address.port,
+    seen,
+  };
+});
 
 const fetchLayer = (options: AwsImds.AwsImdsOptions) =>
   AwsImds.layerFetch.pipe(Layer.provide(AwsImds.AwsImdsConfig.layer(options)));
 
 describe("AwsImds over FetchHttpClient", () => {
+  it.live(
+    "fails fixture acquisition with EADDRINUSE on an occupied loopback port",
+    () =>
+      Effect.gen(function* occupiedPort() {
+        const { port } = yield* loopbackImds();
+
+        const failure = yield* loopbackImds({ port }).pipe(
+          Effect.flip,
+          Effect.timeout("2 seconds")
+        );
+
+        expect(failure).toMatchObject({ cause: { code: "EADDRINUSE", port } });
+      }).pipe(Effect.scoped)
+  );
+
   it.live("performs the IMDSv2 handshake against a real HTTP server", () =>
     Effect.gen(function* handshake() {
       const imds = yield* loopbackImds();
@@ -161,7 +175,7 @@ describe("AwsImds over FetchHttpClient", () => {
   for (const method of ["PUT", "GET"] as const) {
     it.live(`bounds retries when a ${method} body stalls after headers`, () =>
       Effect.gen(function* stalledBody() {
-        const imds = yield* loopbackImds(method);
+        const imds = yield* loopbackImds({ stallBody: method });
 
         const error = yield* AwsImds.get("/ok").pipe(
           Effect.flip,

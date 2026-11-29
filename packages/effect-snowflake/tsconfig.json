@@ -1,4 +1,23 @@
 {
   "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "namespaceImportPackages": ["effect", "@effect/*"],
+        "allowedUnstableApis": [
+          "effect/Pool",
+          "effect/crypto/SecureRandom",
+          "effect/reactivity/Reactivity",
+          "effect/sql/Migrator",
+          "effect/sql/MigratorFileSystem",
+          "effect/sql/SqlClient",
+          "effect/sql/SqlConnection",
+          "effect/sql/SqlError",
+          "effect/sql/Statement"
+        ]
+      }
+    ]
+  },
   "include": ["src"]
 }

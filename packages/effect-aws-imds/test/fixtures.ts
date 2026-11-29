@@ -21,7 +21,8 @@ class Dropped extends Data.TaggedError("Dropped") {}
 
 type Route = (
   request: RecordedRequest,
-  attempt: number
+  attempt: number,
+  signal: AbortSignal
 ) => Effect.Effect<Response, Dropped>;
 
 const document = {
@@ -61,7 +62,7 @@ const fakeImds = (routes: { readonly put?: Route; readonly get: Route }) => {
   const attempts = new Map<string, number>();
 
   const client = HttpClient.make(
-    (request: HttpClientRequest.HttpClientRequest, url, _signal, fiber) => {
+    (request: HttpClientRequest.HttpClientRequest, url, signal, fiber) => {
       const recorded = {
         headers: { ...request.headers },
         method: request.method,
@@ -79,7 +80,7 @@ const fakeImds = (routes: { readonly put?: Route; readonly get: Route }) => {
       const route =
         request.method === "PUT" ? (routes.put ?? tokenRoute) : routes.get;
 
-      return route(recorded, attempt).pipe(
+      return route(recorded, attempt, signal).pipe(
         Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
         Effect.mapError(
           () =>

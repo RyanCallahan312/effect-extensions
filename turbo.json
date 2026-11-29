@@ -3,7 +3,8 @@
   "globalDependencies": [
     "tsconfig.json",
     "tsconfig.base.json",
-    "packages/tss-effect-serverfn/examples/playground.css"
+    "packages/tss-effect-serverfn/examples/playground.css",
+    "packages/tss-effect-serverfn/examples/use-component-runner.ts"
   ],
   "tasks": {
     "//#lint": {

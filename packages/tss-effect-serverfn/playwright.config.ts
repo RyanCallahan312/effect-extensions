@@ -16,7 +16,7 @@ export default defineConfig({
   fullyParallel: false,
   projects: targets.map(({ app, mode, port }) => ({
     name: `${app}-${mode}`,
-    testMatch: `${app}.spec.ts`,
+    testMatch: [`${app}.spec.ts`, "request-lifetime.spec.ts"],
     use: { baseURL: `http://127.0.0.1:${port}` },
   })),
   reporter: [["list"], ["html", { open: "never" }]],
@@ -29,7 +29,8 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: targets.map(({ app, mode, port }) => ({
-    command: `bun run --cwd examples/${app} ${mode} --host 127.0.0.1 --port ${port} --strictPort`,
+    command: `vite ${mode} --host 127.0.0.1 --port ${port} --strictPort`,
+    cwd: `examples/${app}`,
     gracefulShutdown: { signal: "SIGTERM", timeout: 5000 },
     reuseExistingServer: false,
     timeout: 60_000,

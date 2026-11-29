@@ -1,4 +1,4 @@
-import { Duration, Exit } from "effect";
+import { Cache, Duration, Effect, Exit } from "effect";
 import { HttpClientError } from "effect/http";
 
 // Keep only the message and status: client errors retain the request headers.
@@ -12,10 +12,14 @@ const failureDetails = (cause: Error) => {
     : { message: cause.message, status };
 };
 
-// `Effect.cachedWithTTL` would also cache failures; IMDS failures are transient.
-const cacheOnSuccess =
-  (ttl: Duration.Duration) =>
-  <A, E>(exit: Exit.Exit<A, E>) =>
-    Exit.isSuccess(exit) ? ttl : Duration.zero;
+const cacheSuccessfulRead = <A, E>(
+  read: Effect.Effect<A, E>,
+  ttl: Duration.Duration
+) =>
+  // Publish the pending cache entry before a custom transport can wake another reader.
+  Cache.makeWith(() => Effect.andThen(Effect.yieldNow, read), {
+    capacity: 1,
+    timeToLive: (exit) => (Exit.isSuccess(exit) ? ttl : Duration.zero),
+  });
 
-export { cacheOnSuccess, failureDetails };
+export { cacheSuccessfulRead, failureDetails };

@@ -32,6 +32,32 @@ const runToCompletion = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   });
 
 describe("status classification", () => {
+  it.effect("releases an unread 503 response before the next attempt", () => {
+    let rejected: AbortSignal | undefined;
+
+    const imds = fakeImds({
+      get: (_request, attempt, signal) => {
+        if (attempt === 1) {
+          rejected = signal;
+
+          return Effect.succeed(
+            new Response(new ReadableStream(), { status: 503 })
+          );
+        }
+
+        expect(rejected?.aborted).toBe(true);
+        expect(signal.aborted).toBe(false);
+
+        return text("recovered");
+      },
+    });
+
+    return Effect.gen(function* retryAfterRelease() {
+      expect(yield* AwsImds.get(PATH)).toBe("recovered");
+      expect(count(imds.requests, "GET")).toBe(2);
+    }).pipe(Effect.provide(imds.layer({ retrySchedule: Schedule.recurs(1) })));
+  });
+
   for (const status of [408, 429, 500, 502, 503, 504]) {
     it.effect(`retries a transient ${status} response`, () => {
       const imds = fakeImds({

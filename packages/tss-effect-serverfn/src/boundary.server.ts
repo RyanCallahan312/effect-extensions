@@ -1,19 +1,29 @@
 import type { Method } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
-import { Cause, Effect, Exit, Predicate } from "effect";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Latch,
+  Predicate,
+  Ref,
+  Scope,
+} from "effect";
 import { HttpServerRequest } from "effect/http";
+import { PreventSchedulerYield } from "effect/Scheduler";
 
 import type {
-  EffectConfiguration,
   EffectMiddlewareOptions,
   FailureReport,
 } from "./effect-middleware.ts";
-import { executionKey } from "./execution.ts";
+import { executionKey, ExecutionPhase } from "./execution.ts";
 import type { ExecutionCapability } from "./execution.ts";
 import {
   projectFailure,
-  rejectMiddlewareFailure,
-  rejectRuntimeFailure,
+  middlewareFailure,
+  runtimeFailure,
 } from "./failure.server.ts";
 import { ownFailure } from "./provenance.server.ts";
 
@@ -21,6 +31,11 @@ interface Operation {
   readonly method: Method;
   readonly serverFnMeta: FailureReport["serverFnMeta"];
 }
+
+const revocationCause = () =>
+  Cause.die(new Error("Effect execution outlived its native handler"));
+
+const skippedDispatch = Symbol("skippedDispatch");
 
 /**
  * Lend a request-local execution capability to the native middleware chain.
@@ -38,7 +53,7 @@ interface Operation {
  * @returns The native middleware result, or a rejection selected by the boundary.
  * @internal
  */
-export const execute = async <
+export const execute = Effect.fnUntraced(function* execute<
   R,
   RuntimeError,
   P extends object,
@@ -50,149 +65,282 @@ export const execute = async <
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- This native framework context is inspected only for conflicting execution ownership.
   context: unknown,
   continueMiddleware: (context: ExecutionCapability<R>) => Promise<Output>
-): Promise<Output> => {
+) {
   const { fallbackFailure } = options;
-  let request: Request;
 
-  try {
-    request = getRequest();
+  const reject = <E>(cause: Cause.Cause<E>) =>
+    Effect.fail(runtimeFailure(fallbackFailure, cause));
 
-    if (Predicate.hasProperty(context, executionKey)) {
-      throw new Error(
-        "Multiple Effect middleware owners cannot execute one server function"
-      );
-    }
-  } catch (error) {
-    return rejectRuntimeFailure(fallbackFailure, Cause.fail(error));
+  const [request, conflict] = yield* Effect.try(
+    () => [getRequest(), Predicate.hasProperty(context, executionKey)] as const
+  ).pipe(Effect.catch((error) => reject(Cause.fail(error.cause))));
+
+  if (conflict) {
+    return yield* reject(
+      Cause.fail(
+        new Error(
+          "Multiple Effect middleware owners cannot execute one server function"
+        )
+      )
+    );
   }
 
-  let phase: FailureReport["phase"] = "execution";
-  let active = true;
+  const runCallback = Effect.runPromiseWith(yield* Effect.context<never>());
+  const middlewareSignal = yield* Effect.abortSignal;
+  const stopped = yield* Deferred.make<"disconnected" | "revoked">();
+  const stopReason = Deferred.await(stopped);
+  yield* Effect.addFinalizer(() => Deferred.succeed(stopped, "revoked"));
+
+  const rejectRevoked = Effect.suspend(() => reject(revocationCause()));
+
+  const rejectDisconnected = Effect.suspend(() => reject(Cause.interrupt()));
+
+  const rejectStopped = stopReason.pipe(
+    Effect.flatMap((reason) =>
+      reason === "revoked" ? rejectRevoked : rejectDisconnected
+    )
+  );
+
+  const isStopped = () =>
+    Deferred.isDoneUnsafe(stopped) || request.signal.aborted;
+
+  const denyStopped = () =>
+    Deferred.isDoneUnsafe(stopped) ? rejectStopped : rejectDisconnected;
+
+  const requireActive = Effect.suspend(() => {
+    // Calls after scope exit have outlived the handler even if disconnect happened first.
+    if (middlewareSignal.aborted) {
+      return rejectRevoked;
+    }
+
+    return isStopped() ? denyStopped() : Effect.void;
+  });
 
   const capability: ExecutionCapability<R> = {
     [executionKey]: {
-      beginExecution: () => {
-        phase = "execution";
-      },
-      beginInput: () => {
-        phase = "input";
-      },
-      async run(program) {
-        if (!active) {
-          return rejectRuntimeFailure(
-            fallbackFailure,
-            Cause.die(new Error("Effect execution outlived its native handler"))
-          );
-        }
+      run: (program) =>
+        runCallback(
+          Effect.gen(function* runHandler() {
+            yield* requireActive;
 
-        if (request.signal.aborted) {
-          return rejectRuntimeFailure(fallbackFailure, Cause.interrupt());
-        }
+            // Resolve lazily: native middleware can reject or replace the handler without acquiring the runtime.
+            const configuration = yield* Effect.raceFirst(
+              rejectStopped,
+              // A delayed contender must check permission in the same step that invokes user code.
+              Effect.tryPromise((signal) =>
+                Promise.resolve(
+                  isStopped() ? skippedDispatch : options.resolve(signal)
+                )
+              ).pipe(Effect.catch((error) => reject(Cause.fail(error.cause))))
+            );
 
-        // Resolve lazily: native middleware can reject or replace the handler without acquiring the runtime.
-        let configuration: EffectConfiguration<R, RuntimeError, P>;
-
-        try {
-          configuration = await options.resolve();
-        } catch (error) {
-          return rejectRuntimeFailure(fallbackFailure, Cause.fail(error));
-        }
-
-        const scopedOperation = Effect.scoped(program).pipe(
-          Effect.withSpan(operation.serverFnMeta.name, {
-            attributes: {
-              "rpc.boundary": "server-function",
-              "rpc.method": operation.method,
-            },
-          })
-        );
-
-        const supervisedOperation = Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* superviseOperation() {
-            // Cancellation interrupts the operation; cleanup and failure projection are awaited.
-            const operationExit = yield* Effect.exit(restore(scopedOperation));
-
-            if (Exit.isSuccess(operationExit)) {
-              return operationExit;
+            if (configuration === skippedDispatch) {
+              return yield* denyStopped();
             }
 
-            const projectionExit = yield* Effect.exit(
-              projectFailure(
-                operationExit.cause,
-                phase,
-                configuration,
-                fallbackFailure,
-                operation.serverFnMeta
+            yield* requireActive;
+
+            const admitted = yield* Latch.make();
+            const phase = yield* Ref.make<FailureReport["phase"]>("execution");
+
+            let revokedDuringWork = false;
+
+            const runBody = Effect.scopedWith((lifetime) =>
+              Effect.gen(function* runOwnedBody() {
+                let exitedWhileActive = false;
+
+                // Arm the interrupt before admission; only the listener bypasses scheduler yields.
+                const listenForStop = Effect.withFiber((body) =>
+                  stopReason.pipe(
+                    Effect.andThen(() =>
+                      exitedWhileActive ? Effect.void : Fiber.interrupt(body)
+                    ),
+                    Effect.forkIn(lifetime, { startImmediately: true }),
+                    Effect.provideService(PreventSchedulerYield, true)
+                  )
+                );
+
+                const body = yield* Effect.forkIn(
+                  listenForStop.pipe(
+                    Effect.andThen(requireActive),
+                    Effect.andThen(
+                      Effect.provideService(program, ExecutionPhase, phase)
+                    ),
+                    Effect.onExit(() => {
+                      exitedWhileActive = !Deferred.isDoneUnsafe(stopped);
+
+                      return Effect.void;
+                    })
+                  ),
+                  lifetime,
+                  { startImmediately: true }
+                );
+
+                const exit = yield* Fiber.await(body);
+
+                if (exitedWhileActive || !(yield* Deferred.isDone(stopped))) {
+                  return yield* exit;
+                }
+
+                revokedDuringWork = (yield* stopReason) === "revoked";
+
+                if (!revokedDuringWork && Exit.hasInterrupts(exit)) {
+                  return yield* exit;
+                }
+
+                // Uninterruptible handlers can exit without an interrupt reason.
+                const cause = revokedDuringWork
+                  ? revocationCause()
+                  : Cause.interrupt();
+
+                return yield* Effect.failCause(
+                  Exit.isFailure(exit)
+                    ? Cause.combine(cause, exit.cause)
+                    : cause
+                );
+              })
+            );
+
+            const scopedOperation = Effect.scoped(runBody).pipe(
+              Effect.withSpan(operation.serverFnMeta.name, {
+                attributes: {
+                  "rpc.boundary": "server-function",
+                  "rpc.method": operation.method,
+                },
+              })
+            );
+
+            const supervisedOperation = Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* superviseOperation() {
+                yield* admitted.open;
+
+                // Cancellation interrupts the operation; cleanup and failure projection are awaited.
+                const operationExit = yield* Effect.exit(
+                  restore(scopedOperation)
+                );
+
+                if (Exit.isSuccess(operationExit)) {
+                  if (
+                    request.signal.aborted &&
+                    (yield* stopReason) === "disconnected"
+                  ) {
+                    return yield* Effect.exit(rejectDisconnected);
+                  }
+
+                  return operationExit;
+                }
+
+                if (revokedDuringWork) {
+                  return Exit.fail(
+                    runtimeFailure(fallbackFailure, operationExit.cause)
+                  );
+                }
+
+                const projectionExit = yield* Effect.exit(
+                  projectFailure(
+                    operationExit.cause,
+                    yield* Ref.get(phase),
+                    configuration,
+                    fallbackFailure,
+                    operation.serverFnMeta
+                  )
+                );
+
+                const rejection = Exit.isSuccess(projectionExit)
+                  ? projectionExit.value
+                  : ownFailure(
+                      { ...fallbackFailure },
+                      "native",
+                      operationExit.cause
+                    );
+
+                return Exit.fail(rejection);
+              })
+            ).pipe(
+              Effect.provideService(
+                HttpServerRequest.HttpServerRequest,
+                HttpServerRequest.fromWeb(request)
               )
             );
 
-            const rejection = Exit.isSuccess(projectionExit)
-              ? projectionExit.value
-              : ownFailure(
-                  { ...fallbackFailure },
-                  "native",
-                  operationExit.cause
-                );
+            const runner = yield* Scope.fork(yield* Scope.Scope);
+            const signal = yield* Scope.provide(Effect.abortSignal, runner);
+            let revokedBeforeAdmission = false;
 
-            return Exit.fail(rejection);
-          })
-        ).pipe(
-          Effect.provideService(
-            HttpServerRequest.HttpServerRequest,
-            HttpServerRequest.fromWeb(request)
-          )
-        );
+            const stopRunner = Effect.gen(function* observeLifetime() {
+              const reason = yield* stopReason;
 
-        // The outer Exit represents runtime acquisition/execution faults; the inner Exit is the projected operation result.
-        let runtimeExit: Exit.Exit<
-          Effect.Success<typeof supervisedOperation>,
-          RuntimeError
-        >;
+              // After admission only the body is interrupted; the runner owns cleanup and projection.
+              if (admitted.isOpen()) {
+                return;
+              }
 
-        try {
-          runtimeExit = await configuration.runPromiseExit(
-            supervisedOperation,
-            { signal: request.signal }
-          );
-        } catch (error) {
-          return rejectRuntimeFailure(fallbackFailure, Cause.die(error));
-        }
+              revokedBeforeAdmission = reason === "revoked";
+              yield* Scope.close(runner, Exit.void);
+            });
 
-        if (Exit.isFailure(runtimeExit)) {
-          return rejectRuntimeFailure(fallbackFailure, runtimeExit.cause);
-        }
+            yield* Effect.forkScoped(stopRunner, { startImmediately: true });
 
-        const operationExit = runtimeExit.value;
+            // Await the actual runner Exit even after signalling cancellation.
+            const runtimeExit = yield* Effect.tryPromise(() =>
+              Promise.resolve(
+                isStopped()
+                  ? skippedDispatch
+                  : configuration.runPromiseExit(supervisedOperation, {
+                      signal,
+                    })
+              )
+            ).pipe(Effect.orElseSucceed((failure) => Exit.die(failure.cause)));
 
-        if (Exit.isFailure(operationExit)) {
-          throw Cause.squash(operationExit.cause);
-        }
+            if (runtimeExit === skippedDispatch) {
+              return yield* denyStopped();
+            }
 
-        return operationExit.value;
-      },
+            if (revokedBeforeAdmission) {
+              return yield* rejectRevoked;
+            }
+
+            if (Exit.isFailure(runtimeExit)) {
+              return yield* reject(runtimeExit.cause);
+            }
+
+            return yield* runtimeExit.value;
+          }).pipe(Effect.scoped)
+        ),
     },
   };
 
-  try {
-    if (request.signal.aborted) {
-      return rejectRuntimeFailure(fallbackFailure, Cause.interrupt());
-    }
+  const handleFault = (fault: Cause.UnknownError) =>
+    middlewareFailure(fallbackFailure, fault.cause);
 
-    const output = await continueMiddleware(capability);
-
-    if (
-      Predicate.hasProperty(output, "result") &&
-      Effect.isEffect(output.result)
-    ) {
-      throw new Error(
-        "Missing effectServerFns() Vite plugin: the handler returned an unexecuted Effect"
-      );
-    }
-
-    return output;
-  } catch (error) {
-    return rejectMiddlewareFailure(fallbackFailure, error);
-  } finally {
-    active = false;
+  if (request.signal.aborted) {
+    return yield* rejectDisconnected;
   }
-};
+
+  request.signal.addEventListener(
+    "abort",
+    () => Deferred.doneUnsafe(stopped, Effect.succeed("disconnected")),
+    { once: true, signal: middlewareSignal }
+  );
+
+  const output = yield* Effect.tryPromise(() =>
+    continueMiddleware(capability)
+  ).pipe(Effect.mapError(handleFault));
+
+  const unexecuted = yield* Effect.try(
+    () =>
+      Predicate.hasProperty(output, "result") && Effect.isEffect(output.result)
+  ).pipe(Effect.mapError(handleFault));
+
+  if (unexecuted) {
+    return yield* reject(
+      Cause.fail(
+        new Error(
+          "Missing effectServerFns() Vite plugin: the handler returned an unexecuted Effect"
+        )
+      )
+    );
+  }
+
+  return output;
+}, Effect.scoped);

@@ -9,9 +9,10 @@ import {
   Schema,
 } from "effect";
 import { HttpClient } from "effect/http";
+import { PreventSchedulerYield } from "effect/Scheduler";
 
 import { AwsImdsConfig } from "./config.ts";
-import { cacheOnSuccess, failureDetails } from "./internal.ts";
+import { cacheSuccessfulRead, failureDetails } from "./internal.ts";
 import { AwsImdsTokenError } from "./token-error.ts";
 import { imdsTransport, TOKEN_HEADER } from "./transport.ts";
 
@@ -89,10 +90,10 @@ class AwsImdsToken extends Context.Service<
           Effect.withSpan("AwsImdsToken.fetch")
         );
 
-      const tokens = yield* Cache.makeWith(() => fetchToken, {
-        capacity: 1,
-        timeToLive: cacheOnSuccess(refreshAfter(Duration.seconds(seconds))),
-      });
+      const tokens = yield* cacheSuccessfulRead(
+        fetchToken,
+        refreshAfter(Duration.seconds(seconds))
+      );
 
       const current = Cache.get(tokens, TOKEN_PATH);
       const clear = Cache.invalidate(tokens, TOKEN_PATH);
@@ -104,7 +105,9 @@ class AwsImdsToken extends Context.Service<
           Cache.getSuccess(tokens, TOKEN_PATH).pipe(
             Effect.flatMap((cached) =>
               Option.contains(cached, rejected) ? clear : Effect.void
-            )
+            ),
+            // Atomically check and remove the completed entry; invalidateWhen also awaits pending PUTs.
+            Effect.provideService(PreventSchedulerYield, true)
           ),
       });
     })

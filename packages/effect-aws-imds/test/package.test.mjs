@@ -1,50 +1,66 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-const manifest = JSON.parse(
-  await readFile(new URL("../package.json", import.meta.url), "utf-8")
-);
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import { Effect, FileSystem } from "effect";
 
-test("the public entry point resolves to built JavaScript", async () => {
-  const entry = manifest.exports["."];
-  assert.equal(entry, "./dist/index.js");
-  const api = await import(new URL(`../${entry}`, import.meta.url));
-  assert.deepEqual(Object.keys(api).toSorted(), [
-    "AwsImds",
-    "AwsImdsConfig",
-    "AwsImdsMetadataError",
-    "AwsImdsToken",
-    "AwsImdsTokenError",
-    "IdentityDocument",
-    "InstanceIdentity",
-    "clearCache",
-    "get",
-    "getSchema",
-    "identityDocument",
-    "imdsTransport",
-    "layer",
-    "layerFetch",
-    "optional",
-    "retryPolicy",
-    "withSessionToken",
-  ]);
-  assert.deepEqual(Object.keys(manifest.exports).toSorted(), [
-    ".",
-    "./package.json",
-  ]);
-});
+import manifest from "../package.json" with { type: "json" };
+
+test("the public entry point resolves to built JavaScript", ({ signal }) =>
+  Effect.runPromise(
+    Effect.gen(function* publicEntry() {
+      const entry = manifest.exports["."];
+      assert.equal(entry, "./dist/index.js");
+
+      const api = yield* Effect.tryPromise(
+        () => import(new URL(`../${entry}`, import.meta.url))
+      );
+
+      assert.deepEqual(Object.keys(api).toSorted(), [
+        "AwsImds",
+        "AwsImdsConfig",
+        "AwsImdsMetadataError",
+        "AwsImdsToken",
+        "AwsImdsTokenError",
+        "IdentityDocument",
+        "InstanceIdentity",
+        "clearCache",
+        "get",
+        "getSchema",
+        "identityDocument",
+        "imdsTransport",
+        "layer",
+        "layerFetch",
+        "optional",
+        "retryPolicy",
+        "withSessionToken",
+      ]);
+      assert.deepEqual(Object.keys(manifest.exports).toSorted(), [
+        ".",
+        "./package.json",
+      ]);
+    }),
+    { signal }
+  ));
 
 test("the package has no runtime dependencies beyond its effect peer", () => {
   assert.equal(manifest.dependencies, undefined);
   assert.deepEqual(Object.keys(manifest.peerDependencies), ["effect"]);
 });
 
-test("the public entry point includes generated TypeScript declarations", async () => {
-  const declarations = await readFile(
-    new URL("../dist/index.d.ts", import.meta.url),
-    "utf-8"
-  );
+test("the public entry point includes generated TypeScript declarations", ({
+  signal,
+}) =>
+  Effect.runPromise(
+    Effect.gen(function* declarationsExist() {
+      const fs = yield* FileSystem.FileSystem;
 
-  assert.match(declarations, /export/u);
-});
+      const declarations = yield* fs.readFileString(
+        fileURLToPath(new URL("../dist/index.d.ts", import.meta.url))
+      );
+
+      assert.match(declarations, /export/u);
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+    { signal }
+  ));

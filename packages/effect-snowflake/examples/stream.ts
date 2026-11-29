@@ -1,4 +1,4 @@
-import { runExample } from "./run.ts";
+import { runProgram } from "./run.ts";
 import { streamExample } from "./scenarios.ts";
 
-await runExample(streamExample);
+runProgram(streamExample());
