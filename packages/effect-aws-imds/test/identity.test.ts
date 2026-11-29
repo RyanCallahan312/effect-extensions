@@ -1,5 +1,5 @@
 import { describe, it } from "@effect/vitest";
-import { Effect, Exit, Schema } from "effect";
+import { Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect";
 import { expect } from "vitest";
 
 import * as AwsImds from "../src/index.ts";
@@ -105,25 +105,40 @@ describe("IdentityDocument schema", () => {
 });
 
 describe("InstanceIdentity service", () => {
-  it.effect("shares one request between concurrent document reads", () => {
-    const imds = fakeImds({ get: () => text(JSON.stringify(wire)) });
+  it.effect(
+    "finishes and caches a shared document read after its first caller leaves",
+    () => {
+      const started = Deferred.makeUnsafe<AbortSignal>();
+      const finish = Latch.makeUnsafe();
 
-    return Effect.gen(function* concurrentDocuments() {
-      const documents = yield* Effect.all(
-        [
-          AwsImds.identityDocument,
-          AwsImds.identityDocument,
-          AwsImds.identityDocument,
-        ],
-        { concurrency: 3 }
-      );
+      const imds = fakeImds({
+        get: (_request, _attempt, signal) =>
+          Deferred.succeed(started, signal).pipe(
+            Effect.andThen(finish.await),
+            Effect.andThen(() => text(JSON.stringify(wire)))
+          ),
+      });
 
-      expect(new Set(documents.map((doc) => doc.instanceId))).toEqual(
-        new Set([wire.instanceId])
-      );
-      expect(count(imds.requests, "GET")).toBe(1);
-    }).pipe(Effect.provide(imds.layer()));
-  });
+      return Effect.gen(function* concurrentDocuments() {
+        yield* AwsImds.AwsImdsToken.use((token) => token.get);
+        const first = yield* Effect.forkChild(AwsImds.identityDocument);
+        const signal = yield* Deferred.await(started);
+
+        const second = yield* Effect.forkChild(AwsImds.identityDocument, {
+          startImmediately: true,
+        });
+
+        expect(count(imds.requests, "GET")).toBe(1);
+        yield* Fiber.interrupt(first);
+        expect(signal.aborted).toBe(false);
+        yield* finish.open;
+        const shared = yield* Fiber.join(second);
+        expect(shared.instanceId).toBe(wire.instanceId);
+        expect(yield* AwsImds.identityDocument).toBe(shared);
+        expect(count(imds.requests, "GET")).toBe(1);
+      }).pipe(Effect.provide(imds.layer()));
+    }
+  );
 
   it.effect(
     "re-reads the document after invalidate but keeps the token",

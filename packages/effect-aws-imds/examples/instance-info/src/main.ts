@@ -9,6 +9,7 @@
  * Failures, including invalid configuration, are written to stderr as
  * `{ error, message, path?, status? }` and set exit code 1.
  */
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as AwsImds from "@rc312/effect-aws-imds";
 import { Config, Console, Duration, Effect, Layer, Option } from "effect";
 
@@ -94,4 +95,8 @@ const program = instanceInfo.pipe(
   })
 );
 
-process.exitCode = await Effect.runPromise(program);
+NodeRuntime.runMain(
+  Effect.gen(function* main() {
+    process.exitCode = yield* program;
+  })
+);

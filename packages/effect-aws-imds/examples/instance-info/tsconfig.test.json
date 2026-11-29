@@ -11,7 +11,14 @@
       {
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": ["effect/http/FetchHttpClient"]
+        "allowedUnstableApis": [
+          "@effect/platform-node/NodeRuntime#runMain",
+          "@effect/platform-node/NodeServices#layer",
+          "@effect/vitest",
+          "effect/http/FetchHttpClient",
+          "effect/http/HttpClient",
+          "effect/process/ChildProcess#make"
+        ]
       }
     ]
   },
