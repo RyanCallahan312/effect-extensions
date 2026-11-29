@@ -54,6 +54,7 @@
     "@apache-arrow/adbc-driver-manager": "~0.24.0"
   },
   "devDependencies": {
+    "@effect/platform-node": "4.1.7",
     "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.5",
     "@vitest/coverage-v8": "5.0.4",
