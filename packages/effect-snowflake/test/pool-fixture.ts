@@ -1,4 +1,4 @@
-import { setImmediate } from "node:timers/promises";
+import { clearImmediate, setImmediate } from "node:timers";
 import { inspect } from "node:util";
 
 import type { ConnectOptions } from "@apache-arrow/adbc-driver-manager";
@@ -11,7 +11,7 @@ import {
   Utf8,
   vectorFromArray,
 } from "apache-arrow";
-import { Cause, Effect, Layer, Logger } from "effect";
+import { Cause, Effect, Latch, Layer, Logger } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 import { expect } from "vitest";
 
@@ -112,8 +112,10 @@ const boundValues = (parameters: Table | undefined): BoundValue[] =>
     return value ?? null;
   });
 
-/** Which seam objects get an optional native `cancel` (none by default). */
 export interface FakeDriverOptions {
+  /** Reject database.close if a connection is still open or logging in. */
+  readonly requireDrainedDatabase?: boolean;
+  /** Which seam objects get an optional native `cancel` (none by default). */
   readonly seamCancel?: "statement" | "connection" | undefined;
 }
 
@@ -148,23 +150,26 @@ export const captureLogs = () => {
   return { layer: Logger.layer([logger]), lines };
 };
 
-/** Poll (real event loop turns) until `condition` holds; fails after 2000 turns. */
-export const until = async (
+/** Advance Node's real event loop without moving Effect's test clock. */
+export const eventLoopTurn = Effect.callback<undefined>((resume) => {
+  const pending = setImmediate(() => resume(Effect.undefined));
+
+  return Effect.sync(() => clearImmediate(pending));
+});
+
+/** Poll native state that has no completion signal; fail after 2000 turns. */
+export const until = Effect.fnUntraced(function* poll(
   condition: () => boolean,
   turns = 2000
-): Promise<boolean> => {
-  if (condition()) {
-    return true;
+) {
+  for (let turn = 0; !condition(); turn += 1) {
+    if (turn === turns) {
+      return yield* Effect.die(new Error("condition not reached"));
+    }
+
+    yield* eventLoopTurn;
   }
-
-  if (turns === 0) {
-    throw new Error("condition not reached");
-  }
-
-  await setImmediate();
-
-  return until(condition, turns - 1);
-};
+});
 
 /** Statements sent as `SELECT SYSTEM$CANCEL_ALL_QUERIES(...)`, with their connection id. */
 export const cancelsOf = (connections: readonly FakeConnection[]) =>
@@ -182,24 +187,25 @@ export const cancelsOf = (connections: readonly FakeConnection[]) =>
  * Keys: `connect`, `connection.close`, `statement.create`, `statement.close`,
  * `sql`, `bind`, `execute`, `query`, `next`, `reader.close`, `commit`,
  * `rollback`, `autocommit`, `database.close`, `cancel` (seam), and
- * `query:<SQL>` / `execute:<SQL>` / `next:<SQL>` for one statement text.
+ * `query:<SQL>` / `execute:<SQL>` / `next:<SQL>` for one statement text,
+ * and `connection.close:<id>` for one connection.
  */
 export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   const connections: FakeConnection[] = [];
   const failures = new Map<string, { skip: number; error: Failure }[]>();
   const always = new Map<string, Failure>();
-  const gates = new Map<string, PromiseWithResolvers<boolean>>();
-  const entered = new Map<string, PromiseWithResolvers<boolean>>();
+  const gates = new Map<string, Effect.Effect<void>>();
   const results = new Map<string, Table>();
   const patterns: (readonly [RegExp, Response])[] = [];
   const mismatched = new Set<string>();
   const bound: Table[] = [];
   const events: string[] = [];
   const inputs: ConnectOptions[] = [];
-  const seen = new Map<string, PromiseWithResolvers<boolean>>();
+  const seen = new Map<string, Latch.Latch>();
   let open = 0;
   let databaseCloses = 0;
   let maxOpen = 0;
+  let connecting = 0;
 
   const take = (key: string) => {
     const permanent = always.get(key);
@@ -225,20 +231,8 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     return first.error;
   };
 
-  const check = (...keys: string[]) => {
-    for (const key of keys) {
-      const failure = take(key);
-
-      if (failure !== undefined) {
-        throw failure;
-      }
-    }
-  };
-
-  const gate = async (key: string) => {
-    entered.get(key)?.resolve(true);
-    await gates.get(key)?.promise;
-  };
+  const gate = (key: string) =>
+    Effect.suspend(() => gates.get(key) ?? Effect.void);
 
   const reachedOf = (key: string) => {
     const existing = seen.get(key);
@@ -247,45 +241,69 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
       return existing;
     }
 
-    const created = Promise.withResolvers<boolean>();
+    const created = Latch.makeUnsafe();
     seen.set(key, created);
 
     return created;
   };
 
-  const native = async <A>(
+  const nativeCall = <A>(
     connection: FakeConnection | undefined,
-    keys: readonly string[],
-    run: () => A | Promise<A>
-  ) => {
-    const [key = ""] = keys;
-    events.push(connection === undefined ? key : `${connection.id}:${key}`);
+    keys: readonly [string, ...string[]],
+    run: () => A
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const [key] = keys;
+        events.push(connection === undefined ? key : `${connection.id}:${key}`);
 
-    for (const each of keys) {
-      reachedOf(each).resolve(true);
-    }
+        if (connection !== undefined) {
+          connection.active += 1;
+          connection.maxActive = Math.max(
+            connection.maxActive,
+            connection.active
+          );
+        }
+      }),
+      () =>
+        Effect.gen(function* runNative() {
+          // Return the driver's Promise so the caller can register its waiter first.
+          yield* Effect.yieldNow;
 
-    if (connection !== undefined) {
-      connection.active += 1;
-      connection.maxActive = Math.max(connection.maxActive, connection.active);
-    }
+          for (const key of keys) {
+            yield* reachedOf(key).open;
+          }
 
-    try {
-      // Let other fibers interleave, so overlapping calls are observable.
-      await setImmediate();
+          // Let other fibers interleave, so overlapping calls are observable.
+          yield* eventLoopTurn;
+          yield* Effect.forEach(keys, gate, {
+            concurrency: "unbounded",
+            discard: true,
+          });
 
-      // Gates are independent, so they can be awaited together.
-      await Promise.all(keys.map(gate));
+          for (const key of keys) {
+            const failure = take(key);
 
-      check(...keys);
+            if (failure !== undefined) {
+              return yield* Effect.fail(failure);
+            }
+          }
 
-      return await run();
-    } finally {
-      if (connection !== undefined) {
-        connection.active -= 1;
-      }
-    }
-  };
+          return yield* Effect.sync(run);
+        }),
+      () =>
+        Effect.sync(() => {
+          if (connection !== undefined) {
+            connection.active -= 1;
+          }
+        })
+    );
+
+  const native = <A>(
+    connection: FakeConnection | undefined,
+    keys: readonly [string, ...string[]],
+    run: () => A
+  ) => Effect.runPromise(nativeCall(connection, keys, run));
 
   const respond = (
     connection: FakeConnection,
@@ -315,13 +333,14 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
   };
 
   const reader = (connection: FakeConnection, table: Table, sql: string) => {
-    const source: RecordBatchReader = RecordBatchReader.from(tableToIPC(table));
-    const read = source.next.bind(source);
-    const cancel = source.cancel.bind(source);
+    const ipc = RecordBatchReader.from(tableToIPC(table));
+    const source: RecordBatchReader = ipc;
+    const read = ipc.next.bind(ipc);
+    const cancel = ipc.cancel.bind(ipc);
 
     source.next = () =>
-      native(connection, ["next", `next:${sql}`], async () => {
-        const result = await read();
+      native(connection, ["next", `next:${sql}`], () => {
+        const result = read();
 
         // A batch whose schema is not the reader's: collecting it fails.
         return mismatched.has(sql) && result.done !== true
@@ -386,64 +405,99 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
       : value;
   };
 
-  const connect = () =>
-    native(undefined, ["connect"], () => {
-      const fake: FakeConnection = {
-        active: 0,
-        autoCommit: true,
-        closes: 0,
-        id: connections.length + 1,
-        maxActive: 0,
-        sql: [],
-        statementCloses: 0,
-        stuck: false,
-        transaction: null,
-      };
+  const connect = nativeCall(undefined, ["connect"], () => {
+    const fake: FakeConnection = {
+      active: 0,
+      autoCommit: true,
+      closes: 0,
+      id: connections.length + 1,
+      maxActive: 0,
+      sql: [],
+      statementCloses: 0,
+      stuck: false,
+      transaction: null,
+    };
 
-      connections.push(fake);
-      open += 1;
-      maxOpen = Math.max(maxOpen, open);
+    connections.push(fake);
+    open += 1;
+    maxOpen = Math.max(maxOpen, open);
 
-      const connection: Connection = {
-        close: () =>
-          native(fake, ["connection.close"], () => {
+    const connection: Connection = {
+      close: () =>
+        native(
+          fake,
+          ["connection.close", `connection.close:${fake.id}`],
+          () => {
             fake.closes += 1;
             open -= 1;
-          }),
-        commit: () =>
-          native(fake, ["commit"], () => {
-            fake.transaction = null;
-          }),
-        createStatement: () =>
-          native(fake, ["statement.create"], () => statement(fake)),
-        rollback: () =>
-          native(fake, ["rollback"], () => {
-            if (!fake.stuck) {
-              fake.transaction = null;
-            }
-          }),
-        setAutoCommit: (enabled) => {
-          events.push(`${fake.id}:autocommit:${enabled}`);
-          check("autocommit");
-          fake.autoCommit = enabled;
-
-          if (!enabled) {
-            fake.transaction = `txn-${fake.id}`;
           }
-        },
-      };
+        ),
+      commit: () =>
+        native(fake, ["commit"], () => {
+          fake.transaction = null;
+        }),
+      createStatement: () =>
+        native(fake, ["statement.create"], () => statement(fake)),
+      rollback: () =>
+        native(fake, ["rollback"], () => {
+          if (!fake.stuck) {
+            fake.transaction = null;
+          }
+        }),
+      setAutoCommit: (enabled) => {
+        events.push(`${fake.id}:autocommit:${enabled}`);
+        const failure = take("autocommit");
 
-      return driverOptions.seamCancel === "connection"
-        ? Object.assign(connection, { cancel: seamCancel(fake) })
-        : connection;
-    });
+        if (failure !== undefined) {
+          throw failure;
+        }
+
+        fake.autoCommit = enabled;
+
+        if (!enabled) {
+          fake.transaction = `txn-${fake.id}`;
+        }
+      },
+    };
+
+    return driverOptions.seamCancel === "connection"
+      ? Object.assign(connection, { cancel: seamCancel(fake) })
+      : connection;
+  });
 
   const database: Database = {
     close: () =>
-      native(undefined, ["database.close"], () => {
-        databaseCloses += 1;
-      }),
-    connect,
+      Effect.runPromise(
+        Effect.suspend(() => {
+          if (
+            driverOptions.requireDrainedDatabase &&
+            (open > 0 || connecting > 0)
+          ) {
+            events.push("database.close");
+
+            return Effect.die(
+              new Error("The database still owns native connections")
+            );
+          }
+
+          return nativeCall(undefined, ["database.close"], () => {
+            databaseCloses += 1;
+          });
+        })
+      ),
+    connect: () =>
+      Effect.runPromise(
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            connecting += 1;
+          }),
+          () => connect,
+          () =>
+            Effect.sync(() => {
+              connecting -= 1;
+            })
+        )
+      ),
   };
 
   const layer = Layer.succeed(
@@ -477,19 +531,15 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     fail: (key: string, error: Failure = adbcError(), skip = 0) => {
       failures.set(key, [...(failures.get(key) ?? []), { error, skip }]);
     },
-    /** Hold calls with this key until `release`; `entered` resolves on the first. */
+    /** Hold calls with this key until `release`; `entered` waits for the first. */
     hold: (key: string) => {
-      const pending = Promise.withResolvers<boolean>();
-      const reached = Promise.withResolvers<boolean>();
-      gates.set(key, pending);
-      entered.set(key, reached);
+      const pending = Latch.makeUnsafe();
+      const reached = Latch.makeUnsafe();
+      gates.set(key, Effect.andThen(reached.open, pending.await));
 
       return {
-        entered: reached.promise,
-        release: () => {
-          gates.delete(key);
-          pending.resolve(true);
-        },
+        entered: reached.await,
+        release: pending.open,
       };
     },
     /** Options passed to `AdbcDriver.open`, one per opened database. */
@@ -512,8 +562,9 @@ export const fakeDriver = (driverOptions: FakeDriverOptions = {}) => {
     get open() {
       return open;
     },
-    /** Resolves once a call with this key has started (no gating). */
-    reached: (key: string) => reachedOf(key).promise,
+    /** Waits for a call with this key to start (no gating). */
+    reached: (key: string) => reachedOf(key).await,
     results,
+    started: (key: string) => seen.get(key)?.isOpen() ?? false,
   };
 };

@@ -12,10 +12,12 @@
  * SQL Snowflake rejects with a generic, sanitized syntax error.
  */
 import type { DataType } from "apache-arrow";
+import { Predicate } from "effect";
 import * as Statement from "effect/sql/Statement";
 
 import * as SnowflakeTypes from "../snowflake-types.ts";
 import { SnowflakeDialect } from "./dialect.ts";
+import { bindNumberAsText } from "./number-bind.ts";
 
 /**
  * A typed bind value fragment, built by `SnowflakeClient.param`.
@@ -54,6 +56,12 @@ const rejectReturning = (
 
 const escape = Statement.defaultEscape('"');
 
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Effect compiles every kind of bind value here.
+const bindPlaceholder = (value: unknown) =>
+  Predicate.isNumber(value) && bindNumberAsText(value)
+    ? "CAST(? AS DOUBLE)"
+    : "?";
+
 // SAFETY: `Statement.Dialect` is a closed union that cannot be extended, and
 // Snowflake is none of its members. Core reads `compiler.dialect` in two
 // places: `compile` special-cases `pg` (empty `IN`) and `mssql` (`OUTPUT` on
@@ -88,7 +96,14 @@ export const makeCompiler = (transform?: (name: string) => string) =>
     onRecordUpdateSingle: (columns, values, returning) => {
       rejectReturning("update", returning);
 
-      return [columns.map((column) => `${column} = ?`).join(", "), values];
+      return [
+        columns
+          .map(
+            (column, index) => `${column} = ${bindPlaceholder(values[index])}`
+          )
+          .join(", "),
+        values,
+      ];
     },
-    placeholder: () => "?",
+    placeholder: (_index, value) => bindPlaceholder(value),
   });

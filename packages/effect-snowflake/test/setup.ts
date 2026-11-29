@@ -4,6 +4,8 @@
  * rejection reaching Node's default handler crashes the process and prints the
  * native message, so none may escape the driver.
  */
+import { beforeAll } from "@effect/vitest";
+import { Effect } from "effect";
 import { afterAll, afterEach, expect } from "vitest";
 
 const escaped: string[] = [];
@@ -12,13 +14,27 @@ const escaped: string[] = [];
 const describeEscape = (kind: string, reason: unknown) =>
   `${kind}: ${reason instanceof Error ? reason.message : String(reason)}`;
 
-process.on("unhandledRejection", (reason) => {
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Node emits the original rejection value.
+const rejection = (reason: unknown) => {
   escaped.push(describeEscape("unhandledRejection", reason));
-});
+};
 
-process.on("uncaughtException", (error) => {
+const exception = (error: Error) => {
   escaped.push(describeEscape("uncaughtException", error));
-});
+};
+
+beforeAll(() =>
+  Effect.gen(function* observeEscapes() {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => process.on("unhandledRejection", rejection)),
+      () => Effect.sync(() => process.off("unhandledRejection", rejection))
+    );
+    yield* Effect.acquireRelease(
+      Effect.sync(() => process.on("uncaughtException", exception)),
+      () => Effect.sync(() => process.off("uncaughtException", exception))
+    );
+  })
+);
 
 const expectNoEscapes = () => {
   expect(escaped.splice(0)).toEqual([]);

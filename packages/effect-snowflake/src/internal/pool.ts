@@ -23,11 +23,21 @@
  *   outside the pool.)
  * - Shutdown is bounded (see {@link make}).
  */
-import { Effect, Exit, Pool, Scope } from "effect";
+import {
+  Cause,
+  Effect,
+  Exit,
+  Fiber,
+  Latch,
+  Pool,
+  Predicate,
+  Ref,
+  Scope,
+} from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 
 import { AdbcDriver } from "../adbc-driver.ts";
-import type { Database } from "../adbc-driver.ts";
+import type { Connection, Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
 import type { SnowflakeClientConfig } from "../snowflake-client.ts";
 import type { SnowflakeError } from "../snowflake-error.ts";
@@ -51,8 +61,6 @@ export interface SnowflakePool {
     Scope.Scope
   >;
   readonly config: ResolvedPoolConfig;
-  /** Connections currently open, leased or idle. */
-  readonly connections: ReadonlySet<PooledConnection.PooledConnection>;
   readonly stats: Effect.Effect<Pool.Stats>;
 }
 
@@ -79,6 +87,86 @@ const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
     Effect.ignore
   );
 
+// Both the pool and the canceller can stop waiting before a login or connection
+// close completes. Count native children from the start of login, not from
+// the point at which their Effect callers receive them.
+const trackConnections = Effect.fnUntraced(function* trackNativeChildren(
+  native: Database,
+  config: ResolvedPoolConfig
+) {
+  const state = yield* Ref.make({ closing: false, pending: 0 });
+  const drained = yield* Latch.make();
+  const runNative = Effect.runPromiseWith(yield* Effect.context<never>());
+
+  const settled = Ref.updateAndGet(state, ({ closing, pending }) => ({
+    closing,
+    pending: pending - 1,
+  })).pipe(
+    Effect.flatMap(({ closing, pending }) =>
+      closing && pending === 0 ? drained.open : Effect.void
+    )
+  );
+
+  // These Effects run at the driver's Promise boundary, independent of the
+  // Effect waiting for the result. Only physical settlement releases a count.
+  const connect = Effect.gen(function* connectNative() {
+    const accepted = yield* Ref.modify(state, (current) =>
+      current.closing
+        ? [false, current]
+        : [true, { closing: false, pending: current.pending + 1 }]
+    );
+
+    if (!accepted) {
+      return yield* driverError(SnowflakeOperation.Closed, "unknown");
+    }
+
+    return yield* Effect.tryPromise(() => native.connect()).pipe(
+      // Preserve the native failure for classification by the caller.
+      Effect.mapError((error) => error.cause),
+      Effect.map((connection): Connection => ({
+        cancel: connection.cancel?.bind(connection),
+        close: () =>
+          runNative(
+            Effect.tryPromise(() => connection.close()).pipe(
+              Effect.mapError((error) => error.cause),
+              // Keep database close best-effort if a child close fails.
+              Effect.ensuring(settled)
+            )
+          ),
+        commit: connection.commit.bind(connection),
+        createStatement: connection.createStatement.bind(connection),
+        rollback: connection.rollback.bind(connection),
+        setAutoCommit: connection.setAutoCommit.bind(connection),
+      })),
+      Effect.onError(() => settled)
+    );
+  });
+
+  const database: Database = {
+    close: native.close.bind(native),
+    connect: () => runNative(connect),
+  };
+
+  const release = closeDatabase(native, config);
+
+  const close = Ref.updateAndGet(state, ({ pending }) => ({
+    closing: true,
+    pending,
+  })).pipe(
+    Effect.flatMap(({ pending }) =>
+      pending === 0
+        ? release
+        : drained.await.pipe(
+            Effect.andThen(release),
+            Effect.forkDetach,
+            Effect.asVoid
+          )
+    )
+  );
+
+  return { close, database };
+});
+
 /**
  * Open the native database and make the pool. Fails only for invalid options or
  * a driver/database that cannot load, never for a failed handshake.
@@ -95,7 +183,8 @@ const closeDatabase = (database: Database, config: ResolvedPoolConfig) =>
  * 3. Outstanding leases are returned and the pool shuts down; a connection
  *    still opening is interrupted (bounded the same way).
  * 4. Cancel requests still running finish (each bounded by `cancelTimeout`)
- *    and the control connection closes; then the database.
+ *    and the control connection closes. The database closes only after every
+ *    native login and connection close settles, in the background if needed.
  *
  * Total: about two `cancelTimeout`s plus the native close calls.
  *
@@ -115,17 +204,18 @@ const makeOwned = Effect.fnUntraced(function* makePool(
     try: () => configuration(options),
   });
 
-  const database = yield* Effect.acquireRelease(
-    Effect.mapError(driver.open(native), (error) => openFailure(error, config)),
-    (resource) => closeDatabase(resource, config)
+  const { database } = yield* Effect.acquireRelease(
+    driver.open(native).pipe(
+      Effect.mapError((error) => openFailure(error, config)),
+      Effect.flatMap((resource) => trackConnections(resource, config))
+    ),
+    (resource) => resource.close
   );
 
   // Closed after the pool and before the database.
   const canceller = yield* Canceller.make(database, config.cancelTimeout, {
     exposeRawCause: config.exposeRawCause,
   });
-
-  yield* Effect.addFinalizer(() => canceller.close);
 
   if (config.warmUpControlConnection) {
     // Interrupted (before the canceller closes) if still opening at shutdown.
@@ -134,18 +224,17 @@ const makeOwned = Effect.fnUntraced(function* makePool(
 
   yield* Canceller.warnIfThreadpoolSmall(config.maxConnections);
 
-  const connections = new Set<PooledConnection.PooledConnection>();
+  const owner = yield* Effect.scope;
+  // Reverse finalizer order: close all connections, release leases, then shut down Effect's pool.
+  const poolOwner = yield* Scope.fork(owner);
+  const leaseOwner = yield* Scope.fork(owner);
+  const connectionOwner = yield* Scope.fork(owner, "parallel");
 
-  // Registered first, so a connection leaves the set after its native close.
   const connect = Effect.gen(function* connect() {
-    const opened: PooledConnection.PooledConnection[] = [];
-
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        for (const connection of opened) {
-          connections.delete(connection);
-        }
-      })
+    // Register first so eviction detaches this child only after the item's native close.
+    const child = yield* Effect.acquireRelease(
+      Scope.fork(connectionOwner),
+      Scope.close
     );
 
     const connection = yield* PooledConnection.make(
@@ -154,8 +243,7 @@ const makeOwned = Effect.fnUntraced(function* makePool(
       canceller
     );
 
-    opened.push(connection);
-    connections.add(connection);
+    yield* Scope.addFinalizer(child, connection.close);
 
     return connection;
   });
@@ -166,32 +254,12 @@ const makeOwned = Effect.fnUntraced(function* makePool(
     min: config.minConnections,
     timeToLive: config.connectionTTL,
     timeToLiveStrategy: "creation",
-  });
+  }).pipe(Scope.provide(poolOwner));
 
-  let open = true;
-
-  // The scope of every lease handed out and not yet returned.
-  const leases = new Set<Scope.Closeable>();
-
-  // Runs before the pool shuts down: new leases fail instead of interrupting,
-  // and no lease holder can keep the pool's shutdown waiting.
-  yield* Effect.addFinalizer(() =>
-    Effect.gen(function* closeConnections() {
-      open = false;
-
-      yield* Effect.forEach(
-        [...connections],
-        (connection) => connection.close,
-        {
-          concurrency: "unbounded",
-          discard: true,
-        }
-      );
-
-      for (const lease of leases) {
-        yield* Scope.close(lease, Exit.void);
-      }
-    })
+  // Refuse new leases before any close starts.
+  const admission = yield* Effect.acquireRelease(
+    Latch.make(true),
+    (gate) => gate.close
   );
 
   // A connection retired during its lease (failed COMMIT and rollback, failed
@@ -203,7 +271,9 @@ const makeOwned = Effect.fnUntraced(function* makePool(
     Effect.suspend(() => {
       const { current } = leased;
 
-      return current !== undefined && current.state.status === "retired" && open
+      return current !== undefined &&
+        current.state.status === "retired" &&
+        admission.isOpen()
         ? Pool.invalidate(pool, current)
         : Effect.void;
     });
@@ -233,16 +303,17 @@ const makeOwned = Effect.fnUntraced(function* makePool(
   const maxAttempts = 2 * config.maxConnections + 2;
 
   const checkout = Effect.gen(function* checkout() {
-    const parent = yield* Effect.scope;
-
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (!open) {
+      if (!admission.isOpen()) {
         return yield* driverError(SnowflakeOperation.Closed, "unknown");
       }
 
-      // Each attempt leases into its own scope, so a rejected connection is
-      // released (and closed) before the next attempt opens a replacement.
-      const scope = yield* Scope.fork(parent);
+      // Borrower release detaches this child from the pool; shutdown closes any still attached.
+      const scope = yield* Effect.acquireRelease(
+        Scope.fork(leaseOwner),
+        Scope.close
+      );
+
       const leased: Leased = { current: undefined };
 
       // Registered first, so it runs after the pool took the connection back.
@@ -253,13 +324,7 @@ const makeOwned = Effect.fnUntraced(function* makePool(
         Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
       );
 
-      if (reusable && open) {
-        leases.add(scope);
-        yield* Scope.addFinalizer(
-          scope,
-          Effect.sync(() => leases.delete(scope))
-        );
-
+      if (reusable && admission.isOpen()) {
         return connection;
       }
 
@@ -271,14 +336,14 @@ const makeOwned = Effect.fnUntraced(function* makePool(
     return yield* driverError(SnowflakeOperation.PoolAcquire, "connection");
   });
 
-  // As PgPool: the attempt runs in a child scope, so a timeout or failure
-  // gives back any lease it already took instead of leaving it to the caller.
   const acquire = Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* leaseWithTimeout() {
-      const scope = yield* Scope.fork(yield* Effect.scope);
+      const lifetime = yield* Scope.fork(yield* Effect.scope, "sequential");
+      // Close in reverse order: interrupt and join validation before giving its item back.
+      const resources = yield* Scope.fork(lifetime);
 
-      return yield* checkout.pipe(
-        Scope.provide(scope),
+      const worker = yield* checkout.pipe(
+        Scope.provide(resources),
         Effect.timeoutOrElse({
           duration: config.acquireTimeout,
           orElse: () =>
@@ -286,8 +351,21 @@ const makeOwned = Effect.fnUntraced(function* makePool(
               driverError(SnowflakeOperation.PoolAcquire, "connection")
             ),
         }),
-        restore,
-        Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+        Effect.forkIn(lifetime)
+      );
+
+      return yield* restore(Fiber.await(worker)).pipe(
+        Effect.flatMap((exit) => {
+          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+            return exit;
+          }
+
+          return Predicate.isTagged(lifetime.state, "Closed") ||
+            (Exit.isSuccess(exit) && !admission.isOpen())
+            ? Effect.fail(driverError(SnowflakeOperation.Closed, "unknown"))
+            : exit;
+        }),
+        Effect.onError((cause) => Scope.close(lifetime, Exit.failCause(cause)))
       );
     })
   );
@@ -311,7 +389,6 @@ const makeOwned = Effect.fnUntraced(function* makePool(
   return {
     acquire,
     config,
-    connections,
     stats: Pool.stats(pool),
   } satisfies SnowflakePool;
 });
@@ -323,8 +400,12 @@ const makeOwned = Effect.fnUntraced(function* makePool(
 export const make = (
   options: SnowflakeClientConfig
 ): Effect.Effect<SnowflakePool, SqlError, Scope.Scope | AdbcDriver> =>
-  Effect.gen(function* makeInOwnScope() {
-    const owned = yield* Scope.fork(yield* Effect.scope, "sequential");
+  Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* makeInOwnScope() {
+      const owned = yield* Scope.fork(yield* Effect.scope, "sequential");
 
-    return yield* Scope.provide(makeOwned(options), owned);
-  });
+      return yield* restore(Scope.provide(makeOwned(options), owned)).pipe(
+        Effect.onError((cause) => Scope.close(owned, Exit.failCause(cause)))
+      );
+    })
+  );

@@ -1,7 +1,18 @@
 import { it } from "@effect/vitest";
-import { Int64, Table, tableFromArrays, Utf8 } from "apache-arrow";
-import { Effect, Exit, Fiber, Scope, Stream } from "effect";
-import { MaxOpsBeforeYield } from "effect/Scheduler";
+import {
+  Field,
+  Int64,
+  makeData,
+  RecordBatch,
+  Schema,
+  Struct,
+  Table,
+  tableFromArrays,
+  Utf8,
+} from "apache-arrow";
+import { Cause, Effect, Exit, Fiber, Scope, Stream } from "effect";
+import { constVoid } from "effect/Function";
+import { MaxOpsBeforeYield, MixedScheduler, Scheduler } from "effect/Scheduler";
 import {
   ConnectionError,
   SqlSyntaxError,
@@ -228,6 +239,54 @@ describe("pooled connection", () => {
   );
 
   it.effect(
+    "keeps positions when an IPC batch has duplicate column names",
+    () =>
+      Effect.gen(function* duplicateColumns() {
+        const fake = fakeDriver();
+
+        const original = tableFromArrays({
+          number: Int32Array.of(1),
+          text: ["x"],
+        });
+
+        const fields = original.schema.fields.map(
+          (field) => new Field("A", field.type, field.nullable, field.metadata)
+        );
+
+        const schema = new Schema(fields);
+
+        const batch = new RecordBatch(
+          schema,
+          makeData({
+            children: original.batches.flatMap(({ data }) => data.children),
+            length: 1,
+            type: new Struct(fields),
+          })
+        );
+
+        // Give the IPC writer the correct schema; its reader hits Arrow's merge.
+        Object.assign(batch, { schema });
+        fake.results.set("duplicates", new Table(schema, [batch]));
+
+        const connection = yield* open(fake);
+
+        expect(
+          yield* connection.execute("duplicates", [], noTransform)
+        ).toEqual([{ A: "x" }]);
+        expect(yield* connection.executeValues("duplicates", [])).toEqual([
+          [1, "x"],
+        ]);
+        expect(
+          yield* Stream.runCollect(
+            connection.executeStream("duplicates", [], noTransform)
+          )
+        ).toEqual([{ A: "x" }]);
+        const raw = yield* connection.arrow.query("duplicates");
+        expect(raw.getChildAt(0)?.get(0)).toBe(1);
+      })
+  );
+
+  it.effect(
     "returns the Arrow table from executeRaw, keeping empty schemas",
     () =>
       Effect.gen(function* raw() {
@@ -398,9 +457,9 @@ describe("pooled connection", () => {
         Stream.runDrain(connection.arrow.stream("many"))
       );
 
-      yield* Effect.promise(() => held.entered);
+      yield* held.entered;
       const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
-      held.release();
+      yield* held.release;
       yield* Fiber.join(interrupting);
 
       expect(connection.state.status).toBe("quarantined");
@@ -439,6 +498,80 @@ describe("pooled connection", () => {
     })
   );
 
+  it.effect(
+    "hands the permit on in FIFO order past an interrupted waiter",
+    () =>
+      Effect.gen(function* fifoHandoff() {
+        const fake = fakeDriver();
+        const connection = yield* open(fake);
+        const held = fake.hold("query:first");
+
+        const query = (sql: string) =>
+          Effect.forkChild(connection.arrow.query(sql));
+
+        const first = yield* query("first");
+        yield* held.entered;
+
+        const second = yield* query("second");
+        yield* until(() => connection.permitUsers === 2);
+        // The pull's caller scope outlives the interrupted waiter.
+        const pull = yield* Stream.toPull(connection.arrow.stream("cancelled"));
+        const cancelled = yield* Effect.forkChild(pull);
+        yield* until(() => connection.permitUsers === 3);
+        const fourth = yield* query("fourth");
+        yield* until(() => connection.permitUsers === 4);
+
+        yield* Fiber.interrupt(cancelled);
+        const exit = yield* Fiber.await(cancelled);
+        yield* held.release;
+        yield* Fiber.joinAll([first, second, fourth]);
+        yield* connection.retireIfBusy;
+        expect(connection.state.status).toBe("healthy");
+        expect(
+          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+        ).toBe(true);
+        expect(fake.connections[0]?.sql).toEqual([
+          "SELECT CURRENT_SESSION()",
+          "first",
+          "second",
+          "fourth",
+        ]);
+        expect(fake.connections[0]?.maxActive).toBe(1);
+      })
+  );
+
+  it.effect(
+    "holds the stream permit through reader cleanup in a parallel scope",
+    () =>
+      Effect.gen(function* parallelStreamRelease() {
+        const fake = fakeDriver();
+        const connection = yield* open(fake);
+        const scope = yield* Scope.fork(yield* Effect.scope, "parallel");
+
+        const pull = yield* Stream.toPull(connection.arrow.stream("many")).pipe(
+          Scope.provide(scope)
+        );
+
+        yield* pull;
+        const commit = yield* Effect.forkChild(connection.transaction.commit);
+        yield* until(() => connection.permitUsers === 2);
+        const held = fake.hold("reader.close");
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+        yield* held.entered;
+        const streamingDuringRelease = connection.state.streaming;
+        yield* held.release;
+        yield* Fiber.join(closing);
+        yield* Fiber.join(commit);
+
+        expect(streamingDuringRelease).toBe(true);
+        expect(fake.events.slice(-3)).toEqual([
+          "1:reader.close",
+          "1:statement.close",
+          "1:commit",
+        ]);
+      })
+  );
+
   it.effect("runs transaction primitives with their operation labels", () =>
     Effect.gen(function* transaction() {
       const fake = fakeDriver();
@@ -475,6 +608,86 @@ describe("pooled connection", () => {
       yield* connection.retire;
       expect(connection.state.status).toBe("retired");
     })
+  );
+
+  it.effect("does not change autocommit on a closed native connection", () =>
+    Effect.gen(function* closeBeforeAutoCommit() {
+      const fake = fakeDriver();
+      const connection = yield* open(fake);
+      const [native] = fake.connections;
+      const scheduler = new MixedScheduler("async", () => constVoid);
+
+      const begin = connection.transaction.begin.pipe(
+        Effect.provideService(Scheduler, scheduler),
+        Effect.forkChild({ startImmediately: true })
+      );
+
+      // Locate the last scheduler step before setAutoCommit using one successful begin.
+      let steps = 0;
+      scheduler.shouldYield = () => {
+        if (native?.autoCommit) {
+          steps += 1;
+        }
+
+        return false;
+      };
+
+      yield* Fiber.join(yield* begin);
+      expect(native?.autoCommit).toBe(false);
+      yield* connection.transaction.restoreAutoCommit;
+      const from = fake.events.length;
+      scheduler.shouldYield = () => {
+        steps -= 1;
+
+        return steps === 0;
+      };
+
+      const paused = yield* begin;
+      expect(steps).toBe(0);
+      expect(native?.autoCommit).toBe(true);
+      yield* connection.close;
+      expect(native?.closes).toBe(1);
+      paused.currentDispatcher.flush();
+      const exit = yield* Fiber.await(paused);
+
+      expect(fake.events.slice(from)).toEqual(["1:connection.close"]);
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toMatchObject({
+        reason: { operation: SnowflakeOperation.Closed },
+      });
+    })
+  );
+
+  it.effect.each(["succeeds", "throws"])(
+    "records the outcome when setAutoCommit %s just before interruption",
+    (outcome) =>
+      Effect.gen(function* interruptAfterAutoCommit() {
+        const fake = fakeDriver();
+        const connection = yield* open(fake);
+        const [native] = fake.connections;
+        const scheduler = new MixedScheduler();
+
+        if (outcome === "throws") {
+          fake.fail("autocommit", adbcError());
+        }
+
+        scheduler.shouldYield = () =>
+          fake.events.at(-1) === "1:autocommit:false";
+
+        const begin = yield* connection.transaction.begin.pipe(
+          Effect.provideService(Scheduler, scheduler),
+          Effect.forkChild({ startImmediately: true })
+        );
+
+        expect(fake.events.at(-1)).toBe("1:autocommit:false");
+        scheduler.shouldYield = () => false;
+        yield* Fiber.interrupt(begin);
+        expect(Exit.hasInterrupts(yield* Fiber.await(begin))).toBe(true);
+        expect(connection.state.autoCommit).toBe(native?.autoCommit);
+        expect(connection.state.autoCommit).toBe(outcome === "throws");
+        expect(connection.state.status).toBe(
+          outcome === "throws" ? "quarantined" : "healthy"
+        );
+      })
   );
 
   it.effect("revalidates a quarantined connection", () =>
@@ -549,20 +762,35 @@ describe("pooled connection", () => {
       const connection = yield* Scope.provide(open(fake), scope);
       const held = fake.hold("execute");
       const running = yield* Effect.forkChild(connection.arrow.execute("slow"));
-      yield* Effect.promise(() => held.entered);
+      yield* held.entered;
 
       expect(connection.state.inFlight).toBeDefined();
+
+      const queued = yield* Effect.forEach(["queued A", "queued B"], (sql) =>
+        Effect.forkChild(Effect.flip(connection.arrow.query(sql)))
+      );
+
+      yield* until(() => connection.permitUsers === 3);
       const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
-      yield* Effect.yieldNow;
+
+      for (const waiter of queued) {
+        expect((yield* Fiber.join(waiter)).reason.operation).toBe(
+          SnowflakeOperation.Closed
+        );
+      }
 
       expect(fake.connections[0]?.closes).toBe(0);
       // Closing fails the waiting caller at once; the native close waits.
       const aborted = yield* Effect.flip(Fiber.join(running));
 
       expect(aborted.reason.operation).toBe(SnowflakeOperation.Closed);
-      held.release();
+      yield* held.release;
       yield* Fiber.join(closing);
       expect(fake.connections[0]?.closes).toBe(1);
+      expect(fake.connections[0]?.sql).toEqual([
+        "SELECT CURRENT_SESSION()",
+        "slow",
+      ]);
       expect(connection.state.inFlight).toBeUndefined();
 
       const closed = yield* Effect.flip(connection.arrow.query("select 1"));
@@ -573,6 +801,50 @@ describe("pooled connection", () => {
 });
 
 describe("pooled connection shutdown order", () => {
+  for (const leader of ["explicit close", "scope shutdown"] as const) {
+    it.effect(
+      `both callers wait for one native close when ${leader} starts first`,
+      () =>
+        Effect.gen(function* concurrentClose() {
+          const fake = fakeDriver();
+          const scope = yield* Scope.fork(yield* Effect.scope);
+          const connection = yield* Scope.provide(open(fake), scope);
+          const held = fake.hold("connection.close:1");
+          const shutdown = Scope.close(scope, Exit.void);
+
+          const start = (close: Effect.Effect<void>) =>
+            close.pipe(
+              Effect.map(() => fake.connections[0]?.closes),
+              Effect.forkChild({ startImmediately: true })
+            );
+
+          const explicitFirst = leader === "explicit close";
+
+          const first = yield* start(
+            explicitFirst ? connection.close : shutdown
+          );
+
+          yield* held.entered;
+
+          const second = yield* start(
+            explicitFirst ? shutdown : connection.close
+          );
+
+          const whileHeld = [first.pollUnsafe(), second.pollUnsafe()];
+
+          yield* held.release;
+          expect(whileHeld).toEqual([undefined, undefined]);
+          expect(yield* Fiber.join(first)).toBe(1);
+          expect(yield* Fiber.join(second)).toBe(1);
+
+          yield* connection.close;
+          expect(
+            fake.events.filter((event) => event === "1:connection.close")
+          ).toHaveLength(1);
+        })
+    );
+  }
+
   // Shutdown fails the waiting caller (whose scope then releases the
   // statement behind the in-flight call) and waits for the call itself; the
   // reader that arrives late must still be released before its statement.
@@ -587,10 +859,10 @@ describe("pooled connection shutdown order", () => {
           const held = fake.hold("query:SELECT slow");
 
           const running = yield* Effect.forkChild(
-            Effect.exit(connection.arrow.query("SELECT slow"))
+            Effect.flip(connection.arrow.query("SELECT slow"))
           );
 
-          yield* Effect.promise(() => held.entered);
+          yield* held.entered;
           const mark = fake.events.length;
 
           const closing = yield* Effect.forkChild(
@@ -598,13 +870,12 @@ describe("pooled connection shutdown order", () => {
           );
 
           yield* Effect.yieldNow;
-          held.release();
+          yield* held.release;
           yield* Fiber.join(closing);
-          yield* Fiber.join(running);
-          yield* Effect.promise(() =>
-            until(() => fake.connections[0]?.closes === 1)
-          );
+          const failure = yield* Fiber.join(running);
+          yield* until(() => fake.connections[0]?.closes === 1);
 
+          expect(failure.reason.operation).toBe(SnowflakeOperation.Closed);
           expect(
             fake.events
               .slice(mark)

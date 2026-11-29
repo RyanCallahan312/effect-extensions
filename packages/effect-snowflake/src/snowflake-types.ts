@@ -68,7 +68,9 @@ import type {
   Schema as ArrowSchema,
   Timestamp,
 } from "apache-arrow";
-import { Predicate, Result, Schema } from "effect";
+import { Option, Predicate, Result, Schema } from "effect";
+
+import { bindNumberAsText } from "./internal/number-bind.ts";
 
 /**
  * A decoded cell. Hooks in {@link DecodeOptions} may also return `Date`.
@@ -233,11 +235,12 @@ export interface ParameterMappingEntry {
  */
 export const parameterMapping: readonly ParameterMappingEntry[] = [
   { arrow: "Utf8 string", javascript: "string" },
-  { arrow: "Int64", javascript: "number (safe integer)" },
+  { arrow: "Int64", javascript: "number (integer within signed 64-bit range)" },
   {
-    arrow: "Float64",
-    javascript: "number (fractional, unsafe, NaN, ±Infinity)",
+    arrow: "Utf8 numeric text",
+    javascript: "number (fractional or finite integer outside int64)",
   },
+  { arrow: "Float64", javascript: "number (NaN, ±Infinity, -0)" },
   { arrow: "Int64", javascript: "bigint within the signed 64-bit range" },
   { arrow: "Utf8 decimal text", javascript: "bigint outside the 64-bit range" },
   { arrow: "Bool", javascript: "boolean" },
@@ -291,42 +294,48 @@ export const param = <T extends DataType>(
   value,
 });
 
+const ownParameterField = (
+  // oxlint-disable-next-line anti-slop/no-object-parameters -- Reads from an untrusted bind object without invoking getters.
+  input: object,
+  key: string
+) => {
+  const descriptor = Object.getOwnPropertyDescriptor(input, key);
+
+  return descriptor !== undefined && Object.hasOwn(descriptor, "value")
+    ? descriptor
+    : undefined;
+};
+
+const readParameterBrand = Option.liftThrowable(
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Narrows an untrusted value before reading its brand.
+  (input: unknown) =>
+    Predicate.isObject(input) &&
+    ownParameterField(input, TypedParameterTypeId)?.value ===
+      TypedParameterTypeId
+);
+
 /**
  * @since 0.4.0
  */
 export const isTypedParameter = (input: unknown): input is TypedParameter =>
-  Predicate.hasProperty(input, TypedParameterTypeId);
-
-/** Runs a pure step, turning a thrown `SnowflakeTypesError` into a `Result`. */
-const guard = <A>(evaluate: () => A): Result.Result<A, SnowflakeTypesError> => {
-  try {
-    return Result.succeed(evaluate());
-  } catch (error) {
-    if (error instanceof SnowflakeTypesError) {
-      return Result.fail(error);
-    }
-
-    throw error;
-  }
-};
+  Option.getOrElse(readParameterBrand(input), () => false);
 
 type Reader = (index: number) => Value;
 
 /** Planned once per column from its type; called once per chunk. */
-type ColumnDecoder = (data: Data) => Reader;
+type ColumnDecoder = (data: Data) => Result.Result<Reader, SnowflakeTypesError>;
 
-const invalidData = (): never => {
-  throw new SnowflakeTypesError({
+const invalidData = () =>
+  new SnowflakeTypesError({
     message: "Arrow data does not match its type",
     reason: "InvalidArrowData",
   });
-};
 
-const childAt = (data: Data, index: number): Data =>
-  data.children[index] ?? invalidData();
+const childAt = (data: Data, index: number) =>
+  Result.fromNullishOr(data.children[index], invalidData);
 
-const fieldAt = (fields: readonly Field[], index: number): Field =>
-  fields[index] ?? invalidData();
+const fieldAt = (fields: readonly Field[], index: number) =>
+  Result.fromNullishOr(fields[index], invalidData);
 
 const BIT_MASKS = [1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -337,20 +346,27 @@ const isBitSet = (bitmap: Uint8Array, bit: number): boolean =>
   1;
 
 /** Wraps a reader with the chunk's validity bitmap only when it has nulls. */
-const withNulls =
+const nullReader = (data: Data, read: Reader): Reader => {
+  const bitmap: Uint8Array | undefined = data.nullBitmap;
+
+  if (data.nullCount === 0 || bitmap === undefined || bitmap.length === 0) {
+    return read;
+  }
+
+  const { offset } = data;
+
+  return (index) => (isBitSet(bitmap, offset + index) ? read(index) : null);
+};
+
+const withNullsResult =
   (plan: ColumnDecoder): ColumnDecoder =>
-  (data) => {
-    const read = plan(data);
-    const bitmap: Uint8Array | undefined = data.nullBitmap;
+  (data) =>
+    Result.map(plan(data), (read) => nullReader(data, read));
 
-    if (data.nullCount === 0 || bitmap === undefined || bitmap.length === 0) {
-      return read;
-    }
-
-    const { offset } = data;
-
-    return (index) => (isBitSet(bitmap, offset + index) ? read(index) : null);
-  };
+const withNulls =
+  (plan: (data: Data) => Reader): ColumnDecoder =>
+  (data) =>
+    Result.succeed(nullReader(data, plan(data)));
 
 const setField = (target: Row, name: string, value: Value) => {
   if (name === "__proto__") {
@@ -524,19 +540,20 @@ const bytesReader = (data: Data) => {
   };
 };
 
-const decodeVector = (vector: Vector, decoder: ColumnDecoder): Value[] => {
-  const values: Value[] = [];
+const decodeVector = (vector: Vector, decoder: ColumnDecoder) =>
+  Result.gen(function* decodeChunks() {
+    const values: Value[] = [];
 
-  for (const chunk of vector.data) {
-    const read = decoder(chunk);
+    for (const chunk of vector.data) {
+      const read = yield* decoder(chunk);
 
-    for (let index = 0; index < chunk.length; index += 1) {
-      values.push(read(index));
+      for (let index = 0; index < chunk.length; index += 1) {
+        values.push(read(index));
+      }
     }
-  }
 
-  return values;
-};
+    return values;
+  });
 
 const viaArrowGet = withNulls((data) => {
   const vector = makeVector(data);
@@ -704,126 +721,163 @@ const planList = (
   child: ColumnDecoder,
   bounds: (data: Data) => (index: number) => readonly [number, number]
 ): ColumnDecoder =>
-  withNulls((data) => {
-    const read = child(childAt(data, 0));
-    const range = bounds(data);
+  withNullsResult((data) =>
+    Result.gen(function* readList() {
+      const read = yield* Result.flatMap(childAt(data, 0), child);
+      const range = bounds(data);
 
-    return (index) => {
-      const [start, end] = range(index);
-      const items: Value[] = [];
+      return (index: number) => {
+        const [start, end] = range(index);
+        const items: Value[] = [];
 
-      for (let item = start; item < end; item += 1) {
-        items.push(read(item));
-      }
+        for (let item = start; item < end; item += 1) {
+          items.push(read(item));
+        }
 
-      return items;
-    };
-  });
+        return items;
+      };
+    })
+  );
 
 const planDictionary = (decodeValue: ColumnDecoder): ColumnDecoder => {
   let cachedDictionary: Vector | undefined;
   let cachedValues: Value[] = [];
 
-  return withNulls((data) => {
-    const dictionary: Vector | undefined = data.dictionary;
+  return withNullsResult((data) =>
+    Result.gen(function* readDictionary() {
+      const dictionary: Vector | undefined = data.dictionary;
 
-    if (dictionary === undefined) {
-      return invalidData();
-    }
+      if (dictionary === undefined) {
+        return yield* Result.fail(invalidData());
+      }
 
-    if (dictionary !== cachedDictionary) {
-      cachedValues = decodeVector(dictionary, decodeValue);
-      cachedDictionary = dictionary;
-    }
+      if (dictionary !== cachedDictionary) {
+        cachedValues = yield* decodeVector(dictionary, decodeValue);
+        cachedDictionary = dictionary;
+      }
 
-    const values = cachedValues;
-    const indices: Int32Array | BigInt64Array = data.values;
+      const values = cachedValues;
+      const indices: Int32Array | BigInt64Array = data.values;
 
-    return (index) => values[Number(indices[index] ?? 0)] ?? null;
-  });
+      return (index: number) => values[Number(indices[index] ?? 0)] ?? null;
+    })
+  );
 };
 
 const planStruct = (
   fields: readonly Field[],
-  plan: (field: Field) => ColumnDecoder
+  decoders: readonly ColumnDecoder[]
 ): ColumnDecoder => {
   const names = fields.map((child) => child.name);
-  const decoders = fields.map(plan);
 
-  return withNulls((data) => {
-    const readers = decoders.map((decode, index) =>
-      decode(childAt(data, index))
+  return withNullsResult((data) =>
+    Result.gen(function* readStruct() {
+      const readers: Reader[] = [];
+
+      for (const [index, decode] of decoders.entries()) {
+        readers.push(yield* Result.flatMap(childAt(data, index), decode));
+      }
+
+      return (index: number) => {
+        const value: Row = {};
+
+        let column = 0;
+
+        for (const read of readers) {
+          setField(value, names[column] ?? "", read(index));
+          column += 1;
+        }
+
+        return value;
+      };
+    })
+  );
+};
+
+const planMap = (entries: Field, plan: PlanField) =>
+  Result.gen(function* planEntries() {
+    const entryFields: readonly Field[] = entries.type.children;
+    const decodeKey = yield* Result.flatMap(fieldAt(entryFields, 0), plan);
+    const decodeValue = yield* Result.flatMap(fieldAt(entryFields, 1), plan);
+
+    return withNullsResult((data) =>
+      Result.gen(function* readMap() {
+        const entryData = yield* childAt(data, 0);
+
+        const readKey = yield* Result.flatMap(childAt(entryData, 0), decodeKey);
+
+        const readValue = yield* Result.flatMap(
+          childAt(entryData, 1),
+          decodeValue
+        );
+
+        const range = offsetBounds(data);
+
+        return (index: number) => {
+          const [start, end] = range(index);
+          const pairs: Value[] = [];
+
+          for (let entry = start; entry < end; entry += 1) {
+            pairs.push([readKey(entry), readValue(entry)]);
+          }
+
+          return pairs;
+        };
+      })
     );
-
-    return (index) => {
-      const value: Row = {};
-
-      let column = 0;
-
-      for (const read of readers) {
-        setField(value, names[column] ?? "", read(index));
-        column += 1;
-      }
-
-      return value;
-    };
   });
-};
 
-const planMap = (
-  entries: Field,
-  plan: (field: Field) => ColumnDecoder
-): ColumnDecoder => {
-  const entryFields: readonly Field[] = entries.type.children;
-  const decodeKey = plan(fieldAt(entryFields, 0));
-  const decodeValue = plan(fieldAt(entryFields, 1));
-
-  return withNulls((data) => {
-    const entryData = childAt(data, 0);
-    const readKey = decodeKey(childAt(entryData, 0));
-    const readValue = decodeValue(childAt(entryData, 1));
-    const range = offsetBounds(data);
-
-    return (index) => {
-      const [start, end] = range(index);
-      const pairs: Value[] = [];
-
-      for (let entry = start; entry < end; entry += 1) {
-        pairs.push([readKey(entry), readValue(entry)]);
-      }
-
-      return pairs;
-    };
-  });
-};
+type PlanField = (
+  field: Field
+) => Result.Result<ColumnDecoder, SnowflakeTypesError>;
 
 const planNested = (
   type: DataType,
-  plan: (field: Field) => ColumnDecoder
-): ColumnDecoder | undefined => {
+  plan: PlanField
+): ReturnType<PlanField> | undefined => {
   if (DataType.isDictionary(type)) {
-    return planDictionary(plan(new Field("", type.dictionary, true)));
+    return Result.map(
+      plan(new Field("", type.dictionary, true)),
+      planDictionary
+    );
   }
 
   if (DataType.isStruct(type)) {
-    return planStruct(type.children, plan);
+    return Result.gen(function* planFields() {
+      const decoders: ColumnDecoder[] = [];
+
+      for (const field of type.children) {
+        decoders.push(yield* plan(field));
+      }
+
+      return planStruct(type.children, decoders);
+    });
   }
 
   if (DataType.isList(type) || DataType.isLargeList(type)) {
-    return planList(plan(fieldAt(type.children, 0)), offsetBounds);
+    return Result.map(
+      Result.flatMap(fieldAt(type.children, 0), plan),
+      (child) => planList(child, offsetBounds)
+    );
   }
 
   if (DataType.isFixedSizeList(type)) {
     const size = type.listSize;
 
-    return planList(
-      plan(fieldAt(type.children, 0)),
-      () => (index) => [index * size, (index + 1) * size] as const
+    return Result.map(
+      Result.flatMap(fieldAt(type.children, 0), plan),
+      (child) =>
+        planList(
+          child,
+          () => (index) => [index * size, (index + 1) * size] as const
+        )
     );
   }
 
   if (DataType.isMap(type)) {
-    return planMap(fieldAt(type.children, 0), plan);
+    return Result.flatMap(fieldAt(type.children, 0), (entries) =>
+      planMap(entries, plan)
+    );
   }
 
   return undefined;
@@ -834,38 +888,44 @@ const planField = (
   field: Field,
   options: DecodeOptions,
   columnIndex: number
-): ColumnDecoder => {
+): ReturnType<PlanField> => {
   const { type } = field;
 
   if (DataType.isNull(type)) {
-    return () => () => null;
+    return Result.succeed(() => Result.succeed(() => null));
   }
 
   if (DataType.isBool(type)) {
-    return withNulls((data) => {
-      const bits: Uint8Array = data.values;
-      const { offset } = data;
+    return Result.succeed(
+      withNulls((data) => {
+        const bits: Uint8Array = data.values;
+        const { offset } = data;
 
-      return (index) => isBitSet(bits, offset + index);
-    });
+        return (index) => isBitSet(bits, offset + index);
+      })
+    );
   }
 
   const planned =
     planNumber(type, options) ??
     planBytes(field) ??
-    planTemporal(type, options) ??
-    planNested(type, (child) => planField(child, options, columnIndex));
+    planTemporal(type, options);
 
   if (planned !== undefined) {
-    return planned;
+    return Result.succeed(planned);
   }
 
-  throw new SnowflakeTypesError({
-    arrowType: String(type),
-    columnIndex,
-    message: "Arrow type is not supported",
-    reason: "UnsupportedArrowType",
-  });
+  return (
+    planNested(type, (child) => planField(child, options, columnIndex)) ??
+    Result.fail(
+      new SnowflakeTypesError({
+        arrowType: String(type),
+        columnIndex,
+        message: "Arrow type is not supported",
+        reason: "UnsupportedArrowType",
+      })
+    )
+  );
 };
 
 /**
@@ -896,82 +956,82 @@ export const makeDecoder = (
   schema: ArrowSchema,
   options: DecodeOptions = {}
 ): Result.Result<RowDecoder, SnowflakeTypesError> =>
-  guard(() => {
+  Result.gen(function* planColumns() {
     const columns = schema.fields.map((field) => field.name);
+    const decoders: ColumnDecoder[] = [];
 
-    const decoders = schema.fields.map((field, columnIndex) =>
-      planField(field, options, columnIndex)
-    );
+    for (const [columnIndex, field] of schema.fields.entries()) {
+      decoders.push(yield* planField(field, options, columnIndex));
+    }
 
     // Arrow JS merges same-named fields when it builds a batch (also when
     // reading IPC), so a duplicate column's schema type can disagree with its
     // data. Trust the child data's own type then.
-    const decoderFor = (columnIndex: number, data: Data) => {
-      const field = fieldAt(schema.fields, columnIndex);
+    const readerFor = (batch: RecordBatch, index: number) =>
+      Result.gen(function* readColumn() {
+        const data = yield* childAt(batch.data, index);
+        const field = yield* fieldAt(schema.fields, index);
 
-      return data.type === field.type ||
-        util.compareTypes(data.type, field.type)
-        ? (decoders[columnIndex] ?? invalidData())
-        : planField(
-            new Field(field.name, data.type, true, field.metadata),
-            options,
-            columnIndex
-          );
-    };
+        const decode =
+          data.type === field.type || util.compareTypes(data.type, field.type)
+            ? yield* Result.fromNullishOr(decoders[index], invalidData)
+            : yield* planField(
+                new Field(field.name, data.type, true, field.metadata),
+                options,
+                index
+              );
 
-    const readersOf = (batch: RecordBatch) =>
-      columns.map((_, index) => {
-        const data = childAt(batch.data, index);
-
-        return decoderFor(index, data)(data);
+        return yield* decode(data);
       });
 
     const fill = <A>(
       batch: RecordBatch,
       make: () => A,
       set: (target: A, column: number, value: Value) => void
-    ): A[] => {
-      const rows: A[] = [];
+    ) =>
+      Result.gen(function* fillRows() {
+        const rows: A[] = [];
+        const readers: Reader[] = [];
 
-      for (let row = 0; row < batch.numRows; row += 1) {
-        rows.push(make());
-      }
-
-      for (const [column, read] of readersOf(batch).entries()) {
-        let row = 0;
-
-        for (const target of rows) {
-          set(target, column, read(row));
-          row += 1;
+        for (let row = 0; row < batch.numRows; row += 1) {
+          rows.push(make());
         }
-      }
 
-      return rows;
-    };
+        for (let column = 0; column < columns.length; column += 1) {
+          readers.push(yield* readerFor(batch, column));
+        }
+
+        for (const [column, read] of readers.entries()) {
+          let row = 0;
+
+          for (const target of rows) {
+            set(target, column, read(row));
+            row += 1;
+          }
+        }
+
+        return rows;
+      });
 
     return {
       columns,
       rows: (batch) =>
-        guard(() =>
-          fill<Row>(
-            batch,
-            () => ({}),
-            (target, column, value) => {
-              setField(target, columns[column] ?? "", value);
-            }
-          )
+        fill<Row>(
+          batch,
+          () => ({}),
+          (target, column, value) => {
+            setField(target, columns[column] ?? "", value);
+          }
         ),
       values: (batch) =>
-        guard(() =>
-          fill<Value[]>(
-            batch,
-            () => [],
-            (target, column, value) => {
-              target[column] = value;
-            }
-          )
+        fill<Value[]>(
+          batch,
+          () => [],
+          (target, column, value) => {
+            target[column] = value;
+          }
         ),
-    };
+    } satisfies RowDecoder;
   });
 
 const decodeAll = <A>(
@@ -982,22 +1042,17 @@ const decodeAll = <A>(
     batch: RecordBatch
   ) => Result.Result<A[], SnowflakeTypesError>
 ): Result.Result<readonly A[], SnowflakeTypesError> =>
-  Result.flatMap(makeDecoder(table.schema, options), (decoder) => {
+  Result.gen(function* decodeBatches() {
+    const decoder = yield* makeDecoder(table.schema, options);
     const out: A[] = [];
 
     for (const batch of table.batches) {
-      const decoded = decode(decoder, batch);
-
-      if (Result.isFailure(decoded)) {
-        return decoded;
-      }
-
-      for (const row of decoded.success) {
+      for (const row of yield* decode(decoder, batch)) {
         out.push(row);
       }
     }
 
-    return Result.succeed(out);
+    return out;
   });
 
 /**
@@ -1066,10 +1121,19 @@ const kindOf = (value: unknown): string => {
   return Array.isArray(value) ? "array" : "object";
 };
 
-const encodeNumber = (value: number) =>
-  Number.isSafeInteger(value) && !Object.is(value, -0)
+const encodeNumber = (value: number) => {
+  if (bindNumberAsText(value)) {
+    const text = Number.isInteger(value)
+      ? BigInt(value).toString()
+      : String(value);
+
+    return vectorFromArray([text], new Utf8());
+  }
+
+  return Number.isInteger(value) && !Object.is(value, -0)
     ? vectorFromArray([BigInt(value)], new Int64())
     : vectorFromArray([value], new Float64());
+};
 
 const encodeBigInt = (value: bigint) =>
   value >= INT64_MIN && value <= INT64_MAX
@@ -1077,13 +1141,11 @@ const encodeBigInt = (value: bigint) =>
     : vectorFromArray([value.toString()], new Utf8());
 
 const encodeDate = (value: Date, index: number) => {
-  const time = value.getTime();
+  const time = Date.prototype.getTime.call(value);
 
-  if (Number.isNaN(time)) {
-    throw parameterError(index, "InvalidParameter", "Date");
-  }
-
-  return vectorFromArray([time], new TimestampMillisecond("UTC"));
+  return Number.isNaN(time)
+    ? Result.fail(parameterError(index, "InvalidParameter", "Date"))
+    : Result.succeed(vectorFromArray([time], new TimestampMillisecond("UTC")));
 };
 
 // Largest relative rounding error accepted per float precision: half and
@@ -1194,7 +1256,9 @@ const readsBackStruct = (
  */
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- A typed bind value as given; never echoed.
 const timestampUnits = (unit: TimeUnit, input: unknown): bigint | undefined => {
-  const milliseconds = Predicate.isDate(input) ? input.getTime() : input;
+  const milliseconds = Predicate.isDate(input)
+    ? Date.prototype.getTime.call(input)
+    : input;
 
   if (!(Predicate.isNumber(milliseconds) && Number.isFinite(milliseconds))) {
     return;
@@ -1236,7 +1300,8 @@ const sameTimestamp = (type: Timestamp, input: unknown, output: unknown) => {
   return (
     units !== undefined &&
     Number.isSafeInteger(Number(units)) &&
-    output === (Predicate.isDate(input) ? input.getTime() : input)
+    output ===
+      (Predicate.isDate(input) ? Date.prototype.getTime.call(input) : input)
   );
 };
 
@@ -1272,11 +1337,10 @@ const readsBack: ReadsBack = (type, input, output) => {
     DataType.isLargeList(type) ||
     DataType.isFixedSizeList(type)
   ) {
-    return readsBackList(
-      fieldAt(type.children, 0).type,
-      input,
-      output,
-      readsBack
+    const [item] = type.children;
+
+    return (
+      item !== undefined && readsBackList(item.type, input, output, readsBack)
     );
   }
 
@@ -1297,7 +1361,7 @@ const readsBack: ReadsBack = (type, input, output) => {
   }
 
   if (Predicate.isDate(input)) {
-    return sameInteger(input.getTime(), output);
+    return sameInteger(Date.prototype.getTime.call(input), output);
   }
 
   if (ArrayBuffer.isView(input)) {
@@ -1312,66 +1376,76 @@ const readsBack: ReadsBack = (type, input, output) => {
   return Predicate.isBoolean(input) && output === input;
 };
 
+const describeArrowType = Option.liftThrowable(String);
+
 // The value must read back unchanged (see `readsBack`); a coercion is an
 // `InvalidParameter`, never a silently different bind.
-const encodeTyped = (value: TypedParameter, index: number) => {
-  const invalid = () =>
-    parameterError(index, "InvalidParameter", String(value.type));
+const encodeTyped = (parameter: TypedParameter, index: number) => {
+  const typeField = ownParameterField(parameter, "type");
+  const valueField = ownParameterField(parameter, "value");
 
-  const { type } = value;
-
-  // Built from the exact count of units, not through Arrow's float product.
   if (
-    DataType.isTimestamp(type) &&
-    value.value !== null &&
-    value.value !== undefined
+    typeField === undefined ||
+    valueField === undefined ||
+    !DataType.isDataType(typeField.value)
   ) {
-    const units = timestampUnits(type.unit, value.value);
+    return Result.fail(parameterError(index, "InvalidParameter", "typed"));
+  }
 
-    if (units === undefined) {
-      throw invalid();
-    }
+  const type = typeField.value;
+  const value: unknown = valueField.value;
 
-    return makeVector(
-      makeData({ data: BigInt64Array.of(units), length: 1, type })
+  const invalid = () =>
+    parameterError(
+      index,
+      "InvalidParameter",
+      Option.getOrElse(describeArrowType(type), () => "typed")
     );
-  }
 
-  let vector: Vector;
+  return Result.try({
+    catch: invalid,
+    try: () => {
+      // Built from the exact count of units, not through Arrow's float product.
+      if (DataType.isTimestamp(type) && value !== null && value !== undefined) {
+        const units = timestampUnits(type.unit, value);
 
-  try {
-    vector = vectorFromArray([value.value], value.type);
+        return units === undefined
+          ? undefined
+          : makeVector(
+              makeData({ data: BigInt64Array.of(units), length: 1, type })
+            );
+      }
 
-    if (!readsBack(value.type, value.value, vector.get(0))) {
-      throw invalid();
-    }
-  } catch {
-    throw invalid();
-  }
+      const vector = vectorFromArray([value], type);
 
-  return vector;
+      return readsBack(type, value, vector.get(0)) ? vector : undefined;
+    },
+  }).pipe(Result.flatMap((vector) => Result.fromNullishOr(vector, invalid)));
 };
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Classifies one compiled bind value; never echoes it.
-const encodeParameter = (value: unknown, index: number): Vector => {
+const encodeParameter = (
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Classifies one compiled bind value; never echoes it.
+  value: unknown,
+  index: number
+): Result.Result<Vector, SnowflakeTypesError> => {
   if (value === null || value === undefined) {
-    return vectorFromArray([null], new Utf8());
+    return Result.succeed(vectorFromArray([null], new Utf8()));
   }
 
   if (Predicate.isString(value)) {
-    return vectorFromArray([value], new Utf8());
+    return Result.succeed(vectorFromArray([value], new Utf8()));
   }
 
   if (Predicate.isBoolean(value)) {
-    return vectorFromArray([value], new Bool());
+    return Result.succeed(vectorFromArray([value], new Bool()));
   }
 
   if (Predicate.isNumber(value)) {
-    return encodeNumber(value);
+    return Result.succeed(encodeNumber(value));
   }
 
   if (Predicate.isBigInt(value)) {
-    return encodeBigInt(value);
+    return Result.succeed(encodeBigInt(value));
   }
 
   if (Predicate.isDate(value)) {
@@ -1385,14 +1459,16 @@ const encodeParameter = (value: unknown, index: number): Vector => {
       value.byteLength
     );
 
-    return vectorFromArray([bytes], new Binary());
+    return Result.succeed(vectorFromArray([bytes], new Binary()));
   }
 
   if (isTypedParameter(value)) {
     return encodeTyped(value, index);
   }
 
-  throw parameterError(index, "UnsupportedParameter", kindOf(value));
+  return Result.fail(
+    parameterError(index, "UnsupportedParameter", kindOf(value))
+  );
 };
 
 /**
@@ -1406,15 +1482,18 @@ export const encodeParameters = (
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Compiled effect/sql statements yield unknown bind values; each is classified before use.
   parameters: readonly unknown[]
 ): Result.Result<Table | undefined, SnowflakeTypesError> =>
-  guard(() => {
+  Result.gen(function* encodeBinds() {
     if (parameters.length === 0) {
       return;
     }
 
     const columns: Record<string, Vector> = {};
 
-    for (const [index, value] of parameters.entries()) {
-      columns[`p${index + 1}`] = encodeParameter(value, index);
+    for (let index = 0; index < parameters.length; index += 1) {
+      columns[`p${index + 1}`] = yield* Result.try({
+        catch: () => parameterError(index, "InvalidParameter", "object"),
+        try: () => encodeParameter(parameters[index], index),
+      }).pipe(Result.flatMap((encoded) => encoded));
     }
 
     return new Table(columns);

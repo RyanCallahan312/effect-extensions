@@ -17,12 +17,10 @@
  * - nothing is sent once the interrupted call settled (checked in the same
  *   synchronous step that sends it), and a request still waiting for the
  *   control connection or its turn stops as soon as the call settles;
- * - every request returns a latch (see `native.ts` `awaitCancelRequest`): the
- *   session starts no native call, and the pool lends it to nobody, until no
- *   cancel can still reach the server. A cancel that was sent completes
- *   before the latch opens, so one sent just before the call settled finds
- *   nothing to cancel. A cancel sent and not completed in time may still
- *   land: the latch reports it, and the connection is retired.
+ * - `awaitCancelRequest` waits for the request's result before the session
+ *   starts another native call or is lent to anyone. A sent cancel must be
+ *   acknowledged before reuse. If it did not complete in time it may still
+ *   reach the server, so the connection is retired instead.
  *
  * A driver seam `cancel` (statement first, then connection) is used instead
  * when the driver provides one; the standard driver does not. The same rules
@@ -47,36 +45,31 @@ import {
   Effect,
   Exit,
   Fiber,
+  FiberHandle,
+  FiberSet,
   Option,
+  Scope,
   Semaphore,
 } from "effect";
-import type { Scope } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 
 import type { Connection, Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
-import {
-  acquireInterruptible,
-  callNative,
-  initialState,
-  release,
-  shutdown,
-} from "./native.ts";
+import { callNative, initialState, shutdown } from "./native.ts";
 import type {
   CancelTarget,
   Cancellation,
   Cleanup,
   ConnectionState,
+  NativeRun,
 } from "./native.ts";
-import { classifyError, driverError } from "./sql-error.ts";
+import { driverError } from "./sql-error.ts";
 import type { ClassifyOptions } from "./sql-error.ts";
 
 /** Default bound on waiting for an interrupted statement. */
 export const defaultCancelTimeout = Duration.seconds(5);
 
 export interface Canceller extends Cancellation {
-  /** Await requests still running (each bounded), then close the control connection. */
-  readonly close: Effect.Effect<void>;
   /**
    * Open the control connection now and wait for it (unbounded: the driver's
    * login timeout applies). A failure is logged; the next cancel tries again.
@@ -105,11 +98,6 @@ interface Control {
   readonly state: ConnectionState;
 }
 
-interface Opening {
-  readonly result: Deferred.Deferred<Control, SqlError>;
-  fiber: Fiber.Fiber<void> | undefined;
-}
-
 /** Whether a cancel was sent and whether it completed; see `Cancellation.request`. */
 interface Progress {
   sent: boolean;
@@ -118,9 +106,7 @@ interface Progress {
 
 type Reader = RecordBatchReader | undefined;
 
-const closeReader = async (reader: Reader) => {
-  await reader?.cancel();
-};
+const closeReader = (reader: Reader) => reader?.cancel();
 
 const cancelFailed = () =>
   driverError(SnowflakeOperation.StatementCancel, "unknown");
@@ -146,37 +132,28 @@ export const make = Effect.fnUntraced(function* makeCanceller(
   classify: ClassifyOptions
 ): Effect.fn.Return<Canceller, never, Scope.Scope> {
   const permit = yield* Semaphore.make(1);
-  const pending = new Set<Deferred.Deferred<boolean>>();
+  const registration = yield* Semaphore.make(1);
+  const workerScope = yield* Scope.make();
+
+  const opening = yield* Scope.provide(
+    FiberHandle.make<Control, SqlError>(),
+    workerScope
+  );
+
+  const pending = yield* Scope.provide(
+    FiberSet.make<boolean, never>(),
+    workerScope
+  );
+
   let control: Control | undefined;
-  let opening: Opening | undefined;
   let closed = false;
 
   const operation = SnowflakeOperation.StatementCancel;
 
   const cleanup = (
     label: Cleanup["operation"],
-    run: () => Promise<void>
+    run: NativeRun<void>
   ): Cleanup => ({ operation: label, options: classify, run });
-
-  const open = (source: Database) =>
-    Effect.gen(function* openControl() {
-      const state = initialState(abandonAtOnce, classify);
-
-      const native = yield* callNative(
-        state,
-        operation,
-        () => source.connect(),
-        classify,
-        {
-          orphan: {
-            operation: SnowflakeOperation.ConnectionClose,
-            run: (connection) => connection.close(),
-          },
-        }
-      );
-
-      return { native, state } satisfies Control;
-    });
 
   const discard = (entry: Control) =>
     shutdown(
@@ -191,73 +168,74 @@ export const make = Effect.fnUntraced(function* makeCanceller(
     return entry === undefined ? Effect.void : discard(entry);
   });
 
-  // The login's own fiber; requests only wait on `result`, so a request that
+  // The login's own fiber; requests only await it, so a request that
   // times out does not abandon a slow login. Closing the canceller
   // interrupts it (the connection is then closed once `connect` returns).
-  const startOpening = (source: Database, entry: Opening) =>
-    open(source).pipe(
-      Effect.flatMap((opened) => {
-        if (closed) {
-          return Effect.andThen(discard(opened), Effect.fail(cancelFailed()));
-        }
-
-        control = opened;
-
-        return Effect.succeed(opened);
-      }),
-      Effect.onExit((exit) =>
-        Effect.sync(() => {
-          if (opening === entry) {
-            opening = undefined;
-          }
-
-          Deferred.doneUnsafe(
-            entry.result,
-            Exit.isSuccess(exit)
-              ? exit
-              : Exit.fail(
-                  Option.getOrElse(
-                    Cause.findErrorOption(exit.cause),
-                    cancelFailed
-                  )
-                )
-          );
-        })
-      ),
-      // The outcome is delivered through `entry.result`.
-      Effect.ignore,
-      Effect.forkDetach,
-      Effect.tap((fiber) =>
-        Effect.sync(() => {
-          entry.fiber = fiber;
-        })
-      )
-    );
-
-  const controlConnection = (source: Database) =>
+  const openControl = (source: Database) =>
     Effect.suspend(() => {
-      if (control !== undefined) {
-        return Effect.succeed(control);
-      }
+      const state = initialState(abandonAtOnce, classify);
 
-      const existing = opening;
-
-      if (existing !== undefined) {
-        return Deferred.await(existing.result);
-      }
-
-      const entry: Opening = {
-        fiber: undefined,
-        result: Deferred.makeUnsafe<Control, SqlError>(),
-      };
-
-      opening = entry;
-
-      return Effect.andThen(
-        startOpening(source, entry),
-        Deferred.await(entry.result)
+      return callNative(state, operation, () => source.connect(), classify, {
+        // Transfer ownership before the fiber can be interrupted. If closing,
+        // the finalizer joins this fiber before dropping the control connection.
+        onDeliver: (native) => {
+          control = { native, state };
+        },
+        orphan: {
+          operation: SnowflakeOperation.ConnectionClose,
+          run: (connection) => connection.close(),
+        },
+      }).pipe(
+        Effect.flatMap((native) =>
+          closed
+            ? Effect.fail(cancelFailed())
+            : Effect.succeed({ native, state })
+        )
       );
     });
+
+  const findOrStart = Effect.fnUntraced(function* findOrStartLogin(
+    source: Database
+  ) {
+    const current = yield* FiberHandle.get(opening);
+
+    if (closed) {
+      return yield* cancelFailed();
+    }
+
+    if (control !== undefined) {
+      return control;
+    }
+
+    if (Option.isSome(current)) {
+      return current.value;
+    }
+
+    return yield* FiberHandle.run(opening, openControl(source), {
+      startImmediately: false,
+    });
+  }, registration.withPermit);
+
+  const controlConnection = Effect.fnUntraced(function* controlConnection(
+    source: Database
+  ) {
+    const entry = yield* findOrStart(source);
+
+    if (!Fiber.isFiber(entry)) {
+      return entry;
+    }
+
+    const exit = yield* Fiber.await(entry);
+
+    if (Exit.isSuccess(exit)) {
+      return exit.value;
+    }
+
+    return yield* Option.getOrElse(
+      Cause.findErrorOption(exit.cause),
+      cancelFailed
+    );
+  });
 
   const runStatement = (
     entry: Control,
@@ -268,25 +246,28 @@ export const make = Effect.fnUntraced(function* makeCanceller(
     Effect.scoped(
       Effect.gen(function* cancelStatement() {
         const { native, state } = entry;
+        const scope = yield* Effect.scope;
 
-        const statement = yield* acquireInterruptible(
-          callNative(
-            state,
-            operation,
-            () => native.createStatement(),
-            classify,
-            {
-              orphan: {
-                operation: SnowflakeOperation.StatementClose,
-                run: (value) => value.close(),
+        const acquire = <A>(
+          label: Cleanup["operation"],
+          run: NativeRun<A>,
+          close: (value: A) => void | PromiseLike<void>
+        ) =>
+          callNative(state, operation, run, classify, {
+            orphan: {
+              operation: label,
+              owner: {
+                cleanup: (value) => cleanup(label, () => close(value)),
+                scope,
               },
-            }
-          ),
-          (value) =>
-            release(
-              state,
-              cleanup(SnowflakeOperation.StatementClose, () => value.close())
-            )
+              run: close,
+            },
+          });
+
+        const statement = yield* acquire(
+          SnowflakeOperation.StatementClose,
+          () => native.createStatement(),
+          (value) => value.close()
         );
 
         yield* callNative(
@@ -296,31 +277,22 @@ export const make = Effect.fnUntraced(function* makeCanceller(
           classify
         );
 
-        // Checked in the step that sends it (an async function runs
-        // synchronously up to its first await): once the call settled, the
+        // Check in the step that sends it: once the call settled, the
         // session may be about to run someone else's statement.
-        const send = async (): Promise<Reader> => {
+        const send: NativeRun<Reader> = () => {
           if (!wanted()) {
             return;
           }
 
           progress.sent = true;
 
-          return await statement.executeQuery();
+          return statement.executeQuery();
         };
 
-        const reader = yield* acquireInterruptible(
-          callNative(state, operation, send, classify, {
-            orphan: {
-              operation: SnowflakeOperation.ReaderClose,
-              run: closeReader,
-            },
-          }),
-          (value) =>
-            release(
-              state,
-              cleanup(SnowflakeOperation.ReaderClose, () => closeReader(value))
-            )
+        const reader = yield* acquire(
+          SnowflakeOperation.ReaderClose,
+          send,
+          closeReader
         );
 
         if (reader === undefined) {
@@ -336,7 +308,7 @@ export const make = Effect.fnUntraced(function* makeCanceller(
           const result = yield* callNative(
             state,
             operation,
-            async () => await reader.next(),
+            () => reader.next(),
             classify
           );
 
@@ -386,19 +358,8 @@ export const make = Effect.fnUntraced(function* makeCanceller(
     const { cancel, sessionId } = target;
 
     if (cancel !== undefined) {
-      // As `send` below: checked in the step that calls the seam.
-      const send = async () => {
-        if (Deferred.isDoneUnsafe(target.settled)) {
-          return;
-        }
-
+      return cancel(() => {
         progress.sent = true;
-        await cancel();
-      };
-
-      return Effect.tryPromise({
-        catch: (cause) => classifyError(cause, operation, classify),
-        try: send,
       }).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
@@ -419,11 +380,9 @@ export const make = Effect.fnUntraced(function* makeCanceller(
         return Effect.undefined;
       }
 
-      const done = Deferred.makeUnsafe<boolean>();
       const progress: Progress = { completed: false, sent: false };
-      pending.add(done);
 
-      return job(target, progress).pipe(
+      return Effect.suspend(() => job(target, progress)).pipe(
         Effect.timeoutOrElse({
           duration: timeout,
           orElse: () => Effect.fail(cancelFailed()),
@@ -431,21 +390,13 @@ export const make = Effect.fnUntraced(function* makeCanceller(
         Effect.tapError((failure) =>
           Effect.logWarning("Snowflake statement.cancel failed", failure)
         ),
-        Effect.ignore,
-        Effect.ensuring(
-          Effect.sync(() => {
-            pending.delete(done);
-            Deferred.doneUnsafe(
-              done,
-              Effect.succeed(!progress.sent || progress.completed)
-            );
-          })
-        ),
-        // Detached so a starved or slow cancel never holds up the caller.
-        Effect.forkDetach,
-        Effect.as(done)
+        // The worker's exit is not proof of delivery: only send/acknowledgment determines reuse.
+        Effect.exit,
+        Effect.map(() => !progress.sent || progress.completed),
+        FiberSet.run(pending, { startImmediately: false }),
+        Effect.map(Fiber.join)
       );
-    });
+    }).pipe(registration.withPermit, Effect.uninterruptible);
 
   const warmUp = Effect.suspend(() =>
     database === undefined || closed ? Effect.void : controlConnection(database)
@@ -460,22 +411,19 @@ export const make = Effect.fnUntraced(function* makeCanceller(
   );
 
   const close = Effect.gen(function* closeCanceller() {
-    closed = true;
-
-    for (const done of pending) {
-      yield* Deferred.await(done);
-    }
-
-    const { fiber } = opening ?? {};
-
-    if (fiber !== undefined) {
-      yield* Fiber.interrupt(fiber);
-    }
-
+    yield* registration.withPermit(
+      Effect.sync(() => {
+        closed = true;
+      })
+    );
+    yield* FiberSet.awaitEmpty(pending);
+    yield* Scope.close(workerScope, Exit.void);
     yield* permit.withPermit(dropControl);
   });
 
-  return { close, request, timeout, warmUp } satisfies Canceller;
+  yield* Effect.addFinalizer(() => close);
+
+  return { request, timeout, warmUp } satisfies Canceller;
 });
 
 /** libuv's default when `UV_THREADPOOL_SIZE` is unset. */

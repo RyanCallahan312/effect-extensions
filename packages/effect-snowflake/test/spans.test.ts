@@ -74,22 +74,24 @@ const spanOf = (spans: readonly Tracer.Span[], method: string) => {
 };
 
 /** The cause a span ended with, and the `SqlError` in it. */
-const failureOf = (span: Tracer.Span) => {
+const failureOf = Effect.fnUntraced(function* failureOf(span: Tracer.Span) {
   const { status } = span;
 
   if (!Predicate.isTagged(status, "Ended") || Exit.isSuccess(status.exit)) {
-    throw new Error(`expected ${span.name} to end with a failure`);
+    return yield* Effect.die(
+      new Error(`expected ${span.name} to end with a failure`)
+    );
   }
 
   const { cause } = status.exit;
   const error = Cause.squash(cause);
 
   if (!isSqlError(error)) {
-    throw new Error("expected a SqlError");
+    return yield* Effect.die(new Error("expected a SqlError"));
   }
 
   return { cause, error };
-};
+});
 
 const bindTable = () => tableFromArrays({ v: [secretBind] });
 
@@ -196,6 +198,42 @@ describe("SnowflakeClient spans", () => {
   );
 
   it.effect(
+    "uses the executing fiber's SQL span-name generator for Arrow",
+    () =>
+      Effect.gen(function* customNames() {
+        const fake = fakeDriver();
+
+        const { exit, spans } = yield* recording(
+          withClient(
+            fake,
+            (sql) => {
+              const operations = Effect.all([
+                sql`SELECT 1`,
+                Stream.runDrain(sql`SELECT 1`.stream),
+                sql.arrow.query("SELECT 1"),
+                sql.arrow.execute("DELETE FROM t"),
+                Stream.runDrain(sql.arrow.stream("SELECT 1")),
+              ]);
+
+              return Effect.provideService(
+                operations,
+                Statement.SpanNameGenerator,
+                (attributes) => `custom ${Statement.spanName(attributes)}`
+              );
+            },
+            { database: "DB" }
+          )
+        );
+
+        expect(Exit.isSuccess(exit)).toBe(true);
+
+        for (const method of methods) {
+          expect(spanOf(spans, method).name).toBe("custom DB");
+        }
+      })
+  );
+
+  it.effect(
     "SpanPropagationEnabled records the connection wait on Arrow spans as on statement spans",
     () =>
       Effect.gen(function* propagated() {
@@ -283,7 +321,7 @@ describe("SnowflakeClient spans", () => {
           );
 
           // What a tracer exports for the failure: our sanitized SqlError.
-          const { cause, error } = failureOf(span);
+          const { cause, error } = yield* failureOf(span);
           expectSanitized(error);
           expect(Cause.pretty(cause)).not.toContain(secretSql);
           expect(Cause.pretty(cause)).not.toContain(secret);

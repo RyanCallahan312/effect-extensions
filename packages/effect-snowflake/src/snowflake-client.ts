@@ -23,8 +23,8 @@
  * @since 0.4.0
  */
 import type { DataType } from "apache-arrow";
-import { Config, Context, Effect, Layer, Option, pipe } from "effect";
-import type { Duration, Redacted, Scope } from "effect";
+import { Config, Context, Effect, Exit, Layer, Scope, pipe } from "effect";
+import type { Duration, Redacted } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -73,8 +73,8 @@ export type TypeId = typeof TypeId;
  * could apply it twice. The driver attempts a rollback and retires the
  * connection either way; it is closed when the transaction ends. If that
  * rollback fails too, both errors become defects. A failed rollback is a defect and retires the
- * connection. Once COMMIT starts it finishes, and an interruption arriving
- * meanwhile is not observed: `withTransaction` returns its result.
+ * connection. Once COMMIT starts, fiber interruption waits for finalization.
+ * The caller can observe interruption even though the transaction committed.
  *
  * A row stream holds its connection until it ends or is closed. Inside a
  * transaction (or on a reserved connection), another statement issued while a
@@ -110,7 +110,7 @@ export type TypeId = typeof TypeId;
  * @since 0.4.0
  */
 // oxlint-disable-next-line no-redeclare -- The service tag below intentionally shares this interface's name.
-export interface SnowflakeClient extends SqlClient.SqlClient {
+export interface SnowflakeClient extends SqlClient.Base {
   readonly [TypeId]: TypeId;
   readonly config: SnowflakeClientConfig;
   /** The lower-level Arrow surface; see `SnowflakeArrow`. */
@@ -397,6 +397,9 @@ type SnowflakeConstructor = Pick<
   "insert" | "onDialect" | "onDialectOrElse" | "update" | "updateValues"
 >;
 
+// The value implements both clients; the two service requirements stay distinct.
+type Client = SnowflakeClient & SqlClient.SqlClient;
+
 // The members `SnowflakeClient` narrows, over an upstream constructor. Applied
 // to every constructor the client exposes (itself and `withoutTransforms()`).
 const snowflakeMembers = (
@@ -441,9 +444,9 @@ const spanAttributesOf = (config: SnowflakeClientConfig) => {
  * close calls, whatever leases are outstanding: new statements fail with
  * operation `closed`; statements in flight fail with `closed` and are
  * cancelled; open streams are released (a consumer still holding one sees
- * `closed` on its next pull); every connection, the control connection, and
- * the database are closed, in that order even when the caller's scope runs
- * its finalizers in parallel. A COMMIT still waiting for its connection (e.g.
+ * `closed` on its next pull). The native database closes after every pooled
+ * and control connection closes, even if a login or call is still draining
+ * when the scope returns. A COMMIT still waiting for its connection (e.g.
  * behind a stream a forked fiber left open) fails as a failed COMMIT
  * without running. A connection whose native call did not return in
  * time is closed in the background when it does; until then its libuv
@@ -456,7 +459,7 @@ const spanAttributesOf = (config: SnowflakeClientConfig) => {
 export const make = Effect.fnUntraced(function* makeClient(
   config: SnowflakeClientConfig
 ): Effect.fn.Return<
-  SnowflakeClient,
+  Client,
   SqlError,
   Scope.Scope | Reactivity.Reactivity | AdbcDriver
 > {
@@ -469,19 +472,20 @@ export const make = Effect.fnUntraced(function* makeClient(
       ? undefined
       : Statement.defaultTransforms(config.transformResultNames).array;
 
-  // Each lease gets its own face, which stops working when the lease ends.
-  const acquirer = pool.acquire.pipe(Effect.flatMap(PooledConnection.lease));
+  // End the face before returning the connection, even in a parallel scope.
+  const acquirer = Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* acquireLease() {
+      const scope = yield* Scope.fork(yield* Effect.scope, "sequential");
 
-  const transactionService = Transaction.makeService();
-
-  const getConnection = pipe(
-    Effect.serviceOption(transactionService),
-    Effect.flatMap(
-      Option.match({
-        onNone: () => acquirer,
-        onSome: ([connection]) => Effect.succeed(connection),
-      })
-    )
+      return yield* Scope.provide(
+        restore(pool.acquire).pipe(
+          Effect.flatMap((pooled) => PooledConnection.lease(pooled))
+        ),
+        scope
+      ).pipe(
+        Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause)))
+      );
+    })
   );
 
   const client = yield* SqlClient.make({
@@ -489,21 +493,22 @@ export const make = Effect.fnUntraced(function* makeClient(
     compiler,
     driver: "snowflake",
     spanAttributes,
-    transactionService,
     transformRows,
   });
 
+  const { transactionService } = client;
+  const getConnection = Transaction.connection(acquirer, transactionService);
+
   // SAFETY: `TypeId` is the unique symbol; the object literal only widens it.
-  const snowflake: SnowflakeClient = Object.assign(client, {
+  const snowflake: Client = Object.assign(client, {
     ...snowflakeMembers(client),
     [TypeId]: TypeId as TypeId,
-    arrow: InternalArrow.make(pool.acquire, transactionService, spanAttributes),
+    arrow: InternalArrow.make(getConnection, spanAttributes),
     config,
     param: Compiler.param,
     withTransaction: Transaction.make(pool, transactionService, spanAttributes),
-    // `SqlClient.make` returns the client itself when there is no result
-    // transform, which would keep `transformQueryNames`; drop both.
-    withoutTransforms(this: SnowflakeClient) {
+    // Drop both name transforms and retain Snowflake's dialect and helper overrides.
+    withoutTransforms(this: Client) {
       const statement = Statement.make(
         getConnection,
         compiler.withoutTransform,
@@ -513,7 +518,7 @@ export const make = Effect.fnUntraced(function* makeClient(
 
       // Spread first, as upstream does: `statement`'s own `unsafe` (no row
       // transform) must win over the transforming client's.
-      const plain: SnowflakeClient = Object.assign(statement, {
+      const plain: Client = Object.assign(statement, {
         ...this,
         ...statement,
         ...snowflakeMembers(statement),
@@ -527,7 +532,7 @@ export const make = Effect.fnUntraced(function* makeClient(
   return Object.assign(snowflake, { safe: snowflake });
 });
 
-const contextOf = (client: SnowflakeClient) =>
+const contextOf = (client: Client) =>
   Context.make(SnowflakeClient, client).pipe(
     Context.add(SqlClient.SqlClient, client)
   );

@@ -36,6 +36,30 @@ describe("SnowflakeClient compiler", () => {
     }).pipe(Effect.scoped)
   );
 
+  it.effect(
+    "casts text-backed numeric binds without interpolating values",
+    () =>
+      Effect.gen(function* numericBinds() {
+        const sql = yield* client();
+        const large = 9_007_199_254_740_994;
+        const fraction = Number("0.123456789012345");
+
+        expect(sql`SELECT ${large}, ${fraction}`.compile()).toEqual([
+          "SELECT ?, CAST(? AS DOUBLE)",
+          [large, fraction],
+        ]);
+        expect(
+          sql`INSERT INTO t ${sql.insert({ N: fraction })}`.compile()
+        ).toEqual([
+          'INSERT INTO t ("N") VALUES (CAST(? AS DOUBLE))',
+          [fraction],
+        ]);
+        expect(
+          sql`UPDATE t SET ${sql.update({ N: fraction })}`.compile()
+        ).toEqual(['UPDATE t SET "N" = CAST(? AS DOUBLE)', [fraction]]);
+      }).pipe(Effect.scoped)
+  );
+
   it.effect("splits dotted identifiers and doubles embedded quotes", () =>
     Effect.gen(function* identifiers() {
       const sql = yield* client();
@@ -152,17 +176,15 @@ describe("SnowflakeClient compiler", () => {
       const sql = yield* client();
 
       // The helpers keep their upstream types otherwise, so they still work
-      // as template arguments and SnowflakeClient is still a SqlClient.
+      // as template arguments and the constructed value implements both clients.
       expectTypeOf(sql.insert(rows)).not.toBeNever();
       expectTypeOf(sql.insert(rows)).toExtend<Statement.RecordInsertHelper>();
       expectTypeOf(sql.insert(rows)).toExtend<Statement.Helper>();
       expectTypeOf(sql.update({ a: 1 })).toExtend<Statement.Helper>();
       expectTypeOf(sql.updateValues(rows, "d")).toExtend<Statement.Helper>();
-      expectTypeOf<SnowflakeClient.SnowflakeClient>().toExtend<SqlClient.SqlClient>();
-      expectTypeOf(sql.safe).toEqualTypeOf<SnowflakeClient.SnowflakeClient>();
-      expectTypeOf(
-        sql.withoutTransforms()
-      ).toEqualTypeOf<SnowflakeClient.SnowflakeClient>();
+      expectTypeOf(sql).toExtend<SqlClient.SqlClient>();
+      expectTypeOf(sql.safe).toEqualTypeOf<typeof sql>();
+      expectTypeOf(sql.withoutTransforms()).toEqualTypeOf<typeof sql>();
       expectTypeOf(
         sql.onDialectOrElse({ orElse: () => 1, snowflake: () => "s" })
       ).toEqualTypeOf<number | string>();
