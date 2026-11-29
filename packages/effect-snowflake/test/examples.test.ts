@@ -7,7 +7,7 @@ import {
   Utf8,
   vectorFromArray,
 } from "apache-arrow";
-import { ConfigProvider, Effect, Layer, Redacted } from "effect";
+import { Cause, ConfigProvider, Effect, Exit, Layer, Redacted } from "effect";
 import { describe, expect } from "vitest";
 
 import { optionsFromEnv } from "../examples/options.ts";
@@ -19,7 +19,13 @@ import {
   streamExample,
   transactionExample,
 } from "../examples/scenarios.ts";
-import { batches, fakeDriver, options, textTable } from "./pool-fixture.ts";
+import {
+  adbcError,
+  batches,
+  fakeDriver,
+  options,
+  textTable,
+} from "./pool-fixture.ts";
 
 const environment = {
   SNOWFLAKE_ACCOUNT: "org-account",
@@ -103,6 +109,42 @@ describe("runnable example configuration", () => {
           expect(Redacted.isRedacted(value)).toBe(true);
           expect(String(value)).toContain("redacted");
         }
+      })
+  );
+
+  it.effect(
+    "configures the driver's cached browser OAuth flow without a static token",
+    () =>
+      Effect.gen(function* loadBrowserOAuth() {
+        const config = yield* optionsFromEnv().pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                ...environment,
+                SNOWFLAKE_AUTHENTICATOR: "auth_oauth_authorization_code",
+                SNOWFLAKE_ROLE: "ANALYST",
+                SNOWFLAKE_TOKEN: "not-for-browser-oauth",
+              })
+            )
+          )
+        );
+
+        expect(config.role).toBe("ANALYST");
+        expect(config).not.toHaveProperty("authenticator");
+        expect(config).not.toHaveProperty("token");
+
+        const uri = config.databaseOptions?.uri;
+
+        expect(Redacted.isRedacted(uri)).toBe(true);
+        expect(
+          uri && Object.fromEntries(new URL(Redacted.value(uri)).searchParams)
+        ).toEqual({
+          account: "org-account",
+          authenticator: "OAUTH_AUTHORIZATION_CODE",
+          clientStoreTemporaryCredential: "true",
+          oauthClientId: "LOCAL_APPLICATION",
+          oauthClientSecret: "LOCAL_APPLICATION",
+        });
       })
   );
 
@@ -347,21 +389,28 @@ describe("runnable example scenarios (fake driver)", () => {
       })
   );
 
-  it.effect(
-    "applies, re-runs and drops its own tables in the migrator example",
-    () =>
+  it.effect.each([0, 1, 2])(
+    "migration cleanup attempts all three table drops (injected failures: %i)",
+    (failures) =>
       Effect.gen(function* runMigratorExample() {
         const fake = fakeDriver();
         // Just enough of Snowflake: the lock row's owner and the latest id.
         let owner: string | null = null;
         let latest: string | undefined;
 
-        fake.match(/^MERGE INTO /u, (_sql, [claimant]) => {
+        fake.match(/^UPDATE .* SET "OWNER" = \?/u, (_sql, [claimant]) => {
           owner ??= String(claimant);
 
           return textTable("status", ["ok"]);
         });
-        fake.match(/^SELECT "OWNER" FROM /u, () => textTable("OWNER", [owner]));
+        fake.match(
+          /^SELECT TO_VARCHAR\("ID"\) AS "ID", IFF\(/u,
+          () =>
+            new Table({
+              ID: vectorFromArray(["1"], new Utf8()),
+              OWNER: vectorFromArray([owner], new Utf8()),
+            })
+        );
         fake.match(/^UPDATE .* SET "OWNER" = NULL/u, () => {
           owner = null;
 
@@ -377,7 +426,7 @@ describe("runnable example scenarios (fake driver)", () => {
 
           return new Table({
             CREATED_AT: vectorFromArray(
-              rows.map(() => "2026-11-27T00:00:00.000+00:00"),
+              rows.map(() => "1795737600000"),
               new Utf8()
             ),
             MIGRATION_ID: vectorFromArray(rows, new Utf8()),
@@ -388,22 +437,24 @@ describe("runnable example scenarios (fake driver)", () => {
           });
         });
 
-        const result = yield* migratorExample().pipe(client(fake));
+        const drops: string[] = [];
+        fake.match(/^drop /u, (statement) => {
+          drops.push(statement);
 
-        const statements = fake.connections.flatMap(
-          (connection) => connection.sql
-        );
+          if (drops.length <= failures) {
+            throw adbcError({
+              sqlState: "42501",
+              vendorCode: 3000 + drops.length,
+            });
+          }
 
-        const drops = statements.filter((text) => text.startsWith("drop "));
-
-        expect(result).toEqual({
-          again: [],
-          applied: [
-            [1, "create_table"],
-            [2, "seed"],
-          ],
+          return textTable("status", ["ok"]);
         });
+
+        const exit = yield* migratorExample().pipe(client(fake), Effect.exit);
+
         expect(drops).toHaveLength(3);
+        expect(new Set(drops).size).toBe(3);
         expect(drops[1]).toBe(drops[0]?.replace(/"$/u, '_LOCK"'));
 
         for (const drop of drops) {
@@ -413,6 +464,26 @@ describe("runnable example scenarios (fake driver)", () => {
         }
 
         expect(owner).toBeNull();
+
+        if (failures === 0) {
+          expect(Exit.isSuccess(exit) && exit.value).toEqual({
+            again: [],
+            applied: [
+              [1, "create_table"],
+              [2, "seed"],
+            ],
+          });
+        } else {
+          const reasons = Exit.isFailure(exit) ? exit.cause.reasons : [];
+          expect(reasons).toHaveLength(failures);
+          expect(
+            reasons.filter(Cause.isDieReason).map((reason) => reason.defect)
+          ).toMatchObject(
+            [3001, 3002].slice(0, failures).map((vendorCode) => ({
+              reason: { cause: { sqlState: "42501", vendorCode } },
+            }))
+          );
+        }
       })
   );
 });

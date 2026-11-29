@@ -45,7 +45,7 @@
     "example:transaction": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/transaction.js",
     "example:arrow": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/arrow.js",
     "example:check": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/check.js",
-    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env --test --test-concurrency=1 .cache/examples/e2e/*.test.js",
+    "test:e2e": "bun run build:examples && node --env-file-if-exists=.env.e2e .cache/examples/e2e/run.js",
     "test:cli": "bun run build:examples && node --test test/*.test.mjs",
     "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js",
     "example:migrator": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/migrator.js"

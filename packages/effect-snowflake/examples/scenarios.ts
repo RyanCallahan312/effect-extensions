@@ -1,8 +1,7 @@
-import { randomUUID } from "node:crypto";
-
 import { SnowflakeArrow, SnowflakeMigrator } from "@rc312/effect-snowflake";
 import { tableFromArrays } from "apache-arrow";
-import { Data, Effect, flow, pipe, Schema, Stream } from "effect";
+import { Array as Arr, Data, Effect, flow, pipe, Schema, Stream } from "effect";
+import { SecureRandom } from "effect/crypto";
 import * as SqlClient from "effect/sql/SqlClient";
 
 const queryRow = Schema.Struct({
@@ -59,8 +58,15 @@ class RollbackExample extends Data.TaggedError("RollbackExample") {}
  * replace or drop each other's table. Upper case, so the quoted name is the
  * same object as an unquoted one.
  */
-export const exampleTableName = () =>
-  `EFFECT_SNOWFLAKE_EXAMPLE_${randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase()}`;
+export const exampleTableName = SecureRandom.SecureRandom.use((random) =>
+  random.uuidV4()
+).pipe(
+  Effect.provide(SecureRandom.layerWebCrypto),
+  Effect.map(
+    (uuid) =>
+      `EFFECT_SNOWFLAKE_EXAMPLE_${uuid.replaceAll("-", "").slice(0, 12).toUpperCase()}`
+  )
+);
 
 /**
  * Commit a multi-row insert (with a nested transaction that fails and is
@@ -75,7 +81,7 @@ export const exampleTableName = () =>
 export const transactionExample = Effect.fn("Snowflake.Example.transaction")(
   function* transactions() {
     const sql = yield* SqlClient.SqlClient;
-    const table = sql(exampleTableName());
+    const table = sql(yield* exampleTableName);
 
     return yield* Effect.acquireUseRelease(
       sql`create transient table ${table} (ID number(38, 0))`,
@@ -133,6 +139,19 @@ export const arrowExample = Effect.fn("Snowflake.Example.arrow")(
   }
 );
 
+export const registerMigrationDrops = Effect.fnUntraced(
+  function* registerMigrationDrops(table: string, extra: readonly string[]) {
+    const sql = yield* SqlClient.SqlClient;
+
+    // Scope closes in reverse order; each drop runs even if the previous one failed.
+    for (const name of Arr.reverse([table, `${table}_LOCK`, ...extra])) {
+      yield* Effect.addFinalizer(() =>
+        sql`drop table if exists ${sql(name)}`.pipe(Effect.orDie)
+      );
+    }
+  }
+);
+
 /**
  * Apply two migrations, run again (nothing is pending), then drop every table
  * this run created: the migrations table, its `_LOCK` table and the table the
@@ -141,9 +160,9 @@ export const arrowExample = Effect.fn("Snowflake.Example.arrow")(
  */
 export const migratorExample = Effect.fn("Snowflake.Example.migrator")(
   function* migrator() {
-    const sql = yield* SqlClient.SqlClient;
-    const table = exampleTableName();
-    const created = exampleTableName();
+    const table = yield* exampleTableName;
+    const created = yield* exampleTableName;
+    yield* registerMigrationDrops(table, [created]);
 
     // In an application each migration is a module `<id>_<name>.ts` whose
     // default export is an Effect like these; `fromFileSystem` or `fromGlob`
@@ -161,21 +180,12 @@ export const migratorExample = Effect.fn("Snowflake.Example.migrator")(
       }),
     });
 
-    return yield* Effect.gen(function* migrate() {
-      const applied = yield* SnowflakeMigrator.run({ loader, table });
-      const again = yield* SnowflakeMigrator.run({ loader, table });
+    const applied = yield* SnowflakeMigrator.run({ loader, table });
+    const again = yield* SnowflakeMigrator.run({ loader, table });
 
-      return { again, applied };
-    }).pipe(
-      Effect.ensuring(
-        Effect.forEach(
-          [table, `${table}_LOCK`, created],
-          (name) => sql`drop table if exists ${sql(name)}`,
-          { discard: true }
-        ).pipe(Effect.orDie)
-      )
-    );
-  }
+    return { again, applied };
+  },
+  Effect.scoped
 );
 
 const withTransaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
