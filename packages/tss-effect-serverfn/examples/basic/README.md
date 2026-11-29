@@ -1,8 +1,10 @@
-# Basic
+# Basic example (`@example/basic`)
 
-An Effect server function with raw Schema input, a Promise client, and no application services.
+A service-free TanStack React Start app demonstrating raw Effect Schema validation, five equivalent Effect handler compositions, SSR, client navigation, native Start environment utilities, and unmount/navigation cancellation.
 
-From the repository root:
+## Run
+
+From the **repository root**:
 
 ```sh
 bun install
@@ -10,31 +12,53 @@ bun run build
 bun run --cwd packages/tss-effect-serverfn/examples/basic dev
 ```
 
-Open http://localhost:3000. The initial greeting is server-rendered. Submit a name and a positive numeric string: the piped Schema converts the string into a number and checks it before the handler runs. An invalid count, including `0`, produces a safe `Invalid input` message.
+Open http://localhost:3000.
 
-The **Try a scenario** buttons fill and immediately submit a valid greeting, a non-numeric count, a zero count, or an empty name using the selected composition. **Latest request** shows pending/success/failure state, a snapshot of the submitted input, and the actual returned value or public error as formatted JSON. Validation errors include `code: "INVALID_INPUT"`; private Schema diagnostics are not exposed. The last successful greeting is kept separately and clearly labeled.
+To serve the production build on the same port (rebuild after changes):
 
-Use **Composition** to compare equivalent endpoints:
+```sh
+bun run --cwd packages/tss-effect-serverfn/examples/basic preview
+```
 
-| Choice | Demonstrates |
-| --- | --- |
-| `Effect.gen` | Sequential `yield*` composition |
-| `pipe + flatMap + map` | Standalone `pipe`, instance `.pipe`, dependent Effects, and pure mapping |
-| `flow + Effect.all` | A composed handler function and bounded concurrent record collection |
-| `Effect.fn` | A named, traced function passed directly to `.handler`, with a result combinator |
-| `Do + bind + let` | Sequential Effect bindings and pure fields |
+To typecheck this app alone:
 
-See the [composition guide](../../docs/composition.md) for copyable snippets and when to use each operator.
+```sh
+bun run --cwd packages/tss-effect-serverfn/examples/basic typecheck
+```
 
-- **Check browser utilities** composes native `createClientOnlyFn` and `createIsomorphicFn` with Effect in a browser event handler.
-- **Server redirect** uses an Effect failure containing Start's native redirect, handled by `useServerFn`.
-- **About / Greeting** demonstrate client navigation and a server-function loader.
+## What to try in the UI
 
-Start reading at:
+- **SSR & hydration**: The `/` loader calls `getGreeting` on the server with `{ count: "1", name: "SSR" }`, rendering `Rendered on the server: Hello, SSR!` and `Hello, SSR! Count + 1 = 2` in **Server rendering & last success** before JavaScript hydrates. Interactive controls stay disabled until hydration completes.
+- **Schema decoding & safe failures**: `name` requires `Schema.NonEmptyString`; `count` uses `Schema.FiniteFromString.pipe(Schema.check(Schema.isGreaterThan(0)))`. The browser sends strings, and the handler receives a decoded positive number. Invalid inputs (including `"0"`, non-numeric strings, or an empty name) reject with HTTP 400 and `{ "code": "INVALID_INPUT", "message": "Invalid input" }` without exposing private Schema diagnostics.
+- **Try a scenario**: One-click presets (**Valid greeting**, **Invalid number**, **Zero count**, **Empty name**) populate the form and immediately submit using the currently selected composition.
+- **Latest request panel**: Displays `Ready` / `Running…` / `Success` / `Failure`, `GET · <style>`, a snapshot of the submitted input, and the exact returned JSON or client-visible error. While a request is pending, conflicting controls are disabled and prior outcomes clear. Failed requests leave the last successful greeting in **Server rendering & last success** intact.
+- **Composition selector**: Switches between five equivalent GET endpoints in [`src/greeting.functions.ts`](src/greeting.functions.ts):
 
-1. [`vite.config.ts`](vite.config.ts) — plugin order.
-2. [`src/effect-server-fn.ts`](src/effect-server-fn.ts) — one shared execution configuration.
-3. [`src/greeting.functions.ts`](src/greeting.functions.ts) — raw Schema and Effect endpoint.
-4. [`src/routes/index.tsx`](src/routes/index.tsx) — SSR loader and browser calls.
+  | Selection | Endpoint | Pattern |
+  | --- | --- | --- |
+  | `Effect.gen` | `getGreeting` | Sequential `yield*` |
+  | `pipe + flatMap + map` | `getPipedGreeting` | Standalone `pipe`, `.pipe`, dependent Effects, pure `map` |
+  | `flow + Effect.all` | `getFlowGreeting` | Composed handler function with bounded concurrency (`concurrency: 2`) |
+  | `Effect.fn` | `getFnGreeting` | Named traced handler with `Effect.annotateLogs` |
+  | `Do + bind + let` | `getDoGreeting` | `Effect.Do` with `Effect.bind` and pure `Effect.let` |
 
-`bun run --cwd packages/tss-effect-serverfn/examples/basic preview` serves the production build on the same port.
+  See the [composition guide](../../docs/composition.md) for annotated snippets and guidance on choosing operators.
+
+- **Native framework utilities**:
+  - **Check browser utilities** composes `environment()` (`createIsomorphicFn`) and `browserPath()` (`createClientOnlyFn`) inside a browser Effect with no RPC, outputting `browser /`.
+  - **Server redirect** calls `visitAbout({ signal })` and resolves Start's native `redirect({ to: "/about" })` inside the mounted component's Effect rather than via `useServerFn`, so leaving the page interrupts the RPC and prevents a buffered redirect from navigating later.
+- **Navigation, unmount & loader cancellation**:
+  - Top nav links (**Greeting** `/` and **About** `/about`) exercise client-side navigation.
+  - Event-handler requests run through [`../use-component-runner.ts`](../use-component-runner.ts), which closes its `Scope` on unmount. Leaving `/` interrupts any pending greeting or redirect RPC; a late response arriving after unmount cannot update the greeting, update **Latest request**, or trigger navigation.
+  - The `/` route loader passes `abortController.signal` to `getGreeting`, so superseding navigation cancels an in-flight loader RPC.
+
+## Code walkthrough
+
+1. [`vite.config.ts`](vite.config.ts) — registers `effectServerFns()` before `tanstackStart()` and sets dev/preview port `3000`.
+2. [`src/effect-server-fn.ts`](src/effect-server-fn.ts) — shared factory using `Effect.runPromiseExit` and `fallbackFailure`.
+3. [`src/environment.ts`](src/environment.ts) — native `createServerOnlyFn`, `createIsomorphicFn`, and `createClientOnlyFn` helpers returning lazy Effects.
+4. [`src/greeting.functions.ts`](src/greeting.functions.ts) — shared input Schema, all five greeting endpoints, and `visitAbout`.
+5. [`src/routes/index.tsx`](src/routes/index.tsx) — SSR loader, presets, request inspector, and unmount-scoped browser Effects.
+6. [`src/routes/about.tsx`](src/routes/about.tsx) — secondary route for client navigation and redirect target.
+
+For full API and execution details, see the [usage reference](../../docs/usage.md).
