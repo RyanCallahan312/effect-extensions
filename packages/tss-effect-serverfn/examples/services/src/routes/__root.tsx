@@ -1,6 +1,7 @@
 import {
   createRootRoute,
   HeadContent,
+  Link,
   Outlet,
   Scripts,
 } from "@tanstack/react-router";
@@ -28,4 +29,5 @@ export const Route = createRootRoute({
       { title: "Effect server functions — services" },
     ],
   }),
+  notFoundComponent: () => <Link to="/">Page not found. Back to notes</Link>,
 });
