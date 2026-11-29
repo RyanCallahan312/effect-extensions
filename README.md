@@ -1,35 +1,63 @@
 # Effect Extensions
 
-A Bun/Turborepo workspace for Effect packages and related projects.
+A Bun and Turborepo workspace of Effect 4 packages.
 
 ## Packages
 
-| Package | Documentation |
-| --- | --- |
-| [`@rc312/effect-aws-imds`](packages/effect-aws-imds) | [Usage and API](packages/effect-aws-imds/README.md) |
-| [`@rc312/tss-effect-serverfn`](packages/tss-effect-serverfn) | [Quick start](packages/tss-effect-serverfn/README.md), [usage](packages/tss-effect-serverfn/docs/usage.md), [examples](packages/tss-effect-serverfn/examples/README.md), and [development](packages/tss-effect-serverfn/docs/development.md) |
-| [`@rc312/effect-snowflake`](packages/effect-snowflake) | [`effect/sql` client: installation, queries, transactions, errors, type mapping, and migration from 0.3](packages/effect-snowflake/README.md) |
+| Package | What it does | Guides |
+| --- | --- | --- |
+| [`@rc312/effect-aws-imds`](packages/effect-aws-imds) | Effect-native client for the AWS EC2 Instance Metadata Service (IMDSv2). | [Usage & API](packages/effect-aws-imds/README.md) · [Mocked CLI example](packages/effect-aws-imds/examples/instance-info/README.md) · [Changelog](packages/effect-aws-imds/CHANGELOG.md) |
+| [`@rc312/effect-snowflake`](packages/effect-snowflake) | Effect 4 `effect/sql` `SqlClient` for Snowflake over Apache Arrow ADBC, with connection pooling, lossless type mapping, migrations, and an Arrow surface. | [Usage & API](packages/effect-snowflake/README.md) · [Examples & live E2E](packages/effect-snowflake/examples/README.md) · [Changelog](packages/effect-snowflake/CHANGELOG.md) |
+| [`@rc312/tss-effect-serverfn`](packages/tss-effect-serverfn) | Typed Effect execution and safe failure boundaries for TanStack Start server functions. | [Quick start](packages/tss-effect-serverfn/README.md) · [Usage](packages/tss-effect-serverfn/docs/usage.md) · [Composition](packages/tss-effect-serverfn/docs/composition.md) · [Examples](packages/tss-effect-serverfn/examples/README.md) · [Browser E2E](packages/tss-effect-serverfn/e2e/README.md) · [Development](packages/tss-effect-serverfn/docs/development.md) · [Changelog](packages/tss-effect-serverfn/CHANGELOG.md) |
 
-Package-specific documentation, examples, and browser tests live inside their package directory.
+Package-specific docs, examples, and tests live inside each package directory.
 
-## Workspace development
+## Requirements
 
-Use Bun 1.3.13 and Node.js 22.19 or newer.
+- **Bun** `1.3.13` (`packageManager` in `package.json`)
+- **Node.js** `22.19.0` or newer
+
+## Credential-free local workflow
+
+Default workspace checks run locally without AWS or Snowflake credentials (unit tests and example harnesses use fakes and local mocks):
 
 ```sh
-bun install
-bun run check       # lint, typecheck, and test the workspaces
-bun run build       # build the workspaces
-bun run dev         # start workspace development processes
-bun run format      # apply formatting and safe lint fixes
+bun install          # installs dependencies and runs the Effect tsgo TypeScript patch
+bun run check        # lint, typecheck, and test all workspaces
+bun run build        # build all workspaces via Turbo
+bun run dev          # run workspace watchers and example dev servers
+bun run format       # apply formatting and safe lint fixes (alias: bun run fix)
 ```
 
-Add packages under `packages/`. Example apps under `packages/*/examples/*` are private Bun workspaces. Shared tooling and TypeScript configuration remain at the root. Add a project reference to the root `tsconfig.json` for each package that uses the shared TypeScript build.
+You can also run individual stages with `bun run lint`, `bun run typecheck`, and `bun run test`.
 
-See each package's documentation for its development, browser testing, and release instructions.
+### Opt-in E2E suites
 
-## Codex worktrees
+- **TanStack Start browser E2E (local, credential-free):** builds the `@rc312/tss-effect-serverfn` examples and runs Playwright against Vite dev and preview servers. Requires installing Chromium once; see [`packages/tss-effect-serverfn/e2e/README.md`](packages/tss-effect-serverfn/e2e/README.md).
+  ```sh
+  bun run test:e2e
+  ```
+- **Snowflake live E2E (opt-in, requires credentials & native driver):** runs against a real Snowflake account, database, schema, and warehouse. Ordinary `bun run test` never connects. See [Snowflake live E2E setup](packages/effect-snowflake/examples/README.md#live-e2e-checks).
+  ```sh
+  bun run test:e2e:snowflake
+  ```
 
-The shared local environment is defined in `.codex/environments/environment.toml`. Select it when creating a Codex worktree. Its setup script runs `bun install --frozen-lockfile`, including the workspace's `prepare` hook, so each worktree gets its own dependencies and TypeScript patch. Bun and Node.js must be available on the host with the versions described above.
+## Workspace structure
 
-The environment also provides **Dev**, **Check**, and **Build** actions for the workspace scripts. Commit the environment file so worktrees created from that commit include it.
+- `packages/*` — published libraries.
+- `packages/*/examples/*` — private Bun workspaces exercising built package exports.
+- Root config — shared linting/formatting (`ultracite`, `oxlint`, `oxfmt`), Turbo pipeline, and TypeScript solution config. Add a project reference to [`tsconfig.json`](tsconfig.json) when adding a new package.
+
+### Codex worktrees
+
+[`.codex/environments/environment.toml`](.codex/environments/environment.toml) defines the shared Codex worktree environment. Its setup script runs `bun install --frozen-lockfile` (including the `prepare` hook) and exposes **Dev**, **Check**, and **Build** actions. Bun and Node.js must be installed on the host at the versions above.
+
+## Releases
+
+Packages are versioned and published manually with Changesets (nothing publishes automatically on push):
+
+1. `bun run changeset` — record a changeset and commit it with your change.
+2. `bun run version-packages` — consume changesets, bump versions, and update changelogs, then run `bun install` to refresh `bun.lock`.
+3. `bun run release` — runs `bun run check && bun run build && changeset publish`.
+
+See [`.changeset/README.md`](.changeset/README.md) for the full authoring, check, versioning, and publishing workflow.
