@@ -30,6 +30,7 @@
     "prepack": "bun run build"
   },
   "devDependencies": {
+    "@effect/platform-node": "4.1.7",
     "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.5",
     "effect": "^4.1.7",

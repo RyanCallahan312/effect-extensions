@@ -10,10 +10,12 @@
     "mock": "node dist/mock-imds-server.js"
   },
   "dependencies": {
+    "@effect/platform-node": "4.1.7",
     "@rc312/effect-aws-imds": "workspace:*",
     "effect": "^4.1.7"
   },
   "devDependencies": {
+    "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.5",
     "vitest": "^5.0.4"
   }
