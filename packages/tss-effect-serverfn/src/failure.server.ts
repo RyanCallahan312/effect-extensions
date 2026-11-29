@@ -49,25 +49,26 @@ const suppressInterruption = <E>(cause: Cause.Cause<E>) => {
 };
 
 /**
- * Reject a configuration or runtime failure without invoking application policy.
+ * Select the rejection for a runtime failure without invoking application policy.
  * Runtime faults are never approved by the business-error schema, even when
  * they resemble a public error or native redirect.
  *
  * @param fallback - Trusted rejection record to copy for an unexpected failure.
  * @param cause - Original failure retained in the server-local registry.
- * @throws {unknown} The squashed interruption, or a fresh fallback with native reporting ownership.
+ * @returns The squashed interruption, or a fresh fallback with native reporting ownership.
  * @internal
  */
-export const rejectRuntimeFailure = <F extends object, E>(
+export const runtimeFailure = <F extends object, E>(
   fallback: F,
   cause: Cause.Cause<E>
-): never => {
-  if (Cause.hasInterruptsOnly(cause)) {
-    throw suppressInterruption(cause);
-  }
+) =>
+  Cause.hasInterruptsOnly(cause)
+    ? suppressInterruption(cause)
+    : ownFailure({ ...fallback }, "native", cause);
 
-  throw ownFailure({ ...fallback }, "native", cause);
-};
+const isPassthrough = Option.liftThrowable(
+  (value: unknown) => isControlFlow(value) || isOwnedFailure(value)
+);
 
 /**
  * Handle a rejection escaping the native middleware chain.
@@ -77,27 +78,16 @@ export const rejectRuntimeFailure = <F extends object, E>(
  *
  * @param fallback - Trusted rejection record for unrecognized failures.
  * @param error - Value thrown by native middleware or the generated handler.
- * @throws {unknown} The recognized rejection or a registered fallback record.
+ * @returns The recognized rejection or a registered fallback record.
  * @internal
  */
-export const rejectMiddlewareFailure = <F extends object>(
+export const middlewareFailure = <F extends object>(
   fallback: F,
   error: unknown
-): never => {
-  let passthrough = false;
-
-  try {
-    passthrough = isControlFlow(error) || isOwnedFailure(error);
-  } catch {
-    // Inspection faults remain private.
-  }
-
-  if (passthrough) {
-    throw error;
-  }
-
-  return rejectRuntimeFailure(fallback, Cause.fail(error));
-};
+) =>
+  Option.contains(isPassthrough(error), true)
+    ? error
+    : runtimeFailure(fallback, Cause.fail(error));
 
 /**
  * Await the selected reporter and determine who owns further reporting.

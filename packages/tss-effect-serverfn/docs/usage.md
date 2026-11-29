@@ -22,15 +22,13 @@ export const runtime = ManagedRuntime.make(
     greet: (name) => Effect.succeed(`Hello, ${name}!`),
   })
 );
+export const { runPromiseExit } = runtime;
 ```
 
 Replace the quick start's `resolve` option with:
 
 ```ts
-resolve: createServerOnlyFn(async () => {
-  const { runtime } = await import("./runtime.server");
-  return { runPromiseExit: runtime.runPromiseExit };
-}),
+resolve: createServerOnlyFn(() => import("./runtime.server")),
 ```
 
 Your endpoints can now use those services directly:
@@ -149,7 +147,13 @@ The adapter supplies:
 
 Async and serviceful schemas retain Effect's defect and interruption semantics. Native middleware validator exceptions receive the safe fallback; ordinary endpoint schema failures receive the fixed `INVALID_INPUT` response.
 
-Request abort interrupts Effect work and waits for finalizers. Pass `Effect.tryPromise`'s signal to cancellation-aware foreign APIs. Arbitrary preparation/configuration Promises cannot be forcibly cancelled; an aborted request does not start subsequent Effect work.
+If the request disconnects while `resolve` is pending, the call rejects with interruption without waiting for configuration or acquiring the application runtime. Forward the resolver's `signal` to request-specific I/O: disconnect or revocation aborts it. A resolver that ignores the signal (for example, a dynamic import) can still settle later; its result is ignored.
+
+Once execution starts, request abort interrupts Effect work and waits for finalizers. If cleanup succeeds, the interruption is not reported. If cleanup dies, the call rejects with `fallbackFailure`; the reporter and the server-local cause retain the defect. Pass `Effect.tryPromise`'s signal to cancellation-aware foreign APIs. Native preparation Promises cannot be forcibly cancelled; an aborted request does not start subsequent Effect work.
+
+If native middleware returns without awaiting a handler call, the call loses permission to run. A call still waiting for configuration or runtime acquisition rejects with `fallbackFailure`; other requests can still use the shared runtime. A running handler is interrupted and its call rejects after cleanup. If the Request disconnects during that cleanup, the call still rejects with `fallbackFailure`. The revocation and any cleanup defect remain in the server-local cause.
+
+An inline `Effect.ensuring` is part of the handler: it finishes, but the handler has not yet produced its result. Once the handler Effect has exited, middleware return no longer changes its outcome. Register cleanup with `Effect.addFinalizer` or `Effect.acquireRelease` on the request Scope to run it after that cutoff. A cleanup defect still counts as a failure.
 
 Scope closes before the adapted handler Promise settles. Self-contained Responses work, but resources acquired in the handler cannot escape in a streaming body or deferred value. The adapter does not dispose your application runtime.
 
@@ -169,17 +173,11 @@ export class NameUnavailable extends Schema.TaggedError<NameUnavailable>()(
 ) {}
 ```
 
-Configure the shared factory's resolver:
+Export the approved error from the same server module the factory already loads:
 
 ```ts
-resolve: createServerOnlyFn(async () => {
-  const { runtime } = await import("./runtime.server");
-  const { NameUnavailable } = await import("./errors");
-  return {
-    runPromiseExit: runtime.runPromiseExit,
-    publicError: NameUnavailable,
-  };
-}),
+// src/runtime.server.ts
+export { NameUnavailable as publicError } from "./errors";
 ```
 
 Fail in application code with `yield* new NameUnavailable({ message: "Choose another name" })`. The Promise client rejects with the encoded record, containing `_tag` and `message`. For several error types, configure a native `Schema.Union`.
@@ -220,4 +218,4 @@ The Vite plugin adapts Schemas and Effects; TanStack owns extraction, RPC IDs, m
 
 Export configured builders directly. Dynamic wrapper factories, computed method calls, and mutable factory bindings are unsupported. Put `.validator(schema)` on endpoints rather than using a validated builder as middleware. `/compiler-runtime` is an internal generated-code entry point.
 
-Clients keep Start's native Promise API. Use `useServerFn` for component redirect/not-found handling. Remote rejections are not typed as the handler's Effect error channel.
+Clients keep Start's native Promise API. `useServerFn` handles redirects inside its Promise. When navigation must stop on component unmount, call the server function with the fiber's signal and handle the redirect inside that same fiber, as in the [basic example](../examples/basic/src/routes/index.tsx). Route loaders can pass `abortController.signal` directly to the server function. Remote rejections are not typed as the handler's Effect error channel.

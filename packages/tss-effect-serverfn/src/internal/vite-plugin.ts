@@ -1,0 +1,513 @@
+import * as babel from "@babel/core";
+import * as t from "@babel/types";
+import * as Cache from "effect/Cache";
+import * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import type { FileSystem } from "effect/FileSystem";
+import * as Result from "effect/Result";
+import * as Semaphore from "effect/Semaphore";
+import type { Plugin } from "vite";
+
+const runtimeModule = "@rc312/tss-effect-serverfn/compiler-runtime";
+const builderMethods = new Set(["middleware", "validator", "handler"]);
+const compilerConcurrency = 4;
+
+class CompilerDiagnostic extends Data.TaggedError("CompilerDiagnostic")<{
+  readonly message: string;
+}> {}
+
+type CompilerFailure = CompilerDiagnostic | Cause.UnknownError;
+
+const foreignFailure = (cause: unknown) => new Cause.UnknownError(cause);
+
+// Keep Vite's original foreign errors and plain compiler errors.
+const unwrapFailure = (failure: CompilerFailure) =>
+  Cause.isUnknownError(failure) ? failure.cause : new Error(failure.message);
+
+const staticName = (node: t.Node) => {
+  if (t.isIdentifier(node)) {
+    return node.name;
+  }
+
+  return t.isStringLiteral(node) ? node.value : undefined;
+};
+
+const parseModule = Effect.fnUntraced(function* parseModule(
+  code: string,
+  id: string
+) {
+  const ast = yield* Effect.tryPromise({
+    catch: foreignFailure,
+    try: () =>
+      babel.parseAsync(code, {
+        babelrc: false,
+        configFile: false,
+        filename: id,
+        parserOpts: { plugins: ["typescript", "jsx"] },
+        sourceType: "module",
+      }),
+  });
+
+  const program = yield* Effect.try({
+    catch: foreignFailure,
+    try: () => {
+      let path: babel.NodePath<t.Program> | undefined;
+
+      if (ast) {
+        babel.traverse(ast, {
+          Program(programPath) {
+            path = programPath;
+            programPath.stop();
+          },
+        });
+      }
+
+      return path;
+    },
+  });
+
+  if (!ast || !program) {
+    return yield* new CompilerDiagnostic({
+      message: `Unable to parse Effect server functions in ${id}`,
+    });
+  }
+
+  return { ast, program };
+});
+
+type ParsedModule = Effect.Success<ReturnType<typeof parseModule>>;
+
+type ResolveModule = (
+  source: string,
+  importer: string
+) => Effect.Effect<string | undefined, Cause.UnknownError>;
+
+/**
+ * Resolve whether an expression originates from `createEffectServerFn`.
+ * Follows lexical bindings, configured builders, and application re-exports;
+ * Babel NodePaths preserve scope so shadowed names are not mistaken for imports.
+ * Traversal-local visited keys terminate alias and export cycles.
+ *
+ * @param load - Load an application module with its binding-aware Program path.
+ * @param resolve - Resolve imports through Vite's module-resolution rules.
+ * @returns An effectful predicate over expressions, with diagnostics for unsupported composition.
+ */
+const createFactoryResolver = (
+  load: (id: string) => Effect.Effect<ParsedModule, CompilerFailure>,
+  resolve: ResolveModule
+) => {
+  const trace = {
+    factory: Effect.fnUntraced(function* factory(
+      path: babel.NodePath<t.Node | null | undefined>,
+      id: string,
+      seen: ReadonlySet<string> = new Set()
+    ): Effect.fn.Return<boolean, CompilerFailure> {
+      if (path.isTSAsExpression()) {
+        return yield* trace.factory(path.get("expression"), id, seen);
+      }
+
+      if (path.isTSSatisfiesExpression()) {
+        return yield* trace.factory(path.get("expression"), id, seen);
+      }
+
+      if (path.isTSNonNullExpression()) {
+        return yield* trace.factory(path.get("expression"), id, seen);
+      }
+
+      if (path.isCallExpression()) {
+        return yield* trace.factory(path.get("callee"), id, seen);
+      }
+
+      if (path.isMemberExpression()) {
+        return yield* trace.member(path, id, seen);
+      }
+
+      if (path.isImportSpecifier() && path.parentPath.isImportDeclaration()) {
+        const { imported } = path.node;
+
+        return yield* trace.imported(
+          path.parentPath.node.source.value,
+          t.isIdentifier(imported) ? imported.name : imported.value,
+          id,
+          seen
+        );
+      }
+
+      if (path.isVariableDeclarator()) {
+        return yield* trace.factory(path.get("init"), id, seen);
+      }
+
+      if (
+        path.isArrowFunctionExpression() &&
+        (yield* trace.factory(path.get("body"), id, seen))
+      ) {
+        return yield* new CompilerDiagnostic({
+          message: `Effect factory wrappers are not supported in ${id}; export a configured builder directly`,
+        });
+      }
+
+      if (!path.isIdentifier()) {
+        return false;
+      }
+
+      const binding = path.scope.getBinding(path.node.name);
+      const key = `${id}:${binding?.scope.uid}:${path.node.name}`;
+
+      if (!binding || seen.has(key)) {
+        return false;
+      }
+
+      const found = yield* trace.factory(
+        binding.path,
+        id,
+        new Set([...seen, key])
+      );
+
+      if (found && !binding.constant) {
+        return yield* new CompilerDiagnostic({
+          message: `Mutable Effect factory binding ${path.node.name} in ${id}; use const`,
+        });
+      }
+
+      return found;
+    }),
+
+    imported: Effect.fnUntraced(function* imported(
+      source: string,
+      name: string,
+      importer: string,
+      seen: ReadonlySet<string>
+    ): Effect.fn.Return<boolean, CompilerFailure> {
+      if (source === "@rc312/tss-effect-serverfn") {
+        return name === "createEffectServerFn";
+      }
+
+      const id = yield* resolve(source, importer);
+
+      if (
+        !id ||
+        id.includes("/node_modules/") ||
+        id.startsWith("\0") ||
+        seen.has(`${id}:${name}`)
+      ) {
+        return false;
+      }
+
+      const next = new Set([...seen, `${id}:${name}`]);
+      const { program } = yield* load(id);
+      const stars: string[] = [];
+
+      for (const statement of program.get("body")) {
+        if (statement.isExportAllDeclaration()) {
+          stars.push(statement.node.source.value);
+        }
+
+        if (!statement.isExportNamedDeclaration()) {
+          continue;
+        }
+
+        for (const specifier of statement.get("specifiers")) {
+          if (
+            specifier.isExportSpecifier() &&
+            staticName(specifier.node.exported) === name
+          ) {
+            return statement.node.source
+              ? yield* trace.imported(
+                  statement.node.source.value,
+                  specifier.node.local.name,
+                  id,
+                  next
+                )
+              : yield* trace.factory(specifier.get("local"), id, next);
+          }
+        }
+
+        const declaration = statement.get("declaration");
+
+        if (declaration.isVariableDeclaration()) {
+          const exported = declaration
+            .get("declarations")
+            .find((item) => item.get("id").isIdentifier({ name }));
+
+          if (exported) {
+            return yield* trace.factory(exported.get("id"), id, next);
+          }
+        }
+      }
+
+      // Candidates already run concurrently. Forking here would multiply work at every depth.
+      let found = false;
+
+      for (const star of stars) {
+        if (yield* trace.imported(star, name, id, next)) {
+          found = true;
+        }
+      }
+
+      return found;
+    }),
+
+    member: Effect.fnUntraced(function* member(
+      path: babel.NodePath<t.MemberExpression>,
+      id: string,
+      seen: ReadonlySet<string>
+    ): Effect.fn.Return<boolean, CompilerFailure> {
+      const object = path.get("object");
+
+      if (yield* trace.factory(object, id, seen)) {
+        if (
+          path.node.computed ||
+          !t.isIdentifier(path.node.property) ||
+          !builderMethods.has(path.node.property.name)
+        ) {
+          return yield* new CompilerDiagnostic({
+            message: `Unsupported Effect builder composition in ${id}; use static .middleware(), .validator(), and .handler() calls`,
+          });
+        }
+
+        return true;
+      }
+
+      const binding = object.isIdentifier()
+        ? object.scope.getBinding(object.node.name)
+        : undefined;
+
+      if (
+        !path.node.computed &&
+        t.isIdentifier(path.node.property) &&
+        binding?.path.isImportNamespaceSpecifier() &&
+        binding.path.parentPath.isImportDeclaration()
+      ) {
+        return yield* trace.imported(
+          binding.path.parentPath.node.source.value,
+          path.node.property.name,
+          id,
+          seen
+        );
+      }
+
+      return false;
+    }),
+  };
+
+  return trace.factory;
+};
+
+/** Check helper import identity, rather than its local name, to keep lowering idempotent. */
+const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
+  if (!argument.isCallExpression() || !t.isIdentifier(argument.node.callee)) {
+    return false;
+  }
+
+  const binding = argument.scope.getBinding(argument.node.callee.name);
+
+  return (
+    binding?.path.isImportSpecifier() &&
+    t.isIdentifier(binding.path.node.imported, { name: helper }) &&
+    binding.path.parentPath.isImportDeclaration() &&
+    binding.path.parentPath.node.source.value === runtimeModule
+  );
+};
+
+/** Collect syntactic candidates; binding analysis must approve them before rewriting. */
+const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
+  const candidates: babel.NodePath<t.CallExpression>[] = [];
+  program.traverse({
+    CallExpression(path) {
+      const { callee } = path.node;
+
+      if (
+        t.isMemberExpression(callee) &&
+        ["validator", "handler"].includes(staticName(callee.property) ?? "")
+      ) {
+        candidates.push(path);
+      }
+    },
+  });
+
+  return candidates;
+};
+
+/**
+ * Wrap validated builder arguments with generated runtime helpers in place.
+ * Input paths must already be resolved to Effect builders. Fresh import names
+ * avoid lexical collisions; previously lowered arguments remain untouched.
+ *
+ * @returns Whether any nodes changed, or a diagnostic for unsupported methods or arguments.
+ */
+const lowerBuilderCalls = (
+  calls: readonly babel.NodePath<t.CallExpression>[],
+  program: babel.NodePath<t.Program>,
+  id: string
+) => {
+  const helpers = new Map<string, t.Identifier>();
+
+  for (const call of calls) {
+    const { callee } = call.node;
+
+    if (
+      !t.isMemberExpression(callee) ||
+      callee.computed ||
+      !t.isIdentifier(callee.property)
+    ) {
+      return Result.fail(
+        new CompilerDiagnostic({
+          message: `Computed Effect builder methods are unsupported in ${id}`,
+        })
+      );
+    }
+
+    const [argument] = call.get("arguments");
+
+    if (call.node.arguments.length !== 1 || !argument?.isExpression()) {
+      return Result.fail(
+        new CompilerDiagnostic({
+          message: `Effect builders require one schema or handler expression before TanStack compilation in ${id}`,
+        })
+      );
+    }
+
+    const helper =
+      callee.property.name === "validator" ? "prepareInput" : "effectHandler";
+
+    if (isAlreadyLowered(argument, helper)) {
+      continue;
+    }
+
+    let local = helpers.get(helper);
+
+    if (!local) {
+      local = program.scope.generateUidIdentifier(helper);
+      helpers.set(helper, local);
+    }
+
+    argument.replaceWith(t.callExpression(local, [argument.node]));
+  }
+
+  if (helpers.size === 0) {
+    return Result.succeed(false);
+  }
+
+  program.unshiftContainer(
+    "body",
+    t.importDeclaration(
+      Array.from(helpers, ([name, local]) =>
+        t.importSpecifier(local, t.identifier(name))
+      ),
+      t.stringLiteral(runtimeModule)
+    )
+  );
+
+  return Result.succeed(true);
+};
+
+export const compilerPlugin = (readFile: FileSystem["readFile"]): Plugin => {
+  // Keep a leading BOM so Babel's source offsets match the file on disk.
+  const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+  // Vite can run several transforms against the same module cache.
+  const moduleSlots = Semaphore.makeUnsafe(compilerConcurrency);
+
+  const modules = Effect.runSync(
+    Cache.make({
+      // Parsed modules live until Vite invalidates them, not until a timer fires.
+      capacity: Number.POSITIVE_INFINITY,
+      lookup: (id: string) =>
+        // Publish the pending entry before a read can trigger watch invalidation.
+        Effect.andThen(Effect.yieldNow, () =>
+          readFile(id).pipe(
+            Effect.mapError((failure) =>
+              foreignFailure(failure.cause ?? failure)
+            ),
+            Effect.flatMap((bytes) => parseModule(utf8.decode(bytes), id)),
+            moduleSlots.withPermit
+          )
+        ),
+    })
+  );
+
+  const lower = Effect.fnUntraced(function* lower(
+    code: string,
+    id: string,
+    resolve: ResolveModule
+  ) {
+    const cleanId = id.split("?")[0] ?? id;
+    const { ast, program } = yield* parseModule(code, cleanId);
+
+    const candidates = yield* Effect.try({
+      catch: foreignFailure,
+      try: () => collectBuilderCalls(program),
+    });
+
+    const isFactory = createFactoryResolver(
+      (moduleId) => Cache.get(modules, moduleId),
+      resolve
+    );
+
+    // Finish binding analysis before mutating paths shared by nested builder calls.
+    const effectCalls = yield* Effect.filter(
+      candidates,
+      (candidate) => {
+        const callee = candidate.get("callee");
+
+        return callee.isMemberExpression()
+          ? isFactory(callee.get("object"), cleanId)
+          : Effect.succeed(false);
+      },
+      { concurrency: compilerConcurrency }
+    );
+
+    const lowered = yield* Effect.try({
+      catch: foreignFailure,
+      try: () => lowerBuilderCalls(effectCalls, program, id),
+    }).pipe(Effect.flatMap(Effect.fromResult));
+
+    if (!lowered) {
+      return;
+    }
+
+    const result = yield* Effect.tryPromise({
+      catch: foreignFailure,
+      try: () =>
+        babel.transformFromAstAsync(ast, code, {
+          babelrc: false,
+          configFile: false,
+          filename: cleanId,
+          sourceFileName: cleanId,
+          sourceMaps: true,
+        }),
+    });
+
+    if (result?.code) {
+      return { code: result.code, map: result.map ?? null };
+    }
+  });
+
+  return {
+    buildStart() {
+      Effect.runSync(Cache.invalidateAll(modules));
+    },
+    enforce: "pre",
+    name: "@rc312/tss-effect-serverfn",
+    transform(code, id) {
+      if (
+        !/\.[cm]?[jt]sx?(?:\?|$)/u.test(id) ||
+        !/(?:validator|handler)/u.test(code)
+      ) {
+        return;
+      }
+
+      return Effect.runPromise(
+        lower(code, id, (source, importer) =>
+          Effect.tryPromise({
+            catch: foreignFailure,
+            try: () => this.resolve(source, importer, { skipSelf: true }),
+          }).pipe(Effect.map((resolved) => resolved?.id))
+        ).pipe(Effect.mapError(unwrapFailure))
+      );
+    },
+    watchChange() {
+      Effect.runSync(Cache.invalidateAll(modules));
+    },
+  };
+};

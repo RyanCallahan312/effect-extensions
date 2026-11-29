@@ -7,7 +7,9 @@
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
         "allowedUnstableApis": [
+          "@effect/platform-node-shared/NodeFileSystem#layer",
           "effect/ErrorReporter",
+          "effect/FileSystem#FileSystem",
           "effect/http/HttpServerRequest"
         ]
       }

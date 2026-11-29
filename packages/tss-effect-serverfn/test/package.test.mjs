@@ -1,63 +1,90 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-const manifest = JSON.parse(
-  await readFile(new URL("../package.json", import.meta.url), "utf-8")
-);
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import { Effect, FileSystem } from "effect";
 
-test("the public entry point resolves to built JavaScript", async () => {
-  const entry = manifest.exports["."];
-  assert.equal(entry, "./dist/index.js");
-  const api = await import(new URL(`../${entry}`, import.meta.url));
-  assert.deepEqual(Object.keys(api).toSorted(), [
-    "createEffectMiddleware",
-    "createEffectServerFn",
-  ]);
-});
+import manifest from "../package.json" with { type: "json" };
 
-test("the public entry point includes generated TypeScript declarations", async () => {
-  const entry = manifest.exports["."];
-  const declarationEntry = entry.replace(/\.js$/u, ".d.ts");
+test("the public entry point resolves to built JavaScript", ({ signal }) =>
+  Effect.runPromise(
+    Effect.gen(function* publicEntry() {
+      const entry = manifest.exports["."];
+      assert.equal(entry, "./dist/index.js");
 
-  const declarations = await readFile(
-    new URL(`../${declarationEntry}`, import.meta.url),
-    "utf-8"
-  );
+      const api = yield* Effect.tryPromise(
+        () => import(new URL(`../${entry}`, import.meta.url))
+      );
 
-  assert.match(declarations, /export/u);
-});
+      assert.deepEqual(Object.keys(api).toSorted(), [
+        "createEffectMiddleware",
+        "createEffectServerFn",
+      ]);
+    }),
+    { signal }
+  ));
 
-test("the server-only entry point exposes only the provenance hooks", async () => {
-  const hooks = await import(
-    new URL(`../${manifest.exports["./server"]}`, import.meta.url)
-  );
+test("the public entry point includes generated TypeScript declarations", ({
+  signal,
+}) =>
+  Effect.runPromise(
+    Effect.gen(function* declaration() {
+      const fs = yield* FileSystem.FileSystem;
+      const entry = manifest.exports["."].replace(/\.js$/u, ".d.ts");
 
-  assert.deepEqual(Object.keys(hooks).toSorted(), [
-    "acceptServerFnErrorEvent",
-    "getServerFnFailureCause",
-    "getServerFnFailureDisposition",
-  ]);
-  assert.deepEqual(Object.keys(manifest.exports).toSorted(), [
-    ".",
-    "./compiler-runtime",
-    "./package.json",
-    "./server",
-    "./vite",
-  ]);
-});
+      const declarations = yield* fs.readFileString(
+        fileURLToPath(new URL(`../${entry}`, import.meta.url))
+      );
 
-test("source and declaration maps resolve to shipped TypeScript source", async () => {
-  await Promise.all(
-    ["index.js.map", "index.d.ts.map"].map(async (file) => {
-      const mapUrl = new URL(`../dist/${file}`, import.meta.url);
-      const map = JSON.parse(await readFile(mapUrl, "utf-8"));
+      assert.match(declarations, /export/u);
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+    { signal }
+  ));
 
-      assert.equal(map.sources.length, 1);
-      assert.equal(map.sources[0], "../src/index.ts");
-      await readFile(new URL(map.sources[0], mapUrl), "utf-8");
-    })
-  );
+test("the server-only entry point exposes only the provenance hooks", ({
+  signal,
+}) =>
+  Effect.runPromise(
+    Effect.gen(function* serverEntry() {
+      const hooks = yield* Effect.tryPromise(
+        () =>
+          import(new URL(`../${manifest.exports["./server"]}`, import.meta.url))
+      );
 
-  assert.ok(manifest.files.includes("src"));
-});
+      assert.deepEqual(Object.keys(hooks).toSorted(), [
+        "acceptServerFnErrorEvent",
+        "getServerFnFailureCause",
+        "getServerFnFailureDisposition",
+      ]);
+      assert.deepEqual(Object.keys(manifest.exports).toSorted(), [
+        ".",
+        "./compiler-runtime",
+        "./package.json",
+        "./server",
+        "./vite",
+      ]);
+    }),
+    { signal }
+  ));
+
+test("source and declaration maps resolve to shipped TypeScript source", ({
+  signal,
+}) =>
+  Effect.runPromise(
+    Effect.gen(function* sourceMaps() {
+      const fs = yield* FileSystem.FileSystem;
+
+      for (const file of ["index.js.map", "index.d.ts.map"]) {
+        const mapUrl = new URL(`../dist/${file}`, import.meta.url);
+        const map = JSON.parse(yield* fs.readFileString(fileURLToPath(mapUrl)));
+        assert.deepEqual(map.sources, ["../src/index.ts"]);
+        yield* fs.readFileString(
+          fileURLToPath(new URL(map.sources[0], mapUrl))
+        );
+      }
+
+      assert.ok(manifest.files.includes("src"));
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+    { signal }
+  ));
