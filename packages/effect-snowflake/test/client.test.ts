@@ -11,9 +11,11 @@ import {
   Config,
   ConfigProvider,
   Context,
+  Deferred,
   Effect,
   Exit,
   Fiber,
+  Latch,
   Layer,
   Redacted,
   Scope,
@@ -27,7 +29,7 @@ import {
   UnknownError,
 } from "effect/sql/SqlError";
 import type { SqlError } from "effect/sql/SqlError";
-import { describe, expect, expectTypeOf } from "vitest";
+import { describe, expect, expectTypeOf, vi } from "vitest";
 
 import type { AdbcDriver } from "../src/index.ts";
 import {
@@ -36,6 +38,7 @@ import {
   SnowflakeError,
   SnowflakeOperation,
 } from "../src/index.ts";
+import * as PooledConnection from "../src/internal/pooled-connection.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
 import {
   adbcError,
@@ -173,6 +176,79 @@ describe("SnowflakeClient", () => {
         }).pipe(Effect.scoped)
       );
     })
+  );
+
+  it.effect(
+    "does not deliver a reservation whose scope closed before lease registration",
+    () =>
+      Effect.gen(function* reserveHandoff() {
+        const fake = fakeDriver();
+
+        const sql = yield* SnowflakeClient.make({
+          ...options,
+          maxConnections: 1,
+        }).pipe(provide(fake));
+
+        const owner = yield* Scope.fork(yield* Effect.scope);
+        const acquired = yield* Deferred.make<string>();
+        const resume = yield* Latch.make();
+        const register = PooledConnection.lease;
+        // Stop exactly at the pool-to-face handoff, then run the real registration.
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(PooledConnection, "lease")
+              .mockImplementationOnce((pooled, ...args) =>
+                Deferred.succeed(acquired, pooled.sessionId).pipe(
+                  Effect.andThen(resume.await),
+                  Effect.andThen(() => register(pooled, ...args))
+                )
+              )
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore())
+        );
+        const delivered: string[] = [];
+
+        const reserve = (who: string) =>
+          Effect.tap(sql.reserve, () => Effect.sync(() => delivered.push(who)));
+
+        const pending = yield* Effect.forkChild(
+          Scope.provide(reserve("closed"), owner)
+        );
+
+        const sessionId = yield* Deferred.await(acquired);
+        yield* Scope.close(owner, Exit.void);
+
+        // The same physical connection now belongs to a busy borrower.
+        const query = fake.hold("query:SELECT fresh");
+
+        const fresh = yield* reserve("fresh").pipe(
+          Effect.flatMap((face) =>
+            face.execute("SELECT fresh", [], noTransform)
+          ),
+          Effect.scoped,
+          Effect.forkChild
+        );
+
+        const exit = yield* query.entered.pipe(
+          Effect.ensuring(resume.open),
+          Effect.andThen(Fiber.await(pending)),
+          Effect.ensuring(query.release)
+        );
+
+        expect(yield* Fiber.join(fresh)).toEqual([{ n: 1 }]);
+
+        const reused = yield* Effect.scoped(
+          sql.reserve.pipe(Effect.flatMap(PooledConnection.internalsOf))
+        );
+
+        expect(delivered).toEqual(["fresh"]);
+        expect((yield* Effect.flip(exit)).reason.operation).toBe(
+          SnowflakeOperation.Closed
+        );
+        expect(reused.sessionId).toBe(sessionId);
+        expect(fake.connections).toHaveLength(1);
+      })
   );
 
   it.effect(
@@ -366,7 +442,7 @@ describe("SnowflakeClient", () => {
             Effect.gen(function* interruptThenReuse() {
               const fiber = yield* Effect.forkChild(sql`SELECT slow`);
 
-              yield* Effect.promise(() => gate.entered);
+              yield* gate.entered;
 
               const interruption = yield* Effect.forkChild(
                 Fiber.interrupt(fiber)
@@ -374,10 +450,10 @@ describe("SnowflakeClient", () => {
 
               // Released once the cancel is on its way: a call that settles
               // first gets no cancel at all.
-              yield* Effect.promise(() =>
-                fake.reached("query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)")
+              yield* fake.reached(
+                "query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)"
               );
-              gate.release();
+              yield* gate.release;
               yield* Fiber.join(interruption);
 
               expect(yield* sql`SELECT 1`).toEqual([{ n: 1 }]);
@@ -524,17 +600,15 @@ describe("SnowflakeClient", () => {
         );
 
         const running = yield* Effect.forkChild(sql`SELECT slow`);
-        yield* Effect.promise(() => gate.entered);
+        yield* gate.entered;
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
         const failed = yield* Effect.flip(Fiber.join(running));
         expect(failed.reason.operation).toBe(SnowflakeOperation.Closed);
         expect(fake.connections[0]?.closes).toBe(0);
 
-        yield* Effect.promise(() =>
-          fake.reached("query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)")
-        );
-        gate.release();
+        yield* fake.reached("query:SELECT SYSTEM$CANCEL_ALL_QUERIES(1001)");
+        yield* gate.release;
         yield* Fiber.join(closing);
 
         expect(fake.connections[0]?.closes).toBe(1);
@@ -655,6 +729,17 @@ describe("SnowflakeClient layers", () => {
       expect(sql).toBe(snowflake);
       expect(snowflake[SnowflakeClient.TypeId]).toBe(SnowflakeClient.TypeId);
       expect(snowflake.config).toEqual(options);
+
+      const genericLayer = Layer.succeed(SqlClient.SqlClient, sql);
+
+      const genericOnly = Effect.provide(
+        SnowflakeArrow.query("SELECT 1"),
+        genericLayer
+      );
+
+      expectTypeOf<
+        Effect.Services<typeof genericOnly>
+      >().toEqualTypeOf<SnowflakeClient.SnowflakeClient>();
     })
   );
 

@@ -31,7 +31,8 @@
  * - autocommit is restored when the transaction's lease ends, before the
  *   connection goes back to the pool; a failed restore retires it.
  */
-import { Context, Effect } from "effect";
+import { Effect, Option } from "effect";
+import type { Scope } from "effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
@@ -80,21 +81,23 @@ const run =
   (connection: Connection) =>
     Effect.flatMap(PooledConnection.internalsOf(connection), step);
 
-let transactionIds = 0;
-
-/** A transaction service private to one client. */
-export const makeService = () =>
-  Context.Service<
-    SqlClient.TransactionConnection,
-    SqlClient.TransactionConnection.Service
-  >(
-    `@rc312/effect-snowflake/SnowflakeClient/TransactionConnection/${(transactionIds += 1)}`
+/** Look up a user operation's connection, never borrowing past a transaction. */
+export const connection = (
+  acquire: Effect.Effect<Connection, SqlError, Scope.Scope>,
+  service: SqlClient.SqlClient["transactionService"]
+) =>
+  Effect.flatMap(
+    Effect.serviceOption(service),
+    Option.match({
+      onNone: () => acquire,
+      onSome: SqlClient.activeTransactionConnection,
+    })
   );
 
 /** `withTransaction` for one client, leasing from `pool`. */
 export const make = (
   pool: SnowflakePool,
-  transactionService: ReturnType<typeof makeService>,
+  transactionService: SqlClient.SqlClient["transactionService"],
   spanAttributes: readonly (readonly [string, unknown])[]
 ) =>
   SqlClient.makeWithTransaction({
@@ -104,7 +107,17 @@ export const make = (
         // Registered after the lease, so it runs before the lease is released.
         yield* Effect.addFinalizer(() => restoreAutoCommit(pooled));
 
-        return yield* PooledConnection.lease(pooled);
+        return yield* PooledConnection.lease(
+          pooled,
+          Effect.flatMap(
+            Effect.serviceOption(transactionService),
+            Option.match({
+              onNone: () => Effect.void,
+              onSome: (current) =>
+                Effect.asVoid(SqlClient.activeTransactionConnection(current)),
+            })
+          )
+        );
       }),
     begin: run((pooled) => retireOnFailure(pooled, pooled.transaction.begin)),
     commit: run((pooled) => pooled.transaction.commit),

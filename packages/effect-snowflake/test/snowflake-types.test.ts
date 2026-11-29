@@ -687,6 +687,20 @@ describe("SnowflakeTypes decode", () => {
     ).toStrictEqual([{ id: 3 }]);
   });
 
+  it("returns InvalidArrowData when a batch lacks a planned column", () => {
+    const table = tableFromArrays({ id: Int32Array.of(1) });
+
+    const decoder = ok(
+      SnowflakeTypes.makeDecoder(
+        new Schema([...table.schema.fields, new Field("missing", new Int32())])
+      )
+    );
+
+    expect(failure(decoder.rows(defined(table.batches[0]))).reason).toBe(
+      "InvalidArrowData"
+    );
+  });
+
   it("applies per-kind overrides, including nested fields", () => {
     const table = new Table({
       amount: decimals(2, 128, [-150n]),
@@ -781,12 +795,29 @@ const binds: readonly {
   { arrow: UTF8, decoded: "hello ?", name: "string", value: "hello ?" },
   { arrow: "Int64", decoded: 42, name: "safe integer", value: 42 },
   { arrow: "Float64", decoded: -0, name: "negative zero", value: -0 },
-  { arrow: "Float64", decoded: 1.5, name: "fraction", value: 1.5 },
   {
-    arrow: "Float64",
-    decoded: 2 ** 53,
+    arrow: UTF8,
+    decoded: "0.123456789012345",
+    name: "fraction",
+    value: Number("0.123456789012345"),
+  },
+  {
+    arrow: "Int64",
+    decoded: "9007199254740994",
     name: "unsafe integer number",
-    value: 2 ** 53,
+    value: 9_007_199_254_740_994,
+  },
+  {
+    arrow: "Int64",
+    decoded: "-9223372036854775808",
+    name: "number at int64 minimum",
+    value: -(2 ** 63),
+  },
+  {
+    arrow: UTF8,
+    decoded: "9223372036854775808",
+    name: "number beyond int64",
+    value: 2 ** 63,
   },
   { arrow: "Float64", decoded: Number.NaN, name: "NaN", value: Number.NaN },
   {
@@ -875,6 +906,47 @@ describe("SnowflakeTypes encodeParameters", () => {
 
   it("returns undefined for no parameters", () => {
     expect(ok(SnowflakeTypes.encodeParameters([]))).toBeUndefined();
+  });
+
+  it("rejects a revoked proxy without throwing or reading its value", () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+
+    revoke();
+
+    expect(SnowflakeTypes.isTypedParameter(proxy)).toBe(false);
+    expect(
+      failure(SnowflakeTypes.encodeParameters(["ok", proxy]))
+    ).toMatchObject({
+      parameterIndex: 1,
+      reason: "InvalidParameter",
+      valueKind: "object",
+    });
+  });
+
+  it("rejects a typed parameter accessor without invoking it", () => {
+    let reads = 0;
+
+    const parameter = Object.defineProperty(
+      SnowflakeTypes.param(new Utf8(), "ok"),
+      "value",
+      {
+        get: () => {
+          reads += 1;
+
+          return "hunter2";
+        },
+      }
+    );
+
+    const error = failure(SnowflakeTypes.encodeParameters([parameter]));
+
+    expect(error).toMatchObject({
+      parameterIndex: 0,
+      reason: "InvalidParameter",
+      valueKind: "typed",
+    });
+    expect(reads).toBe(0);
+    expect(JSON.stringify(error)).not.toContain("hunter2");
   });
 
   it.each([

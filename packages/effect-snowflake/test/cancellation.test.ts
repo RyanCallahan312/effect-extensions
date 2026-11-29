@@ -3,25 +3,32 @@ import {
   Cause,
   ConfigProvider,
   Deferred,
+  Duration,
   Effect,
   Exit,
   Fiber,
+  Latch,
   Layer,
   Scope,
   Stream,
 } from "effect";
+import { constVoid } from "effect/Function";
 import * as Reactivity from "effect/reactivity/Reactivity";
+import { MaxOpsBeforeYield, MixedScheduler, Scheduler } from "effect/Scheduler";
 import { SqlError, StatementTimeoutError } from "effect/sql/SqlError";
 import { TestClock } from "effect/testing";
 import { assert, describe, expect } from "vitest";
 
 import { SnowflakeClient, SnowflakeOperation } from "../src/index.ts";
+import * as Canceller from "../src/internal/cancellation.ts";
+import * as PooledConnection from "../src/internal/pooled-connection.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
 import {
   adbcError,
   batches,
   cancelsOf,
   captureLogs,
+  eventLoopTurn,
   expectSanitized,
   fakeDriver,
   noTransform,
@@ -82,11 +89,11 @@ const sqlError = (line: CapturedLog) =>
 /** Fork `SELECT slow`, wait until its held call is in flight, and fork its interruption. */
 const interruptSlow = (
   sql: SnowflakeClient.SnowflakeClient,
-  gate: { readonly entered: Promise<boolean> }
+  gate: { readonly entered: Effect.Effect<void> }
 ) =>
   Effect.gen(function* interruptSlowStatement() {
     const fiber = yield* Effect.forkChild(sql`SELECT slow`);
-    yield* Effect.promise(() => gate.entered);
+    yield* gate.entered;
     const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber));
 
     return { fiber, interruption };
@@ -97,9 +104,7 @@ const client = Effect.service(SnowflakeClient.SnowflakeClient);
 // The cancel request has its own `cancelTimeout` bound, so let it finish
 // (the control connection's statement is closed) before advancing the clock.
 const cancelDone = (fake: Fake) =>
-  Effect.promise(() =>
-    until(() => (fake.connections[1]?.statementCloses ?? 0) >= 1)
-  );
+  until(() => (fake.connections[1]?.statementCloses ?? 0) >= 1);
 
 describe("cancellation on interruption", () => {
   it.effect(
@@ -118,13 +123,11 @@ describe("cancellation on interruption", () => {
             const sql = yield* client;
             const { fiber, interruption } = yield* interruptSlow(sql, gate);
 
-            yield* Effect.promise(() =>
-              fake.reached(`query:${cancelOf(1001)}`)
-            );
+            yield* fake.reached(`query:${cancelOf(1001)}`);
             // Still waiting for the native call to settle.
             expect(interruption.pollUnsafe()).toBeUndefined();
 
-            gate.release();
+            yield* gate.release;
             // No clock advance: the caller returns as soon as the call settles.
             yield* Fiber.join(interruption);
 
@@ -170,10 +173,10 @@ describe("cancellation on interruption", () => {
             sql.arrow.execute("UPDATE slow")
           );
 
-          yield* Effect.promise(() => gate.entered);
+          yield* gate.entered;
           const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber));
-          yield* Effect.promise(() => fake.reached(`query:${cancelOf(1001)}`));
-          gate.release();
+          yield* fake.reached(`query:${cancelOf(1001)}`);
+          yield* gate.release;
           yield* Fiber.join(interruption);
           yield* sql`SELECT 1`;
         })
@@ -228,10 +231,10 @@ describe("cancellation on interruption", () => {
 
         // Shutdown did not wait for it either.
         expect(abandoned()?.closes).toBe(0);
-        expect(fake.databaseCloses).toBe(1);
+        expect(fake.databaseCloses).toBe(0);
 
-        gate.release();
-        yield* Effect.promise(() => until(() => abandoned()?.closes === 1));
+        yield* gate.release;
+        yield* until(() => fake.databaseCloses === 1);
 
         // The late reader, then its statement, then the connection; once each.
         expect(
@@ -267,12 +270,12 @@ describe("cancellation on interruption", () => {
         Effect.gen(function* body() {
           const sql = yield* client;
           const { fiber, interruption } = yield* interruptSlow(sql, gate);
-          yield* Effect.promise(() => until(() => warnings(logs).length === 1));
+          yield* until(() => warnings(logs).length === 1);
           yield* TestClock.adjust("5 seconds");
           yield* Fiber.join(interruption);
 
           expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
-          gate.release();
+          yield* gate.release;
 
           return yield* sql`SELECT 1`;
         })
@@ -305,19 +308,15 @@ describe("cancellation on interruption", () => {
             // Round 1: the cancel fails and is logged.
             const first = fake.hold("query:SELECT slow");
             const one = yield* interruptSlow(sql, first);
-            yield* Effect.promise(() =>
-              until(() => warnings(logs).length === 1)
-            );
-            first.release();
+            yield* until(() => warnings(logs).length === 1);
+            yield* first.release;
             yield* Fiber.join(one.interruption);
 
             // Round 2: a new control connection sends it.
             const second = fake.hold("query:SELECT slow");
             const two = yield* interruptSlow(sql, second);
-            yield* Effect.promise(() =>
-              until(() => cancelsOf(fake.connections).length === 1)
-            );
-            second.release();
+            yield* until(() => cancelsOf(fake.connections).length === 1);
+            yield* second.release;
             yield* Fiber.join(two.interruption);
           })
         );
@@ -350,21 +349,19 @@ describe("cancellation on interruption", () => {
         Effect.gen(function* body() {
           const sql = yield* client;
           const { interruption } = yield* interruptSlow(sql, slow);
-          yield* Effect.promise(() => stuck.entered);
+          yield* stuck.entered;
           yield* TestClock.adjust("5 seconds");
           yield* Fiber.join(interruption);
-          yield* Effect.promise(() => until(() => warnings(logs).length === 1));
+          yield* until(() => warnings(logs).length === 1);
         })
       );
 
       // The control connection's own call was abandoned, never touched again,
       // and is closed once it settles.
       expect(fake.connections[1]?.closes).toBe(0);
-      stuck.release();
-      slow.release();
-      yield* Effect.promise(() =>
-        until(() => fake.connections.every((each) => each.closes === 1))
-      );
+      yield* stuck.release;
+      yield* slow.release;
+      yield* until(() => fake.connections.every((each) => each.closes === 1));
       expectQuiet(logs.lines);
     })
   );
@@ -383,8 +380,8 @@ describe("cancellation on interruption", () => {
           Effect.gen(function* body() {
             const sql = yield* client;
             const { interruption } = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() => fake.reached("cancel"));
-            gate.release();
+            yield* fake.reached("cancel");
+            yield* gate.release;
             yield* Fiber.join(interruption);
             yield* sql`SELECT 1`;
           })
@@ -414,10 +411,10 @@ describe("cancellation on interruption", () => {
           const sql = yield* client;
           const { interruption } = yield* interruptSlow(sql, gate);
 
-          yield* Effect.promise(() => until(() => warnings(logs).length === 1));
+          yield* until(() => warnings(logs).length === 1);
           yield* TestClock.adjust("5 seconds");
           yield* Fiber.join(interruption);
-          gate.release();
+          yield* gate.release;
         })
       );
 
@@ -449,7 +446,7 @@ describe("cancellation on interruption", () => {
               connection.execute("SELECT slow", [], noTransform)
             );
 
-            yield* Effect.promise(() => gate.entered);
+            yield* gate.entered;
 
             const interruption = yield* Effect.forkChild(
               Fiber.interrupt(fiber)
@@ -467,13 +464,11 @@ describe("cancellation on interruption", () => {
 
             expect(failed.reason.operation).toBe(SnowflakeOperation.Closed);
             expect(fake.events).toHaveLength(touched);
-            gate.release();
+            yield* gate.release;
           })
         );
 
-        yield* Effect.promise(() =>
-          until(() => fake.connections[0]?.closes === 1)
-        );
+        yield* until(() => fake.connections[0]?.closes === 1);
       })
   );
 
@@ -494,10 +489,10 @@ describe("cancellation on interruption", () => {
             sql.withTransaction(sql`SELECT slow`)
           );
 
-          yield* Effect.promise(() => gate.entered);
+          yield* gate.entered;
           const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber));
-          yield* Effect.promise(() => fake.reached(`query:${cancelOf(1001)}`));
-          gate.release();
+          yield* fake.reached(`query:${cancelOf(1001)}`);
+          yield* gate.release;
           yield* Fiber.join(interruption);
 
           const exit = yield* Fiber.await(fiber);
@@ -540,7 +535,7 @@ describe("cancellation on interruption", () => {
               sql.withTransaction(sql`SELECT slow`)
             );
 
-            yield* Effect.promise(() => gate.entered);
+            yield* gate.entered;
 
             const interruption = yield* Effect.forkChild(
               Fiber.interrupt(fiber)
@@ -565,10 +560,8 @@ describe("cancellation on interruption", () => {
         expect(fake.events).not.toContain("1:autocommit:true");
         expect(fake.connections[2]?.sql.at(-1)).toBe("SELECT 1");
 
-        gate.release();
-        yield* Effect.promise(() =>
-          until(() => fake.connections[0]?.closes === 1)
-        );
+        yield* gate.release;
+        yield* until(() => fake.connections[0]?.closes === 1);
         expect(warnings(logs)).toEqual([]);
       })
   );
@@ -590,7 +583,7 @@ describe("cancellation on interruption", () => {
             Stream.runDrain(sql`SELECT n`.stream)
           );
 
-          yield* Effect.promise(() => gate.entered);
+          yield* gate.entered;
           const interruption = yield* Effect.forkChild(Fiber.interrupt(fiber));
           yield* cancelDone(fake);
           yield* TestClock.adjust("5 seconds");
@@ -601,10 +594,8 @@ describe("cancellation on interruption", () => {
         })
       );
 
-      gate.release();
-      yield* Effect.promise(() =>
-        until(() => fake.connections[0]?.closes === 1)
-      );
+      yield* gate.release;
+      yield* until(() => fake.connections[0]?.closes === 1);
 
       // The reader and statement wait for the read, then the connection closes.
       const releases = fake.events.filter(
@@ -646,35 +637,180 @@ describe("cancellation on interruption", () => {
 });
 
 /** Lets the event loop turn a few times, so anything runnable has run. */
-const settle = Effect.promise(async () => {
-  let turns = 0;
+const settle = Effect.repeat(eventLoopTurn, { times: 49 });
 
-  await until(() => {
-    turns += 1;
+const yieldWhen = (paused: Scheduler["shouldYield"]) =>
+  new (class extends MixedScheduler {
+    override shouldYield(fiber: Fiber.Fiber<unknown, unknown>) {
+      return paused(fiber) || super.shouldYield(fiber);
+    }
+  })();
 
-    return turns > 50;
-  });
-});
+// Stop once at an observable checkout step, leaving other fibers free to run.
+const pauseCheckout = (when: () => boolean) => {
+  const paused = Latch.makeUnsafe();
+  let parked: Fiber.Fiber<unknown, unknown> | undefined;
+  const automatic = new MixedScheduler();
 
-/** `true` once a call with `key` started; checked without waiting. */
-const startedFlag = (fake: Fake, key: string) => {
-  const flag = { started: false };
+  const scheduler = new MixedScheduler("async", (task) =>
+    parked === undefined ? automatic.setImmediate(task) : constVoid
+  );
 
-  void fake.reached(key).then(() => {
-    flag.started = true;
-  });
+  scheduler.shouldYield = (fiber) => {
+    if (paused.isOpen() || !when()) {
+      return false;
+    }
 
-  return flag;
+    parked = fiber;
+    paused.openUnsafe();
+
+    return true;
+  };
+
+  return {
+    entered: paused.await,
+    resume() {
+      paused.openUnsafe();
+      const suspended = parked;
+      parked = undefined;
+      suspended?.currentDispatcher.flush();
+    },
+    scheduler,
+  };
 };
 
 describe("cancel requests and connection reuse", () => {
+  it.effect(
+    "closing a reservation before validation dispatch starts no validation query",
+    () => {
+      const fake = fakeDriver();
+
+      return run(
+        fake,
+        captureLogs(),
+        Effect.gen(function* stopBeforeValidation() {
+          const sql = yield* client;
+
+          const pooled = yield* Effect.scoped(
+            sql.reserve.pipe(Effect.flatMap(PooledConnection.internalsOf))
+          );
+
+          yield* pooled.quarantine;
+          const owner = yield* Scope.make();
+          const validating = pauseCheckout(() => pooled.permitUsers > 0);
+
+          const first = yield* Scope.provide(sql.reserve, owner).pipe(
+            Effect.provideService(Scheduler, validating.scheduler),
+            Effect.forkChild
+          );
+
+          yield* validating.entered;
+
+          const closing = yield* Effect.forkChild(
+            Scope.close(owner, Exit.void)
+          );
+
+          yield* settle;
+          validating.resume();
+          yield* Fiber.join(closing);
+          expect((yield* Effect.flip(Fiber.join(first))).reason.operation).toBe(
+            SnowflakeOperation.Closed
+          );
+          expect(fake.started("query:SELECT CURRENT_TRANSACTION()")).toBe(
+            false
+          );
+          expect(fake.started("cancel")).toBe(false);
+          expect(
+            (yield* sql.reserve.pipe(
+              Effect.flatMap(PooledConnection.internalsOf)
+            )).sessionId
+          ).toBe("1001");
+        })
+      );
+    }
+  );
+
+  it.effect.each(["acknowledged", "rejected"])(
+    "keeps an unfinished checkout's cancel ahead of the next reservation (%s)",
+    (outcome) =>
+      Effect.gen(function* checkoutHandoff() {
+        const fake = fakeDriver({ seamCancel: "statement" });
+        yield* run(
+          fake,
+          captureLogs(),
+          Effect.gen(function* body() {
+            const sql = yield* client;
+
+            const pooled = yield* Effect.scoped(
+              sql.reserve.pipe(Effect.flatMap(PooledConnection.internalsOf))
+            );
+
+            yield* pooled.quarantine;
+            const owner = yield* Scope.make();
+            const oldQuery = fake.hold("query:SELECT CURRENT_TRANSACTION()");
+            const cancel = fake.hold("cancel");
+
+            const first = yield* Effect.forkChild(
+              Scope.provide(sql.reserve, owner)
+            );
+
+            yield* oldQuery.entered;
+
+            const closing = yield* Effect.forkChild(
+              Scope.close(owner, Exit.void)
+            );
+
+            yield* cancel.entered;
+
+            const next = yield* sql.reserve.pipe(
+              Effect.flatMap(PooledConnection.internalsOf),
+              Effect.tap((c) =>
+                Effect.sync(() => fake.events.push(`borrow:${c.sessionId}`))
+              ),
+              Effect.scoped,
+              Effect.forkChild
+            );
+
+            yield* oldQuery.release;
+            yield* Fiber.join(closing);
+            const failure = yield* Effect.flip(Fiber.join(first));
+            yield* settle;
+
+            const beforeAck = fake.events.filter((event) =>
+              event.startsWith("borrow:")
+            );
+
+            if (outcome === "rejected") {
+              fake.fail("cancel", adbcError());
+            }
+
+            yield* cancel.release;
+            yield* Fiber.join(next);
+            expect(failure.reason.operation).toBe(SnowflakeOperation.Closed);
+            expect(beforeAck).toEqual([]);
+
+            const trace = fake.events.filter(
+              (event) =>
+                event.startsWith("borrow:") ||
+                ["cancel", "1:cancel", "1:connection.close"].includes(event)
+            );
+
+            expect(trace).toEqual(
+              outcome === "acknowledged"
+                ? ["cancel", "1:cancel", "borrow:1001"]
+                : ["cancel", "1:connection.close", "borrow:1002"]
+            );
+          })
+        );
+      })
+  );
+
   it.effect(
     "sends no cancel once the call settled, even when the control login completes later",
     () =>
       Effect.gen(function* lateCancel() {
         const fake = fakeDriver();
         const logs = captureLogs();
-        const holds: (() => void)[] = [];
 
         yield* run(
           fake,
@@ -685,42 +821,32 @@ describe("cancel requests and connection reuse", () => {
             yield* sql`SELECT warm`;
 
             const login = fake.hold("connect");
-            holds.push(login.release);
+            yield* Effect.addFinalizer(() => login.release);
             const slow = fake.hold("query:SELECT slow");
             const { interruption } = yield* interruptSlow(sql, slow);
 
             // The cancel request is logging in to the control connection.
-            yield* Effect.promise(() => fake.reached("connect"));
+            yield* fake.reached("connect");
             // The interrupted statement returns on its own, in time.
-            slow.release();
+            yield* slow.release;
             yield* Fiber.join(interruption);
 
             // The request stopped waiting for the login when the call
             // settled: the next statement may run on session 1001 at once.
             const victimGate = fake.hold("query:SELECT victim");
-            holds.push(victimGate.release);
+            yield* Effect.addFinalizer(() => victimGate.release);
             const victim = yield* Effect.forkChild(sql`SELECT victim`);
-            yield* Effect.promise(() => victimGate.entered);
+            yield* victimGate.entered;
 
             // The login completes while that statement runs: still no cancel.
-            login.release();
-            yield* Effect.promise(() =>
-              until(() => fake.connections.length === 2)
-            );
+            yield* login.release;
+            yield* until(() => fake.connections.length === 2);
             yield* settle;
             expect(cancelsOf(fake.connections)).toEqual([]);
 
-            victimGate.release();
+            yield* victimGate.release;
             expect(yield* Fiber.join(victim)).toEqual([{ n: 1 }]);
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                for (const releaseHold of holds) {
-                  releaseHold();
-                }
-              })
-            )
-          )
+          }).pipe(Effect.scoped)
         );
 
         // The call had settled, so the request sent nothing.
@@ -750,18 +876,17 @@ describe("cancel requests and connection reuse", () => {
             const { interruption } = yield* interruptSlow(sql, slow);
 
             // The cancel statement is running on the server.
-            yield* Effect.promise(() => cancelGate.entered);
-            slow.release();
+            yield* cancelGate.entered;
+            yield* slow.release;
             yield* Fiber.join(interruption);
 
-            const victimStarted = startedFlag(fake, "query:SELECT victim");
             const victim = yield* Effect.forkChild(sql`SELECT victim`);
             yield* settle;
-            expect(victimStarted.started).toBe(false);
+            expect(fake.started("query:SELECT victim")).toBe(false);
 
-            cancelGate.release();
+            yield* cancelGate.release;
             expect(yield* Fiber.join(victim)).toEqual([{ n: 1 }]);
-          }).pipe(Effect.ensuring(Effect.sync(cancelGate.release)))
+          }).pipe(Effect.ensuring(cancelGate.release))
         );
 
         expect(cancelsOf(fake.connections)).toEqual([
@@ -789,8 +914,8 @@ describe("cancel requests and connection reuse", () => {
             const sql = yield* client;
             const { interruption } = yield* interruptSlow(sql, slow);
 
-            yield* Effect.promise(() => cancelGate.entered);
-            slow.release();
+            yield* cancelGate.entered;
+            yield* slow.release;
             yield* Fiber.join(interruption);
 
             const victim = yield* Effect.forkChild(sql`SELECT victim`);
@@ -804,10 +929,8 @@ describe("cancel requests and connection reuse", () => {
         // The cancel may still land on session 1001, so it was never reused.
         expect(fake.connections[0]?.sql).not.toContain("SELECT victim");
         expect(fake.connections[2]?.sql.at(-1)).toBe("SELECT victim");
-        cancelGate.release();
-        yield* Effect.promise(() =>
-          until(() => fake.connections.every((each) => each.closes === 1))
-        );
+        yield* cancelGate.release;
+        yield* until(() => fake.connections.every((each) => each.closes === 1));
       })
   );
 
@@ -830,26 +953,22 @@ describe("cancel requests and connection reuse", () => {
             const login = fake.hold("connect");
             const first = fake.hold("query:SELECT slow");
             const one = yield* interruptSlow(sql, first);
-            yield* Effect.promise(() => fake.reached("connect"));
-            first.release();
+            yield* fake.reached("connect");
+            yield* first.release;
             yield* Fiber.join(one.interruption);
             yield* settle;
             yield* TestClock.adjust("5 seconds");
             yield* settle;
-            login.release();
-            yield* Effect.promise(() =>
-              until(() => fake.connections.length === 2)
-            );
+            yield* login.release;
+            yield* until(() => fake.connections.length === 2);
             yield* settle;
 
             // Round 2: the control connection from round 1 sends the cancel.
             fake.fail("query:SELECT slow", cancelled());
             const gate = fake.hold("query:SELECT slow");
             const two = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() =>
-              until(() => cancelsOf(fake.connections).length === 1)
-            );
-            gate.release();
+            yield* until(() => cancelsOf(fake.connections).length === 1);
+            yield* gate.release;
             yield* Fiber.join(two.interruption);
           })
         );
@@ -880,7 +999,7 @@ describe("cancel requests and connection reuse", () => {
             yield* sql`SELECT warm`;
 
             const fiber = yield* Effect.forkChild(sql`SELECT slow`);
-            yield* Effect.promise(() => slow.entered);
+            yield* slow.entered;
 
             // The next `setSqlQuery` is the control connection's.
             const prepare = fake.hold("sql");
@@ -889,13 +1008,13 @@ describe("cancel requests and connection reuse", () => {
               Fiber.interrupt(fiber)
             );
 
-            yield* Effect.promise(() => prepare.entered);
+            yield* prepare.entered;
 
-            slow.release();
+            yield* slow.release;
             yield* Fiber.join(interruption);
-            prepare.release();
-            yield* Effect.promise(() =>
-              until(() => (fake.connections[1]?.statementCloses ?? 0) === 1)
+            yield* prepare.release;
+            yield* until(
+              () => (fake.connections[1]?.statementCloses ?? 0) === 1
             );
             yield* sql`SELECT next`;
           })
@@ -907,6 +1026,91 @@ describe("cancel requests and connection reuse", () => {
         expect(fake.connections[0]?.sql.at(-1)).toBe("SELECT next");
         expect(warnings(logs)).toEqual([]);
       })
+  );
+
+  it.effect(
+    "keeps the shared control login when its first waiter is interrupted",
+    () =>
+      Effect.gen(function* interruptLoginWaiter() {
+        const fake = fakeDriver();
+        const logs = captureLogs();
+        const login = fake.hold("connect");
+
+        yield* Effect.scoped(
+          Effect.gen(function* useControl() {
+            const canceller = yield* Canceller.make(
+              fake.database,
+              Duration.seconds(5),
+              {}
+            );
+
+            const first = yield* Effect.forkChild(canceller.warmUp);
+            yield* login.entered;
+
+            const survivor = yield* Effect.forkChild(canceller.warmUp, {
+              startImmediately: true,
+            });
+
+            yield* Fiber.interrupt(first);
+            const interrupted = yield* Fiber.await(first);
+            const whileHeld = survivor.pollUnsafe();
+            yield* login.release;
+            yield* Fiber.join(survivor);
+
+            expect(
+              Exit.isFailure(interrupted) &&
+                Cause.hasInterruptsOnly(interrupted.cause)
+            ).toBe(true);
+            expect(whileHeld).toBeUndefined();
+
+            const done = yield* canceller.request({
+              cancel: undefined,
+              sessionId: "1001",
+              settled: yield* Deferred.make<undefined>(),
+            });
+
+            assert(done !== undefined);
+            expect(yield* done).toBe(true);
+            expect(cancelsOf(fake.connections)).toEqual([
+              { connection: 1, sql: cancelOf(1001) },
+            ]);
+            expect(fake.connections[0]?.closes).toBe(0);
+          })
+        ).pipe(Effect.provide(logs.layer));
+
+        expect(warnings(logs)).toEqual([]);
+        expect(fake.events.filter((event) => event === "connect")).toHaveLength(
+          1
+        );
+        expect(fake.connections.map(({ closes }) => closes)).toEqual([1]);
+      })
+  );
+
+  it.effect("admits concurrent cold warm-ups to a single control login", () =>
+    Effect.gen(function* concurrentWarmUps() {
+      const fake = fakeDriver();
+      const logs = captureLogs();
+
+      yield* Effect.scoped(
+        Effect.gen(function* warmTogether() {
+          const canceller = yield* Canceller.make(
+            fake.database,
+            Duration.seconds(5),
+            {}
+          );
+
+          yield* Effect.all([canceller.warmUp, canceller.warmUp], {
+            concurrency: 2,
+          });
+        })
+      ).pipe(
+        Effect.provideService(MaxOpsBeforeYield, 3),
+        Effect.provide(logs.layer)
+      );
+
+      expect(warnings(logs)).toEqual([]);
+      expect(fake.events).toEqual(["connect", "1:connection.close"]);
+    })
   );
 
   it.effect("shares one slow control login between concurrent cancels", () =>
@@ -922,9 +1126,7 @@ describe("cancel requests and connection reuse", () => {
         Effect.gen(function* body() {
           const sql = yield* client;
           // Two pooled connections (sessions 1001 and 1002), both idle.
-          yield* Effect.promise(() =>
-            until(() => fake.connections.length === 2)
-          );
+          yield* until(() => fake.connections.length === 2);
           yield* settle;
 
           const login = fake.hold("connect");
@@ -936,7 +1138,7 @@ describe("cancel requests and connection reuse", () => {
           const querying = (id: number) =>
             fake.events.filter((event) => event === `${id}:query`).length === 2;
 
-          yield* Effect.promise(() => until(() => querying(1) && querying(2)));
+          yield* until(() => querying(1) && querying(2));
 
           const interruptions = yield* Effect.forkChild(
             Effect.all([Fiber.interrupt(first), Fiber.interrupt(second)], {
@@ -944,13 +1146,11 @@ describe("cancel requests and connection reuse", () => {
             })
           );
 
-          yield* Effect.promise(() => fake.reached("connect"));
+          yield* fake.reached("connect");
           yield* settle;
-          login.release();
-          yield* Effect.promise(() =>
-            until(() => cancelsOf(fake.connections).length === 2)
-          );
-          slow.release();
+          yield* login.release;
+          yield* until(() => cancelsOf(fake.connections).length === 2);
+          yield* slow.release;
           yield* Fiber.join(interruptions);
         }),
         { maxConnections: 2, minConnections: 2 }
@@ -984,16 +1184,12 @@ describe("cancel requests and connection reuse", () => {
           Effect.gen(function* body() {
             const sql = yield* client;
             // Opened in the background, before any statement or cancel.
-            yield* Effect.promise(() =>
-              until(() => fake.connections.length === 1)
-            );
+            yield* until(() => fake.connections.length === 1);
             expect(fake.connections[0]?.sql).toEqual([]);
 
             const { interruption } = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() =>
-              fake.reached(`query:${cancelOf(1002)}`)
-            );
-            gate.release();
+            yield* fake.reached(`query:${cancelOf(1002)}`);
+            yield* gate.release;
             yield* Fiber.join(interruption);
           }),
           { warmUpControlConnection: true }
@@ -1023,15 +1219,11 @@ describe("cancel requests and connection reuse", () => {
           logs,
           Effect.gen(function* body() {
             const sql = yield* client;
-            yield* Effect.promise(() =>
-              until(() => warnings(logs).length === 1)
-            );
+            yield* until(() => warnings(logs).length === 1);
 
             const { interruption } = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() =>
-              until(() => cancelsOf(fake.connections).length === 1)
-            );
-            gate.release();
+            yield* until(() => cancelsOf(fake.connections).length === 1);
+            yield* gate.release;
             yield* Fiber.join(interruption);
           }),
           { warmUpControlConnection: true }
@@ -1062,20 +1254,161 @@ describe("cancel requests and connection reuse", () => {
         const logs = captureLogs();
         const login = fake.hold("connect");
 
-        yield* run(
-          fake,
-          logs,
-          Effect.promise(() => fake.reached("connect")),
-          { warmUpControlConnection: true }
-        );
+        yield* run(fake, logs, fake.reached("connect"), {
+          warmUpControlConnection: true,
+        });
 
         // Shutdown did not wait for the login; the late connection is closed.
-        expect(fake.databaseCloses).toBe(1);
-        login.release();
-        yield* Effect.promise(() =>
-          until(() => fake.connections[0]?.closes === 1)
-        );
+        expect(fake.databaseCloses).toBe(0);
+        yield* login.release;
+        yield* until(() => fake.databaseCloses === 1);
+        expect(fake.events.slice(-2)).toEqual([
+          "1:connection.close",
+          "database.close",
+        ]);
+        expect(fake.connections[0]?.closes).toBe(1);
         expect(fake.connections[0]?.sql).toEqual([]);
+      })
+  );
+
+  it.effect.each(["succeeds", "rejects"])(
+    "closes a control login interrupted at native delivery when database close %s",
+    (outcome) =>
+      Effect.gen(function* closeOnDelivery() {
+        const fake = fakeDriver();
+        const login = fake.hold("connect");
+        const close = fake.hold("database.close");
+        const rejection = new Error("database close failed");
+
+        if (outcome === "rejects") {
+          fake.fail("database.close", rejection);
+        }
+
+        const scope = yield* Scope.make();
+        const delivering = yield* Deferred.make<undefined>();
+        let opener: Fiber.Fiber<unknown, unknown> | undefined;
+
+        const scheduler = yieldWhen(
+          (fiber) =>
+            fiber === opener &&
+            fake.connections.length === 1 &&
+            Deferred.doneUnsafe(delivering, Effect.undefined)
+        );
+
+        const database = {
+          ...fake.database,
+          connect: () => {
+            opener = Fiber.getCurrent();
+
+            return fake.database.connect();
+          },
+        };
+
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.tryPromise(() => database.close()).pipe(
+            Effect.mapError((failure) => failure.cause),
+            Effect.orDie
+          )
+        );
+
+        const canceller = yield* Scope.provide(
+          Canceller.make(database, Duration.seconds(5), {}),
+          scope
+        );
+
+        const warming = yield* canceller.warmUp.pipe(
+          Effect.provideService(Scheduler, scheduler),
+          Effect.forkChild
+        );
+
+        yield* login.entered;
+
+        const closing = yield* Effect.forkChild(
+          Effect.andThen(
+            Deferred.await(delivering),
+            Effect.andThen(
+              Fiber.interrupt(warming),
+              Scope.close(scope, Exit.void)
+            )
+          ),
+          { startImmediately: true }
+        );
+
+        yield* login.release;
+        yield* close.entered;
+        expect(closing.pollUnsafe()).toBeUndefined();
+        expect(fake.events.slice(-2)).toEqual([
+          "1:connection.close",
+          "database.close",
+        ]);
+        expect(fake.connections[0]?.closes).toBe(1);
+
+        yield* close.release;
+        const exit = yield* Fiber.await(closing);
+
+        if (outcome === "rejects") {
+          assert(Exit.isFailure(exit));
+          expect(exit.cause.reasons).toHaveLength(1);
+          expect(exit.cause.reasons.find(Cause.isDieReason)?.defect).toBe(
+            rejection
+          );
+        } else {
+          expect(Exit.isSuccess(exit)).toBe(true);
+          expect(fake.databaseCloses).toBe(1);
+        }
+      })
+  );
+
+  it.effect(
+    "retries cancellation after interruption during login registration",
+    () =>
+      Effect.gen(function* interruptedRegistration() {
+        const fake = fakeDriver();
+
+        const canceller = yield* Canceller.make(
+          fake.database,
+          Duration.seconds(5),
+          {}
+        );
+
+        const target = new Set<number>();
+
+        const scheduler = yieldWhen((fiber) => {
+          // At this operation the unmasked opener had published `opening`
+          // but had not started the login.
+          if (fiber.currentOpCount !== 7 || !target.delete(fiber.id)) {
+            return false;
+          }
+
+          fiber.interruptUnsafe();
+
+          return true;
+        });
+
+        const warming = yield* canceller.warmUp.pipe(
+          Effect.provideService(Scheduler, scheduler),
+          Effect.forkChild
+        );
+
+        target.add(warming.id);
+        expect(Exit.hasInterrupts(yield* Fiber.await(warming))).toBe(true);
+
+        // A second caller can still finish opening and issue the cancel.
+        yield* Effect.forkChild(canceller.warmUp);
+        yield* until(() => fake.started("connect"), 50);
+
+        const done = yield* canceller.request({
+          cancel: undefined,
+          sessionId: "1001",
+          settled: Deferred.makeUnsafe(),
+        });
+
+        assert(done !== undefined);
+        expect(yield* done).toBe(true);
+        expect(cancelsOf(fake.connections)).toEqual([
+          { connection: 1, sql: cancelOf(1001) },
+        ]);
       })
   );
 
@@ -1093,14 +1426,12 @@ describe("cancel requests and connection reuse", () => {
           Effect.gen(function* body() {
             const sql = yield* client;
             const { interruption } = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() =>
-              fake.reached(`query:${cancelOf(1001)}`)
-            );
+            yield* fake.reached(`query:${cancelOf(1001)}`);
             // Far past the default 5 seconds, short of connectionTTL.
             yield* TestClock.adjust("30 minutes");
             expect(interruption.pollUnsafe()).toBeUndefined();
 
-            gate.release();
+            yield* gate.release;
             yield* Fiber.join(interruption);
             // Settled: revalidated and reused, not retired.
             expect(yield* sql`SELECT 1`).toEqual([{ n: 1 }]);
@@ -1141,6 +1472,146 @@ const openClient = (
 
 describe("bounded shutdown", () => {
   it.effect(
+    "drains both admitted cancels and refuses new requests during shutdown",
+    () =>
+      Effect.gen(function* drainRequests() {
+        const fake = fakeDriver({ seamCancel: "statement" });
+        const scope = yield* Scope.fork(yield* Effect.scope, "parallel");
+
+        const canceller = yield* Scope.provide(
+          Canceller.make(fake.database, Duration.seconds(5), {}),
+          scope
+        );
+
+        const holdCancel = Effect.fnUntraced(function* holdCancel(sql: string) {
+          const connection = yield* PooledConnection.make(
+            fake.database,
+            {
+              exposeRawCause: false,
+              statementTimeoutSeconds: undefined,
+              typeMapping: undefined,
+            },
+            canceller
+          );
+
+          const slow = fake.hold(`query:${sql}`);
+          const cancel = fake.hold("cancel");
+          const running = yield* Effect.forkChild(connection.arrow.query(sql));
+          yield* slow.entered;
+          const interrupt = yield* Effect.forkChild(Fiber.interrupt(running));
+          yield* cancel.entered;
+          yield* slow.release;
+          yield* Fiber.join(interrupt);
+          const result = connection.state.cancelPending;
+          assert(result !== undefined);
+
+          return { release: cancel.release, result };
+        });
+
+        const first = yield* holdCancel("SELECT first");
+        const second = yield* holdCancel("SELECT second");
+
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void), {
+          startImmediately: true,
+        });
+
+        const refused = yield* canceller.request({
+          cancel: undefined,
+          sessionId: "1003",
+          settled: yield* Deferred.make<undefined>(),
+        });
+
+        const beforeRelease = closing.pollUnsafe();
+
+        yield* first.release;
+        const completed = yield* first.result;
+        yield* eventLoopTurn;
+        const afterFirst = closing.pollUnsafe();
+        fake.fail("cancel", adbcError({ code: "IO" }));
+        yield* second.release;
+        yield* Fiber.join(closing);
+
+        expect(refused).toBeUndefined();
+        expect(beforeRelease).toBeUndefined();
+        expect(afterFirst).toBeUndefined();
+        expect(completed).toBe(true);
+        expect(yield* second.result).toBe(false);
+        expect(yield* first.result).toBe(true);
+        expect(fake.events.filter((event) => event === "cancel")).toHaveLength(
+          2
+        );
+      }).pipe(Effect.provide(captureLogs().layer))
+  );
+
+  it.effect(
+    "classifies an interrupted or defective cancel by whether it was sent",
+    () =>
+      Effect.gen(function* abnormalCancel() {
+        const canceller = yield* Canceller.make(
+          undefined,
+          Duration.seconds(5),
+          {}
+        );
+
+        const settled = yield* Deferred.make<undefined>();
+
+        for (const sent of [false, true]) {
+          const result = yield* canceller.request({
+            cancel: (onSend) =>
+              sent
+                ? Effect.andThen(
+                    Effect.sync(onSend),
+                    Effect.die("cancel defect")
+                  )
+                : Effect.interrupt,
+            sessionId: undefined,
+            settled,
+          });
+
+          assert(result !== undefined);
+          expect(yield* result).toBe(!sent);
+        }
+      })
+  );
+
+  it.effect("a standalone connection scope owns its pending seam cancel", () =>
+    Effect.gen(function* standaloneCanceller() {
+      const fake = fakeDriver({ seamCancel: "statement" });
+      const scope = yield* Scope.make();
+
+      const connection = yield* PooledConnection.make(fake.database, {
+        exposeRawCause: false,
+        statementTimeoutSeconds: undefined,
+        typeMapping: undefined,
+      }).pipe(Scope.provide(scope));
+
+      const slow = fake.hold("query:SELECT slow");
+      const cancel = fake.hold("cancel");
+
+      const running = yield* Effect.forkChild(
+        connection.execute("SELECT slow", [], noTransform)
+      );
+
+      yield* slow.entered;
+
+      const interruption = yield* Effect.forkChild(Fiber.interrupt(running));
+      yield* cancel.entered;
+      yield* slow.release;
+      yield* Fiber.join(interruption);
+
+      const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+      yield* until(() => connection.state.closed, 50);
+      yield* eventLoopTurn;
+      const whileCancelling = closing.pollUnsafe();
+      yield* cancel.release;
+      yield* Fiber.join(closing);
+
+      expect(whileCancelling).toBeUndefined();
+      expect(fake.events).toContain("1:cancel");
+    })
+  );
+
+  it.effect(
     "closes within cancelTimeout with a statement that never settles",
     () =>
       Effect.gen(function* blocked() {
@@ -1150,7 +1621,7 @@ describe("bounded shutdown", () => {
         const { scope, sql } = yield* openClient(fake, logs);
 
         const running = yield* Effect.forkChild(sql`SELECT slow`);
-        yield* Effect.promise(() => gate.entered);
+        yield* gate.entered;
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
         const aborted = yield* Effect.flip(Fiber.join(running));
@@ -1163,18 +1634,20 @@ describe("bounded shutdown", () => {
         yield* TestClock.adjust("1 millis");
         yield* Fiber.join(closing);
 
-        // Control connection and database closed; the busy connection waits.
+        // The control connection closed; the database still owns the busy one.
         expect(fake.connections[1]?.closes).toBe(1);
-        expect(fake.databaseCloses).toBe(1);
+        expect(fake.databaseCloses).toBe(0);
         expect(fake.connections[0]?.closes).toBe(0);
 
         const after = yield* Effect.flip(sql`SELECT 1`);
         expect(after.reason.operation).toBe(SnowflakeOperation.Closed);
 
-        gate.release();
-        yield* Effect.promise(() =>
-          until(() => fake.connections[0]?.closes === 1)
-        );
+        yield* gate.release;
+        yield* until(() => fake.databaseCloses === 1);
+        expect(fake.events.slice(-2)).toEqual([
+          "1:connection.close",
+          "database.close",
+        ]);
         expect(warnings(logs)).toEqual([]);
       })
   );
@@ -1342,6 +1815,69 @@ const eventsOf = (fake: Fake, id: number, from = 0) =>
 
 describe("seam cancels, abandoned transactions and shutdown order", () => {
   it.effect(
+    "retains abandoned handles until a timed-out connection cancel rejects",
+    () =>
+      Effect.gen(function* lateSeamRejection() {
+        const fake = fakeDriver({ seamCancel: "connection" });
+        const scope = yield* Scope.fork(yield* Effect.scope);
+
+        const connection = yield* PooledConnection.make(fake.database, {
+          exposeRawCause: false,
+          statementTimeoutSeconds: undefined,
+          typeMapping: undefined,
+        }).pipe(Scope.provide(scope));
+
+        const slow = fake.hold("query:SELECT slow");
+        const cancel = fake.hold("cancel");
+        fake.fail("cancel", adbcError({ code: "IO" }));
+
+        const query = yield* Effect.forkChild(
+          connection.arrow.query("SELECT slow")
+        );
+
+        yield* slow.entered;
+        const call = connection.state.inFlight;
+        assert(call !== undefined);
+        const interrupting = yield* Effect.forkChild(Fiber.interrupt(query));
+        yield* cancel.entered;
+        const mark = fake.events.length;
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(interrupting);
+        expect(Exit.hasInterrupts(yield* Fiber.await(query))).toBe(true);
+        yield* Scope.close(scope, Exit.void);
+
+        yield* slow.release;
+        yield* Deferred.await(call.settled);
+        yield* eventLoopTurn;
+        const beforeRejection = eventsOf(fake, 1, mark);
+
+        const reader = fake.hold("reader.close");
+        const statement = fake.hold("statement.close");
+        yield* cancel.release;
+        yield* Effect.gen(function* orderedCloses() {
+          yield* Effect.raceFirst(reader.entered, statement.entered);
+          expect(eventsOf(fake, 1, mark)).toEqual(["1:reader.close"]);
+          yield* reader.release;
+          yield* statement.entered;
+          expect(eventsOf(fake, 1, mark)).toEqual([
+            "1:reader.close",
+            "1:statement.close",
+          ]);
+        }).pipe(
+          Effect.ensuring(Effect.andThen(reader.release, statement.release))
+        );
+        yield* until(() => fake.connections[0]?.closes === 1);
+        expect(fake.connections[0]?.maxActive).toBe(1);
+        expect(beforeRejection).toEqual([]);
+        expect(eventsOf(fake, 1, mark)).toEqual([
+          "1:reader.close",
+          "1:statement.close",
+          "1:connection.close",
+        ]);
+      }).pipe(Effect.provide(captureLogs().layer))
+  );
+
+  it.effect(
     "closes no statement, reader or connection while a seam cancel still uses them",
     () =>
       Effect.gen(function* seamOwnsHandles() {
@@ -1356,11 +1892,11 @@ describe("seam cancels, abandoned transactions and shutdown order", () => {
           Effect.gen(function* body() {
             const sql = yield* client;
             const { fiber, interruption } = yield* interruptSlow(sql, gate);
-            yield* Effect.promise(() => cancel.entered);
+            yield* cancel.entered;
             const mark = fake.events.length;
 
             // The statement settles in time; the caller returns at once.
-            gate.release();
+            yield* gate.release;
             yield* Fiber.join(interruption);
             expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
             expect(eventsOf(fake, 1, mark)).toEqual([]);
@@ -1374,17 +1910,15 @@ describe("seam cancels, abandoned transactions and shutdown order", () => {
             expect(fake.connections[0]?.closes).toBe(0);
           }).pipe(
             // Fail fast instead of waiting on the held cancel at shutdown.
-            Effect.onError(() => Effect.sync(() => cancel.release()))
+            Effect.onError(() => cancel.release)
           )
         );
 
         // Shutdown did not wait for it either.
         expect(fake.connections[0]?.closes).toBe(0);
         const settledAt = fake.events.length;
-        cancel.release();
-        yield* Effect.promise(() =>
-          until(() => fake.connections[0]?.closes === 1)
-        );
+        yield* cancel.release;
+        yield* until(() => fake.connections[0]?.closes === 1);
 
         const after = fake.events.slice(settledAt);
         expect(after.indexOf("1:cancel")).toBe(0);
@@ -1426,23 +1960,19 @@ describe("seam cancels, abandoned transactions and shutdown order", () => {
                 sql.withTransaction(sql`SELECT slow`)
               );
 
-              yield* Effect.promise(() => gate.entered);
+              yield* gate.entered;
 
               const interruption = yield* Effect.forkChild(
                 Fiber.interrupt(fiber)
               );
 
-              yield* Effect.promise(() => fake.reached("cancel"));
-              gate.release();
+              yield* fake.reached("cancel");
+              yield* gate.release;
 
               if (outcome === "rejects") {
-                yield* Effect.promise(() =>
-                  until(() => warnings(logs).length === 1)
-                );
+                yield* until(() => warnings(logs).length === 1);
               } else {
-                yield* Effect.promise(() =>
-                  until(() => fake.events.includes("1:next"))
-                );
+                yield* until(() => fake.events.includes("1:next"));
                 yield* TestClock.adjust("5 seconds");
               }
 
@@ -1458,7 +1988,7 @@ describe("seam cancels, abandoned transactions and shutdown order", () => {
             })
           );
 
-          cancel?.release();
+          yield* cancel?.release ?? Effect.void;
 
           expect(fake.events).not.toContain("1:rollback");
           expect(fake.connections[0]?.sql).not.toContain("SELECT after");
@@ -1499,18 +2029,16 @@ describe("seam cancels, abandoned transactions and shutdown order", () => {
           Effect.exit(sql`SELECT slow`)
         );
 
-        yield* Effect.promise(() => gate.entered);
+        yield* gate.entered;
 
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
         // Shutdown cancels the statement before anything else closes.
-        yield* Effect.promise(() =>
-          until(
-            () =>
-              cancelsOf(fake.connections).length > 0 || fake.databaseCloses > 0
-          )
+        yield* until(
+          () =>
+            cancelsOf(fake.connections).length > 0 || fake.databaseCloses > 0
         );
-        gate.release();
+        yield* gate.release;
         yield* Fiber.join(closing);
         yield* Fiber.join(statement);
 

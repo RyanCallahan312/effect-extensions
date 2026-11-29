@@ -17,27 +17,30 @@
  *   holds the advisory lock. Both are created with `CREATE TABLE IF NOT
  *   EXISTS`. Statements run through `sql.withoutTransforms()`, so the client's
  *   name transforms never apply.
- * - **No enclosing transaction.** Snowflake DDL commits implicitly, so each
- *   migration runs on its own and is recorded right after it succeeds. A
- *   failed migration leaves earlier ones recorded and is not recorded itself;
- *   any DDL it already ran is **not** rolled back.
- * - **Lock.** One lock row, claimed by a `MERGE` inside a transaction and read
- *   back on the same connection; it carries a random owner token and an
- *   expiry (`lockTtl`, default 5 minutes) that a background fiber extends while
- *   the run lasts and that is re-checked before every migration and after the
- *   last. A migration running when the lock is lost is not interrupted (its
- *   DDL has already committed in part): it finishes and is recorded, and the
- *   run then fails with `MigrationError` kind `Locked`. A run that
- *   finds the lock held fails with `MigrationError` kind `Locked` (upstream
- *   returns `[]` instead); retry it if another runner may be migrating. The
- *   lock is released when the run ends, however it ends; a crashed runner's
- *   lock expires. The lock relies on Snowflake serialising `MERGE`/`UPDATE`
+ * - **No enclosing transaction.** A run inside this client's `withTransaction`
+ *   fails with `MigrationError` kind `BadState` before sending any SQL.
+ *   Snowflake DDL commits implicitly, so each migration runs on its own and
+ *   is recorded right after it succeeds. A failed migration leaves earlier
+ *   ones recorded and is not recorded itself; any DDL it already ran is
+ *   **not** rolled back.
+ * - **Lock.** The lock table is created with its singleton row; an `UPDATE`
+ *   claims that row inside a transaction and reads it back on the same
+ *   connection. The row carries a random owner token and an
+ *   expiry (`lockTtl`, default 5 minutes) that a background fiber attempts
+ *   to extend and that is re-checked before every migration and after the
+ *   last. If renewal is delayed past expiry, another runner may start the
+ *   same migration. A migration running when the lock is lost is not
+ *   interrupted (its DDL may already have committed in part). If it succeeds,
+ *   it stays recorded and the run fails with `MigrationError` kind `Locked`.
+ *   A run that finds the lock held fails with `MigrationError` kind `Locked`
+ *   (upstream returns `[]` instead); retry it if another runner may be migrating.
+ *   The runner attempts to release the lock when the run ends; otherwise the
+ *   lock expires. The lock relies on Snowflake serialising `UPDATE`
  *   statements on a standard table until their transaction ends
  *   (https://docs.snowflake.com/en/sql-reference/transactions#label-txn-locking)
- *   and on a blocked `MERGE` then seeing the committed row; neither has been
- *   verified against a live account. The latest migration is read in the
- *   lock's transaction because another session may briefly miss committed
- *   rows under the default `READ_CONSISTENCY_MODE`
+ *   and on a blocked `UPDATE` then seeing the committed row. The latest
+ *   migration is read in the lock's transaction because another session may
+ *   briefly miss committed rows under the default `READ_CONSISTENCY_MODE`
  *   (https://docs.snowflake.com/en/sql-reference/transactions#label-read-consistency-across-sessions).
  * - **Not supported:** `schemaDirectory` (no schema dump; a warning is logged).
  *
@@ -46,10 +49,9 @@
  *
  * @since 0.4.0
  */
-import { randomUUID } from "node:crypto";
-
-import { Duration, Effect, Layer, Option, Predicate } from "effect";
+import { Duration, Effect, Layer, Option, Predicate, Schema } from "effect";
 import type { Scope } from "effect";
+import { SecureRandom } from "effect/crypto";
 import { MigrationError } from "effect/sql/Migrator";
 import type {
   Migration,
@@ -58,6 +60,9 @@ import type {
 } from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+
+import { SnowflakeOperation } from "./operations.ts";
+import { fromNativeFailure } from "./snowflake-error.ts";
 
 /**
  * @since 0.4.0
@@ -93,9 +98,11 @@ export interface SnowflakeMigratorOptions<
 > extends MigratorOptions<R> {
   /**
    * How long the lock stays valid without being extended (default 5 minutes;
-   * positive and finite, rounded up to whole seconds). It is extended every
-   * fifth of this while migrations run, so it only lapses when the runner
-   * stops; a crashed runner blocks others for at most this long.
+   * positive and finite, rounded up to whole seconds). The runner waits one
+   * fifth of this between background renewal attempts. A live runner can
+   * lose the lock if it cannot renew in time, for example if a migration
+   * holds the only connection. Set this above the longest expected migration;
+   * it does not guarantee exclusion after expiry.
    */
   readonly lockTtl?: Duration.Input;
 }
@@ -109,27 +116,38 @@ const defaultLockTtl = Duration.minutes(5);
 // within the 255-character limit.
 const unquotedPart = /^[A-Za-z_][A-Za-z0-9_$]{0,249}$/u;
 
-const integerText = /^-?[0-9]+$/u;
-
-// What `TO_VARCHAR` with the format in `readLatest` produces: an ECMAScript
-// date-time string with an explicit UTC offset, which `Date` parses exactly.
-const createdAtText =
-  /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}[+-][0-9]{2}:[0-9]{2}$/u;
-
 interface Tables {
   readonly lock: string;
   readonly migrations: string;
 }
 
-interface OwnerRow {
-  readonly OWNER: string | null;
-}
+const integerText = Schema.String.check(Schema.isPattern(/^-?[0-9]+$/u)).pipe(
+  Schema.decodeTo(Schema.FiniteFromString),
+  Schema.check(Schema.isInt())
+);
 
-interface MigrationRow {
-  readonly CREATED_AT: string;
-  readonly MIGRATION_ID: string;
-  readonly NAME: string;
-}
+const decodeMigration = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    createdAt: integerText.pipe(Schema.decodeTo(Schema.DateFromMillis)),
+    id: integerText,
+    name: Schema.String,
+  }).pipe(
+    Schema.encodeKeys({
+      createdAt: "CREATED_AT",
+      id: "MIGRATION_ID",
+      name: "NAME",
+    })
+  )
+);
+
+const decodeLock = Schema.decodeUnknownEffect(
+  Schema.Tuple([
+    Schema.Struct({
+      ID: Schema.Literal("1"),
+      OWNER: Schema.NullOr(Schema.String),
+    }),
+  ])
+);
 
 const badState = (message: string) =>
   new MigrationError({ kind: "BadState", message });
@@ -143,6 +161,14 @@ const lockLost = new MigrationError({
   kind: "Locked",
   message: "The migrations lock was lost to another migrator",
 });
+
+// When concurrent IF NOT EXISTS statements race, Snowflake can report
+// "already exists, statement succeeded" as an ADBC error instead of a row.
+const ignoreCreateRace = (error: SqlError) =>
+  fromNativeFailure(error.reason.cause, SnowflakeOperation.Query).vendorCode ===
+  90_015
+    ? Effect.void
+    : Effect.fail(error);
 
 /** Upper-cased table names, or `undefined` when `table` is not unquoted-style. */
 const resolveTables = (table: string): Tables | undefined => {
@@ -173,28 +199,21 @@ const resolveLockTtl = (input: Duration.Input | undefined) => {
   return Number.isSafeInteger(seconds) && seconds >= 1 ? seconds : undefined;
 };
 
-const toMigration = (row: MigrationRow) => {
-  const id = integerText.test(row.MIGRATION_ID)
-    ? Number(row.MIGRATION_ID)
-    : Number.NaN;
-
-  const createdAt = new Date(
-    createdAtText.test(row.CREATED_AT) ? row.CREATED_AT : Number.NaN
-  );
-
-  return Number.isSafeInteger(id) && !Number.isNaN(createdAt.getTime())
-    ? Effect.succeed<Migration>({ createdAt, id, name: row.NAME })
-    : Effect.fail(badState("The migrations table holds an unreadable row"));
-};
-
 /**
  * The highest recorded migration. Both values are read as text, so neither the
  * client's `typeMapping` nor the session time zone changes them.
  */
 const readLatest = (sql: SqlClient.SqlClient, table: string) =>
-  sql<MigrationRow>`SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR("CREATED_AT", 'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM') AS "CREATED_AT" FROM ${sql(table)} ORDER BY "MIGRATION_ID" DESC LIMIT 1`.pipe(
+  sql`SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR(DATE_PART(EPOCH_MILLISECOND, "CREATED_AT")) AS "CREATED_AT" FROM ${sql(table)} ORDER BY "MIGRATION_ID" DESC LIMIT 1`.pipe(
     Effect.flatMap(([row]) =>
-      row === undefined ? Effect.succeedNone : Effect.asSome(toMigration(row))
+      row === undefined
+        ? Effect.succeedNone
+        : decodeMigration(row).pipe(
+            Effect.asSome,
+            Effect.mapError(() =>
+              badState("The migrations table holds an unreadable row")
+            )
+          )
     )
   );
 
@@ -208,50 +227,51 @@ const makeStatements = (
   const migrations = sql(tables.migrations);
   const lock = sql(tables.lock);
 
-  const liveOwners = sql<OwnerRow>`SELECT "OWNER" FROM ${lock} WHERE "EXPIRES_AT" > CURRENT_TIMESTAMP()`;
-
-  // Held only when this runner's row is the one live row.
-  const isHeld = (rows: readonly OwnerRow[]) =>
-    rows.length === 1 && rows[0]?.OWNER === owner;
+  const lockRow =
+    sql`SELECT TO_VARCHAR("ID") AS "ID", IFF("EXPIRES_AT" > CURRENT_TIMESTAMP(), "OWNER", NULL) AS "OWNER" FROM ${lock}`.pipe(
+      Effect.flatMap((rows) =>
+        decodeLock(rows).pipe(
+          Effect.map(([row]) => row),
+          Effect.mapError(() =>
+            badState("The migrations lock table is inconsistent")
+          )
+        )
+      )
+    );
 
   const latest = readLatest(sql, tables.migrations);
 
-  // Claims the lock row when it is free or expired, or creates it. Snowflake
-  // serialises MERGE statements on a standard table, and the transaction
-  // holds the table lock until the read below has run on the same session.
-  const claim = sql`MERGE INTO ${lock} AS "TARGET" USING (SELECT 1 AS "ID") AS "SOURCE" ON "TARGET"."ID" = "SOURCE"."ID" WHEN MATCHED AND ("TARGET"."OWNER" IS NULL OR "TARGET"."EXPIRES_AT" <= CURRENT_TIMESTAMP()) THEN UPDATE SET "OWNER" = ${owner}, "ACQUIRED_AT" = CURRENT_TIMESTAMP(), "EXPIRES_AT" = DATEADD(SECOND, ${ttlSeconds}, CURRENT_TIMESTAMP()) WHEN NOT MATCHED THEN INSERT ("ID", "OWNER", "ACQUIRED_AT", "EXPIRES_AT") VALUES ("SOURCE"."ID", ${owner}, CURRENT_TIMESTAMP(), DATEADD(SECOND, ${ttlSeconds}, CURRENT_TIMESTAMP()))`;
+  // Claim only an existing row: concurrent MERGEs against an empty standard
+  // table can both insert because Snowflake does not enforce its primary keys.
+  const claim = sql`UPDATE ${lock} SET "OWNER" = ${owner}, "ACQUIRED_AT" = CURRENT_TIMESTAMP(), "EXPIRES_AT" = DATEADD(SECOND, ${ttlSeconds}, CURRENT_TIMESTAMP()) WHERE "ID" = 1 AND ("OWNER" IS NULL OR "EXPIRES_AT" <= CURRENT_TIMESTAMP())`;
 
   const acquire = Effect.gen(function* acquireLock() {
     yield* claim;
 
-    const owners = yield* liveOwners;
-
-    if (isHeld(owners)) {
+    if ((yield* lockRow).OWNER === owner) {
       // Read on the session that saw the previous holder's release.
       return yield* latest;
     }
 
-    return yield* owners.length === 1
-      ? Effect.fail(lockHeld)
-      : Effect.fail(badState("The migrations lock table is inconsistent"));
+    return yield* lockHeld;
   }).pipe(sql.withTransaction);
 
   // Extends the expiry only while this runner still holds the lock.
   const refresh = Effect.gen(function* refreshLock() {
-    yield* sql`UPDATE ${lock} SET "EXPIRES_AT" = DATEADD(SECOND, ${ttlSeconds}, CURRENT_TIMESTAMP()) WHERE "OWNER" = ${owner} AND "EXPIRES_AT" > CURRENT_TIMESTAMP()`;
+    yield* sql`UPDATE ${lock} SET "EXPIRES_AT" = DATEADD(SECOND, ${ttlSeconds}, CURRENT_TIMESTAMP()) WHERE "ID" = 1 AND "OWNER" = ${owner} AND "EXPIRES_AT" > CURRENT_TIMESTAMP()`;
 
-    return isHeld(yield* liveOwners);
+    return (yield* lockRow).OWNER === owner;
   }).pipe(sql.withTransaction);
 
   return {
     acquire,
-    createLockTable: sql`CREATE TABLE IF NOT EXISTS ${lock} ("ID" NUMBER(38,0) NOT NULL, "OWNER" VARCHAR, "ACQUIRED_AT" TIMESTAMP_LTZ, "EXPIRES_AT" TIMESTAMP_LTZ)`,
+    createLockTable: sql`CREATE TABLE IF NOT EXISTS ${lock} AS SELECT 1::NUMBER(38,0) AS "ID", NULL::VARCHAR AS "OWNER", NULL::TIMESTAMP_LTZ AS "ACQUIRED_AT", NULL::TIMESTAMP_LTZ AS "EXPIRES_AT"`,
     createMigrationsTable: sql`CREATE TABLE IF NOT EXISTS ${migrations} ("MIGRATION_ID" NUMBER(38,0) NOT NULL, "CREATED_AT" TIMESTAMP_LTZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), "NAME" VARCHAR NOT NULL, PRIMARY KEY ("MIGRATION_ID"))`,
     latest,
     record: (id: number, name: string) =>
       sql`INSERT INTO ${migrations} ("MIGRATION_ID", "NAME") VALUES (${id}, ${name})`,
     refresh,
-    release: sql`UPDATE ${lock} SET "OWNER" = NULL, "ACQUIRED_AT" = NULL, "EXPIRES_AT" = NULL WHERE "OWNER" = ${owner}`,
+    release: sql`UPDATE ${lock} SET "OWNER" = NULL, "ACQUIRED_AT" = NULL, "EXPIRES_AT" = NULL WHERE "ID" = 1 AND "OWNER" = ${owner}`,
   };
 };
 
@@ -332,15 +352,25 @@ const runner = <R>(
 
     const sql = yield* SqlClient.SqlClient;
 
+    if (Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+      return yield* badState(
+        "Snowflake migrations cannot run inside this client's withTransaction"
+      );
+    }
+
     const statements = makeStatements(
       sql.withoutTransforms(),
       tables,
-      randomUUID(),
+      yield* SecureRandom.SecureRandom.use((random) => random.uuidV4()).pipe(
+        Effect.provide(SecureRandom.layerWebCrypto)
+      ),
       ttlSeconds
     );
 
-    yield* statements.createMigrationsTable;
-    yield* statements.createLockTable;
+    yield* statements.createMigrationsTable.pipe(
+      Effect.catch(ignoreCreateRace)
+    );
+    yield* statements.createLockTable.pipe(Effect.catch(ignoreCreateRace));
 
     const current = yield* options.loader;
 
@@ -370,7 +400,7 @@ const runner = <R>(
     yield* Effect.forkScoped(
       Effect.sleep(Duration.seconds(ttlSeconds / 5)).pipe(
         Effect.andThen(statements.refresh),
-        Effect.flatMap((held) =>
+        Effect.tap((held) =>
           held
             ? Effect.void
             : Effect.logWarning("The Snowflake migrations lock was lost")
@@ -379,9 +409,9 @@ const runner = <R>(
           Effect.logWarning(
             "Could not extend the Snowflake migrations lock",
             error
-          )
+          ).pipe(Effect.as(true))
         ),
-        Effect.forever
+        Effect.repeat({ while: (held) => held })
       )
     );
 
@@ -465,9 +495,11 @@ const runner = <R>(
  * Apply pending migrations and return the ids and names applied, in order.
  *
  * Fails with `MigrationError` `Locked` when another runner holds the lock or
- * this run loses it (migrations it finished stay recorded), `Duplicates` for repeated ids, `ImportError` when a migration cannot be
- * loaded, `Failed` (cause: the migration's error) when one fails, and
- * `BadState` for an invalid `table`/`lockTtl` or unreadable bookkeeping rows.
+ * this run loses it (migrations it finished stay recorded), `Duplicates` for
+ * repeated ids, `ImportError` when a migration cannot be loaded, `Failed`
+ * (cause: the migration's error) when one fails, and
+ * `BadState` for an enclosing transaction on this client, an invalid
+ * `table`/`lockTtl`, or unreadable bookkeeping rows.
  * @since 0.4.0
  */
 export const run = <R = never>(

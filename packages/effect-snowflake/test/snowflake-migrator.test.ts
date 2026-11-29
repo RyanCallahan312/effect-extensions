@@ -2,11 +2,21 @@ import { inspect } from "node:util";
 
 import { it } from "@effect/vitest";
 import { Table, Utf8, vectorFromArray } from "apache-arrow";
-import { Deferred, Effect, Fiber, Layer, Option } from "effect";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Latch,
+  Layer,
+  Option,
+} from "effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as MigratorFileSystem from "effect/sql/MigratorFileSystem";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError } from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { describe, expect } from "vitest";
 
@@ -34,7 +44,7 @@ interface LockRow {
 interface Recorded {
   readonly createdAt: string;
   readonly id: number;
-  readonly name: string;
+  readonly name: string | null;
 }
 
 const M = '"EFFECT_SQL_MIGRATIONS"';
@@ -56,6 +66,7 @@ const simulate = (fake: Fake) => {
   const state = {
     extends: 0,
     lock,
+    lockCreated: false,
     migrations,
     now: 1_700_000_000,
     ran,
@@ -76,17 +87,22 @@ const simulate = (fake: Fake) => {
     });
   };
 
+  on(/^CREATE TABLE IF NOT EXISTS .* AS SELECT 1::NUMBER/u, () => {
+    if (!state.lockCreated && state.lock.length === 0) {
+      state.lock.push({ expiresAt: null, owner: null });
+    }
+
+    state.lockCreated = true;
+
+    return null;
+  });
   on(/^CREATE TABLE IF NOT EXISTS /u, () => null);
 
-  on(/^MERGE INTO /u, ([owner, ttl]) => {
+  on(/^UPDATE .* SET "OWNER" = \?/u, ([owner, ttl]) => {
     const claim = {
       expiresAt: state.now + Number(ttl),
       owner: String(owner),
     };
-
-    if (state.lock.length === 0) {
-      state.lock.push(claim);
-    }
 
     for (const row of state.lock) {
       if (row.owner === null || (row.expiresAt ?? 0) <= state.now) {
@@ -97,11 +113,19 @@ const simulate = (fake: Fake) => {
     return null;
   });
 
-  on(/^SELECT "OWNER" FROM /u, () =>
-    textTable(
-      "OWNER",
-      state.lock.filter(live).map((row) => row.owner)
-    )
+  on(
+    /^SELECT TO_VARCHAR\("ID"\) AS "ID", IFF\(/u,
+    () =>
+      new Table({
+        ID: vectorFromArray(
+          state.lock.map(() => "1"),
+          new Utf8()
+        ),
+        OWNER: vectorFromArray(
+          state.lock.map((row) => (live(row) ? row.owner : null)),
+          new Utf8()
+        ),
+      })
   );
 
   on(/^SELECT TO_VARCHAR\("MIGRATION_ID"\)/u, () => {
@@ -125,9 +149,7 @@ const simulate = (fake: Fake) => {
 
   on(/^INSERT INTO /u, ([id, name]) => {
     state.migrations.push({
-      createdAt: new Date(state.now * 1000)
-        .toISOString()
-        .replace("Z", "+00:00"),
+      createdAt: String(state.now * 1000),
       id: Number(id),
       name: String(name),
     });
@@ -208,17 +230,15 @@ const run = (
 
 const holder = (state: State) => state.lock[0]?.owner ?? null;
 
-const claimSql = `MERGE INTO ${L} AS "TARGET" USING (SELECT 1 AS "ID") AS "SOURCE" ON "TARGET"."ID" = "SOURCE"."ID" WHEN MATCHED AND ("TARGET"."OWNER" IS NULL OR "TARGET"."EXPIRES_AT" <= CURRENT_TIMESTAMP()) THEN UPDATE SET "OWNER" = ?, "ACQUIRED_AT" = CURRENT_TIMESTAMP(), "EXPIRES_AT" = DATEADD(SECOND, ?, CURRENT_TIMESTAMP()) WHEN NOT MATCHED THEN INSERT ("ID", "OWNER", "ACQUIRED_AT", "EXPIRES_AT") VALUES ("SOURCE"."ID", ?, CURRENT_TIMESTAMP(), DATEADD(SECOND, ?, CURRENT_TIMESTAMP()))`;
-
 const statementsFor = (migrations: string, lock: string) => ({
-  claim: claimSql.replaceAll(L, lock),
-  createLock: `CREATE TABLE IF NOT EXISTS ${lock} ("ID" NUMBER(38,0) NOT NULL, "OWNER" VARCHAR, "ACQUIRED_AT" TIMESTAMP_LTZ, "EXPIRES_AT" TIMESTAMP_LTZ)`,
+  claim: `UPDATE ${lock} SET "OWNER" = ?, "ACQUIRED_AT" = CURRENT_TIMESTAMP(), "EXPIRES_AT" = DATEADD(SECOND, ?, CURRENT_TIMESTAMP()) WHERE "ID" = 1 AND ("OWNER" IS NULL OR "EXPIRES_AT" <= CURRENT_TIMESTAMP())`,
+  createLock: `CREATE TABLE IF NOT EXISTS ${lock} AS SELECT 1::NUMBER(38,0) AS "ID", NULL::VARCHAR AS "OWNER", NULL::TIMESTAMP_LTZ AS "ACQUIRED_AT", NULL::TIMESTAMP_LTZ AS "EXPIRES_AT"`,
   createMigrations: `CREATE TABLE IF NOT EXISTS ${migrations} ("MIGRATION_ID" NUMBER(38,0) NOT NULL, "CREATED_AT" TIMESTAMP_LTZ NOT NULL DEFAULT CURRENT_TIMESTAMP(), "NAME" VARCHAR NOT NULL, PRIMARY KEY ("MIGRATION_ID"))`,
-  extend: `UPDATE ${lock} SET "EXPIRES_AT" = DATEADD(SECOND, ?, CURRENT_TIMESTAMP()) WHERE "OWNER" = ? AND "EXPIRES_AT" > CURRENT_TIMESTAMP()`,
+  extend: `UPDATE ${lock} SET "EXPIRES_AT" = DATEADD(SECOND, ?, CURRENT_TIMESTAMP()) WHERE "ID" = 1 AND "OWNER" = ? AND "EXPIRES_AT" > CURRENT_TIMESTAMP()`,
   insert: `INSERT INTO ${migrations} ("MIGRATION_ID", "NAME") VALUES (?, ?)`,
-  latest: `SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR("CREATED_AT", 'YYYY-MM-DD"T"HH24:MI:SS.FF3TZH:TZM') AS "CREATED_AT" FROM ${migrations} ORDER BY "MIGRATION_ID" DESC LIMIT 1`,
-  owners: `SELECT "OWNER" FROM ${lock} WHERE "EXPIRES_AT" > CURRENT_TIMESTAMP()`,
-  release: `UPDATE ${lock} SET "OWNER" = NULL, "ACQUIRED_AT" = NULL, "EXPIRES_AT" = NULL WHERE "OWNER" = ?`,
+  latest: `SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR(DATE_PART(EPOCH_MILLISECOND, "CREATED_AT")) AS "CREATED_AT" FROM ${migrations} ORDER BY "MIGRATION_ID" DESC LIMIT 1`,
+  owners: `SELECT TO_VARCHAR("ID") AS "ID", IFF("EXPIRES_AT" > CURRENT_TIMESTAMP(), "OWNER", NULL) AS "OWNER" FROM ${lock}`,
+  release: `UPDATE ${lock} SET "OWNER" = NULL, "ACQUIRED_AT" = NULL, "EXPIRES_AT" = NULL WHERE "ID" = 1 AND "OWNER" = ?`,
 });
 
 const sqlText = statementsFor(M, L);
@@ -310,7 +330,7 @@ describe("SnowflakeMigrator", () => {
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u
       );
 
-      // MERGE, extend, migration insert, final extend, release: in that order.
+      // Claim, extend, migration insert, final extend, release: in that order.
       expect(
         fake.bound.map((table) =>
           Array.from({ length: table.numCols }, (_, index) =>
@@ -318,7 +338,7 @@ describe("SnowflakeMigrator", () => {
           )
         )
       ).toStrictEqual([
-        [owner, 90n, owner, 90n],
+        [owner, 90n],
         [90n, owner],
         [1n, "a"],
         [90n, owner],
@@ -359,6 +379,36 @@ describe("SnowflakeMigrator", () => {
       })
   );
 
+  it.effect("rejects an enclosing transaction before sending any SQL", () =>
+    Effect.gen(function* enclosingTransaction() {
+      const { fake, provide, state } = setup();
+      const write = "INSERT INTO caller_table VALUES (1)";
+      fake.results.set(write, status());
+
+      const error = yield* Effect.gen(function* transact() {
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql.withTransaction(
+          Effect.gen(function* writeThenMigrate() {
+            yield* sql.unsafe(write);
+            expect(fake.connections[0]?.transaction).toBe("txn-1");
+            yield* run(state, ["a"]);
+          })
+        );
+      }).pipe(provide, Effect.flip);
+
+      expectMigrationError(error, "BadState");
+      expect(error.message).toContain("withTransaction");
+      expect(fake.connections.flatMap((connection) => connection.sql)).toEqual([
+        "SELECT CURRENT_SESSION()",
+        write,
+      ]);
+      expect(fake.events).toContain("1:rollback");
+      expect(fake.events).not.toContain("1:commit");
+      expect(fake.connections[0]?.transaction).toBeNull();
+    })
+  );
+
   it.effect("applies nothing on a second run", () =>
     Effect.gen(function* again() {
       const { provide, state } = setup();
@@ -373,11 +423,58 @@ describe("SnowflakeMigrator", () => {
     })
   );
 
+  it.effect("continues after the concurrent create success notice", () =>
+    Effect.gen(function* createRace() {
+      for (const exposeRawCause of [false, true]) {
+        const { fake, provide, state } = setup({ exposeRawCause });
+        state.lockCreated = true;
+        state.lock.push({ expiresAt: null, owner: null });
+
+        for (const statement of [
+          sqlText.createMigrations,
+          sqlText.createLock,
+        ]) {
+          fake.fail(`query:${statement}`, adbcError({ vendorCode: 90_015 }));
+        }
+
+        expect(yield* run(state, ["a"]).pipe(provide)).toEqual([[1, "a"]]);
+        expect(holder(state)).toBeNull();
+      }
+    })
+  );
+
+  it.effect("does not suppress other lock table creation failures", () =>
+    Effect.gen(function* deniedCreate() {
+      const { fake, provide, state } = setup();
+      fake.fail(
+        `query:${sqlText.createLock}`,
+        adbcError({ sqlState: "42501" })
+      );
+
+      const error = yield* run(state, ["a"]).pipe(provide, Effect.flip);
+
+      expect(error).toBeInstanceOf(SqlError);
+      expect(state.ran).toEqual([]);
+    })
+  );
+
+  it.effect("refuses a pre-existing lock table with no singleton row", () =>
+    Effect.gen(function* emptyLock() {
+      const { provide, state } = setup();
+      state.lockCreated = true;
+
+      const error = yield* run(state, ["a"]).pipe(provide, Effect.flip);
+
+      expectMigrationError(error, "BadState");
+      expect(state.ran).toEqual([]);
+    })
+  );
+
   it.effect("applies only migrations newer than the latest recorded one", () =>
     Effect.gen(function* newer() {
       const { provide, state } = setup();
       state.migrations.push({
-        createdAt: "2026-01-01T00:00:00.000+00:00",
+        createdAt: "1767225600000",
         id: 2,
         name: "b",
       });
@@ -693,6 +790,86 @@ describe("SnowflakeMigrator", () => {
     );
 
     it.effect(
+      "joins a held heartbeat before releasing the interrupted migration's lock",
+      () => {
+        const fake = fakeDriver({ seamCancel: "statement" });
+        const state = simulate(fake);
+
+        return Effect.gen(function* interruptHeartbeat() {
+          const migrating = yield* Latch.make();
+          const order: string[] = [];
+
+          const observe: Statement.Transformer = (statement, _sql, fiber) => {
+            const [text] = statement.compile();
+
+            if (text === sqlText.extend && migrating.isOpen()) {
+              order.push("heartbeat refresh");
+              fiber.addObserver((exit) => {
+                order.push(
+                  Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                    ? "heartbeat interrupted"
+                    : "unexpected heartbeat exit"
+                );
+              });
+            } else if (text === sqlText.release) {
+              order.push("lock release");
+            }
+
+            return Effect.succeed(statement);
+          };
+
+          const migration = yield* SnowflakeMigrator.run({
+            loader: SnowflakeMigrator.fromRecord({
+              "1_a": Effect.andThen(migrating.open, Effect.never),
+            }),
+            lockTtl: "5 seconds",
+          }).pipe(
+            Effect.provideService(Statement.CurrentTransformer, observe),
+            Effect.forkChild
+          );
+
+          // The foreground ownership check is over; the next extension is the heartbeat.
+          yield* migrating.await;
+          const beforeHeartbeat = state.statements.length;
+          const refresh = fake.hold(`query:${sqlText.extend}`);
+          yield* TestClock.adjust("1 second");
+          yield* refresh.entered;
+          const stopping = yield* Effect.forkChild(Fiber.interrupt(migration));
+          yield* Effect.gen(function* whileHeld() {
+            yield* until(
+              () =>
+                fake.started("cancel") ||
+                fake.started(`query:${sqlText.release}`)
+            );
+            expect(order).toEqual(["heartbeat refresh"]);
+            expect(fake.started("cancel")).toBe(true);
+            expect(holder(state)).not.toBeNull();
+            expect(stopping.pollUnsafe()).toBeUndefined();
+          }).pipe(Effect.ensuring(refresh.release));
+
+          yield* Fiber.join(stopping);
+          const exit = yield* Fiber.await(migration);
+          expect(
+            Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+          ).toBe(true);
+          // Leave the client open across several heartbeat periods to expose a surviving worker.
+          yield* TestClock.adjust("5 seconds");
+          expect(order).toEqual([
+            "heartbeat refresh",
+            "heartbeat interrupted",
+            "lock release",
+          ]);
+          expect(state.statements.slice(beforeHeartbeat)).toEqual([
+            sqlText.extend,
+            sqlText.release,
+          ]);
+          expect(holder(state)).toBeNull();
+          expect(state.migrations).toEqual([]);
+        }).pipe(provideClient(fake, { maxConnections: 2 }));
+      }
+    );
+
+    it.effect(
       "stops before the next migration when the lock was taken over",
       () =>
         Effect.gen(function* lost() {
@@ -775,23 +952,29 @@ describe("SnowflakeMigrator", () => {
     );
 
     it.effect(
-      "fails with Locked when its lock expired during the last migration on a single connection",
+      "can expire when a running migration holds the only connection",
       () =>
         Effect.gen(function* lapsedDuringLast() {
-          const { provide, state } = setup({ maxConnections: 1 });
+          const { fake, provide, state } = setup({ maxConnections: 1 });
+          const statement = fake.hold("query:SELECT 'migration a'");
 
-          const error = yield* SnowflakeMigrator.run({
-            loader: SnowflakeMigrator.fromRecord({
-              "1_a": step(state, "a").pipe(
-                Effect.andThen(
-                  Effect.sync(() => {
-                    state.now += 3600;
-                  })
-                )
-              ),
-            }),
-          }).pipe(provide, Effect.flip);
+          const fiber = yield* run(state, ["a"], {
+            lockTtl: "5 seconds",
+          }).pipe(provide, Effect.forkChild);
 
+          yield* Effect.gen(function* expireWhileBlocked() {
+            yield* statement.entered;
+            const expiresAt = state.lock[0]?.expiresAt;
+
+            yield* TestClock.adjust("1 second");
+            state.now += 6;
+            yield* TestClock.adjust("5 seconds");
+
+            expect(state.extends).toBe(1);
+            expect(state.lock[0]?.expiresAt).toBe(expiresAt);
+          }).pipe(Effect.ensuring(statement.release));
+
+          const error = yield* Fiber.join(fiber).pipe(Effect.flip);
           expectMigrationError(error, "Locked");
           expect(state.migrations.map(({ id }) => id)).toStrictEqual([1]);
         })
@@ -839,7 +1022,7 @@ describe("SnowflakeMigrator", () => {
 
         state.now += 10;
         yield* TestClock.adjust("10 seconds");
-        yield* Effect.promise(() => until(() => state.extends === 2));
+        yield* until(() => state.extends === 2);
 
         expect(state.lock[0]?.expiresAt).toBe((before ?? 0) + 10);
 
@@ -851,7 +1034,7 @@ describe("SnowflakeMigrator", () => {
     );
 
     it.effect(
-      "logs a failed or lost background extension without interrupting the migration",
+      "retries a failed background extension but stops after confirmed loss",
       () =>
         Effect.gen(function* heartbeatWarnings() {
           const { fake, provide, state } = setup();
@@ -873,25 +1056,30 @@ describe("SnowflakeMigrator", () => {
 
           fake.fail(`query:${sqlText.extend}`, adbcError());
           yield* TestClock.adjust("1 second");
-          yield* Effect.promise(() =>
-            until(() =>
-              logs.lines.some((line) =>
-                line.text.includes(
-                  "Could not extend the Snowflake migrations lock"
-                )
+          yield* until(() =>
+            logs.lines.some((line) =>
+              line.text.includes(
+                "Could not extend the Snowflake migrations lock"
               )
             )
           );
 
           state.lock[0] = { expiresAt: state.now + 60, owner: "thief" };
           yield* TestClock.adjust("1 second");
-          yield* Effect.promise(() =>
-            until(() =>
-              logs.lines.some((line) =>
-                line.text.includes("The Snowflake migrations lock was lost")
-              )
+          yield* until(() =>
+            logs.lines.some((line) =>
+              line.text.includes("The Snowflake migrations lock was lost")
             )
           );
+
+          const extensions = state.extends;
+          yield* TestClock.adjust("2 seconds");
+          expect(state.extends).toBe(extensions);
+          expect(
+            logs.lines.filter((line) =>
+              line.text.includes("The Snowflake migrations lock was lost")
+            )
+          ).toHaveLength(1);
 
           yield* Deferred.succeed(finish, true);
 
@@ -1030,7 +1218,7 @@ describe("SnowflakeMigrator", () => {
         });
 
         state.migrations.push({
-          createdAt: "2026-01-01T00:00:00.000+00:00",
+          createdAt: "1767225600000",
           id: 1,
           name: "a",
         });
@@ -1045,13 +1233,14 @@ describe("SnowflakeMigrator", () => {
     it.effect("fails with BadState for an unreadable recorded row", () =>
       Effect.gen(function* unreadable() {
         for (const row of [
-          { createdAt: "2026-01-01T00:00:00.000+00:00", id: Number.NaN },
-          { createdAt: "2026-01-01 00:00:00", id: 1 },
-          { createdAt: "2026-13-45T99:00:00.000+00:00", id: 1 },
-          { createdAt: "2026-01-01T00:00:00.000+00:00", id: 2 ** 60 },
+          { createdAt: "1767225600000", id: Number.NaN, name: "x" },
+          { createdAt: "2026-01-01 00:00:00", id: 1, name: "x" },
+          { createdAt: "8640000000000001", id: 1, name: "x" },
+          { createdAt: "1767225600000", id: 2 ** 60, name: "x" },
+          { createdAt: "1767225600000", id: 1, name: null },
         ]) {
           const { provide, state } = setup();
-          state.migrations.push({ ...row, name: "x" });
+          state.migrations.push(row);
 
           const error = yield* run(state, ["a"]).pipe(provide, Effect.flip);
 
@@ -1063,12 +1252,12 @@ describe("SnowflakeMigrator", () => {
   });
 
   describe("latestMigration", () => {
-    it.effect("decodes created_at with its offset into the exact instant", () =>
+    it.effect("decodes epoch milliseconds into the exact instant", () =>
       Effect.gen(function* latest() {
         const { provide, state } = setup();
         state.migrations.push(
-          { createdAt: "2026-11-27T01:02:03.456-08:00", id: 7, name: "seven" },
-          { createdAt: "2026-11-26T00:00:00.000+00:00", id: 3, name: "three" }
+          { createdAt: "1795770123456", id: 7, name: "seven" },
+          { createdAt: "1795651200000", id: 3, name: "three" }
         );
 
         const migration =

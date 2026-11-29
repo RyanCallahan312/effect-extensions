@@ -7,15 +7,20 @@ import {
   Exit,
   Fiber,
   Layer,
+  Option,
   Schema,
   Scope,
   Stream,
 } from "effect";
+import { constVoid } from "effect/Function";
 import * as Reactivity from "effect/reactivity/Reactivity";
+import { MixedScheduler, Scheduler } from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
 import { assert, describe, expect } from "vitest";
 
+import { internalsOf } from "../src/internal/pooled-connection.ts";
+import type { PooledConnection } from "../src/internal/pooled-connection.ts";
 import { SnowflakeOperation } from "../src/operations.ts";
 import * as SnowflakeClient from "../src/snowflake-client.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
@@ -206,9 +211,251 @@ describe("SnowflakeClient.withTransaction", () => {
         { maxConnections: 1 }
       );
 
-      expect(error.reason.operation).toBe(SnowflakeOperation.Closed);
+      // Newer Effect versions can reject before the statement reaches the lease.
+      expect([
+        SnowflakeOperation.Closed,
+        "SqlClient: the transaction has already ended",
+      ]).toContain(error.reason.operation ?? error.message);
       expect(fake.connections[0]?.sql).not.toContain("SELECT escaped");
     })
+  );
+
+  it.effect.each(["executeUpdate", "executeQuery"])(
+    "refuses a prepared write when its transaction ends before %s",
+    (method) =>
+      Effect.gen(function* endedBeforeDispatch() {
+        const fake = fakeDriver();
+        const owner = yield* Effect.scope;
+        const paused = yield* Deferred.make<true>();
+        const holding = yield* Deferred.make<PooledConnection>();
+        let held = false;
+        const automatic = new MixedScheduler();
+
+        const scheduler = new MixedScheduler("async", (task) =>
+          held ? constVoid : automatic.setImmediate(task)
+        );
+
+        let writer: Fiber.Fiber<unknown, unknown> | undefined;
+        let step = 0;
+        let pauseAt = 0;
+        scheduler.shouldYield = (fiber) => {
+          if (fiber !== writer || fake.events.at(-1) !== "1:sql") {
+            return false;
+          }
+
+          step += 1;
+          held =
+            step === pauseAt &&
+            Deferred.doneUnsafe(paused, Effect.succeed(true));
+
+          return held;
+        };
+
+        yield* withClient(fake, (sql) =>
+          Effect.gen(function* checkDispatch() {
+            const write = (text: string) =>
+              (method === "executeUpdate"
+                ? Effect.asVoid(sql.arrow.execute(text))
+                : Effect.asVoid(sql.unsafe(text))
+              ).pipe(
+                Effect.provideService(Scheduler, scheduler),
+                Effect.forkIn(owner)
+              );
+
+            const transaction = yield* Effect.forkChild(
+              sql.withTransaction(
+                Effect.gen(function* launchWriter() {
+                  const current = yield* Effect.serviceOption(
+                    sql.transactionService
+                  );
+
+                  assert(Option.isSome(current));
+                  const pooled = yield* internalsOf(current.value[0]);
+                  const control = yield* write("INSERT control");
+                  writer = control;
+                  yield* Fiber.join(control);
+                  expect(fake.connections[0]?.sql).toContain("INSERT control");
+                  expect(step).toBeGreaterThan(0);
+                  // Hold the last schedulable step between setSqlQuery and native execution.
+                  pauseAt = step;
+                  step = 0;
+                  const pending = yield* write("INSERT escaped");
+                  writer = pending;
+                  yield* Deferred.await(paused);
+                  yield* Deferred.succeed(holding, pooled);
+
+                  return pending;
+                })
+              )
+            );
+
+            const pooled = yield* Deferred.await(holding);
+            const atPause = fake.events.at(-1);
+            const beforeResume = fake.events.length;
+            // Only this prepared statement and COMMIT use the permit.
+            yield* until(() => pooled.permitUsers === 2).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  held = false;
+                  writer?.currentDispatcher.flush();
+                })
+              )
+            );
+
+            const escaped = yield* Fiber.join(transaction);
+            expect(atPause).toBe("1:sql");
+            expect(fake.events.slice(beforeResume)).toEqual([
+              "1:statement.close",
+              "1:commit",
+              "1:autocommit:true",
+            ]);
+            expect(fake.connections[0]?.sql).not.toContain("INSERT escaped");
+            const failure = yield* Effect.flip(Fiber.join(escaped));
+            expect(failure.message).toBe(
+              "SqlClient: the transaction has already ended"
+            );
+          })
+        );
+      })
+  );
+
+  it.effect("rejects escaped Arrow and untransformed work during COMMIT", () =>
+    Effect.gen(function* escapedDuringCommit() {
+      const fake = fakeDriver();
+      const commit = fake.hold("commit");
+
+      yield* withClient(fake, (sql) =>
+        Effect.gen(function* checkEscapedWork() {
+          const escaped =
+            yield* Deferred.make<Fiber.Fiber<readonly SqlError[], void>>();
+
+          const transaction = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* detachOperations() {
+                const plain = sql.withoutTransforms();
+
+                const operations = [
+                  Effect.flip(sql.arrow.execute("INSERT arrow_escaped")),
+                  Effect.flip(plain`INSERT plain_escaped`),
+                  Effect.flip(
+                    Stream.runDrain(sql.arrow.stream("SELECT arrow_escaped"))
+                  ),
+                ];
+
+                const fiber = yield* Effect.forkDetach(
+                  Effect.andThen(commit.entered, Effect.all(operations))
+                );
+
+                yield* Deferred.succeed(escaped, fiber);
+              })
+            )
+          );
+
+          const fiber = yield* Deferred.await(escaped);
+          yield* until(() => fiber.pollUnsafe() !== undefined).pipe(
+            Effect.ensuring(commit.release)
+          );
+          const errors = yield* Fiber.join(fiber);
+          yield* Fiber.join(transaction);
+
+          expect(errors.map((error) => error.message)).toEqual(
+            Array.from(
+              { length: 3 },
+              () => "SqlClient: the transaction has already ended"
+            )
+          );
+          expect(fake.connections[0]?.sql).toEqual([
+            "SELECT CURRENT_SESSION()",
+          ]);
+        })
+      );
+    })
+  );
+
+  it.effect(
+    "rechecks an Arrow write and stream queued before the transaction ended",
+    () =>
+      Effect.gen(function* queuedInsideTransaction() {
+        const fake = fakeDriver();
+        const firstQuery = fake.hold("query:SELECT first");
+        const connection = yield* Deferred.make<PooledConnection>();
+
+        yield* withClient(fake, (sql) =>
+          Effect.gen(function* checkQueuedWork() {
+            const transaction = yield* Effect.forkChild(
+              sql
+                .withTransaction(
+                  Effect.gen(function* queueOperations() {
+                    const current = yield* Effect.serviceOption(
+                      sql.transactionService
+                    );
+
+                    assert(Option.isSome(current));
+                    const [face] = current.value;
+                    const pooled = yield* internalsOf(face);
+
+                    const first = yield* Effect.forkDetach(
+                      Effect.exit(sql`SELECT first`)
+                    );
+
+                    yield* firstQuery.entered;
+
+                    const write = yield* Effect.forkDetach(
+                      Effect.flip(sql.arrow.execute("INSERT queued"))
+                    );
+
+                    const stream = yield* Effect.forkDetach(
+                      Effect.flip(
+                        Stream.runDrain(sql.arrow.stream("SELECT queued"))
+                      )
+                    );
+
+                    // The first query, Arrow write, and Arrow stream are all waiting.
+                    yield* until(() => pooled.permitUsers === 3).pipe(
+                      Effect.onError(() => firstQuery.release)
+                    );
+                    yield* Deferred.succeed(connection, pooled);
+
+                    return { first, stream, write };
+                  })
+                )
+                .pipe(Effect.ensuring(firstQuery.release))
+            );
+
+            // COMMIT joins the permit queue only after Effect closes the body.
+            // The blocked native query is released separately so both Arrow calls
+            // must reach a permit while their transaction is already ended.
+            const pooled = yield* Effect.raceFirst(
+              Deferred.await(connection),
+              Fiber.join(transaction).pipe(
+                Effect.andThen(
+                  Effect.die("Transaction finished without queueing work")
+                )
+              )
+            );
+
+            yield* until(() => pooled.permitUsers === 4).pipe(
+              Effect.ensuring(firstQuery.release)
+            );
+            const { first, stream, write } = yield* Fiber.join(transaction);
+            yield* Fiber.join(first);
+
+            for (const error of [
+              yield* Fiber.join(write),
+              yield* Fiber.join(stream),
+            ]) {
+              expect(error.message).toBe(
+                "SqlClient: the transaction has already ended"
+              );
+            }
+
+            expect(fake.connections[0]?.sql).toEqual([
+              "SELECT CURRENT_SESSION()",
+              "SELECT first",
+            ]);
+          })
+        );
+      })
   );
 });
 
@@ -319,10 +566,10 @@ describe("SnowflakeClient.withTransaction failure handling", () => {
           Effect.exit(sql.withTransaction(sql`INSERT 1`))
         );
 
-        yield* Effect.promise(() => gate.entered);
+        yield* gate.entered;
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
         const exit = yield* Fiber.join(fiber);
-        gate.release();
+        yield* gate.release;
         yield* Fiber.join(closing);
 
         assert(Exit.isFailure(exit));
@@ -551,7 +798,7 @@ describe("SnowflakeClient.withTransaction failure handling", () => {
   );
 
   it.effect(
-    "finishes a COMMIT that interruption reaches mid-way and returns its result",
+    "finishes COMMIT and restores autocommit before reporting a mid-commit interruption",
     () =>
       Effect.gen(function* interruptedCommit() {
         const fake = fakeDriver();
@@ -566,20 +813,23 @@ describe("SnowflakeClient.withTransaction failure handling", () => {
                 Effect.forkChild
               );
 
-              yield* Effect.promise(() => gate.entered);
+              yield* gate.entered;
 
               const interruption = yield* Effect.forkChild(
-                Fiber.interrupt(fiber)
+                Fiber.interrupt(fiber),
+                { startImmediately: true }
               );
 
-              gate.release();
+              const whileHeld = interruption.pollUnsafe();
+              yield* gate.release;
 
               const exit = yield* Fiber.await(fiber);
               yield* Fiber.join(interruption);
 
-              // COMMIT ran under makeWithTransaction's uninterruptible
-              // finalizer, so the transaction returns its result.
-              expect(exit).toEqual(Exit.succeed([{ n: 1 }]));
+              expect(whileHeld).toBeUndefined();
+              assert(Exit.isFailure(exit));
+              expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+              expect(fake.connections[0]?.autoCommit).toBe(true);
               yield* sql`SELECT after`;
             }),
           { maxConnections: 1 }
@@ -652,12 +902,12 @@ describe("SnowflakeClient.withTransaction connection use", () => {
                 sql.withTransaction(sql`SELECT inside`)
               );
 
-              yield* Effect.promise(() => gate.entered);
+              yield* gate.entered;
 
               const outside = yield* Effect.forkChild(sql`SELECT outside`);
 
               yield* Effect.yieldNow;
-              gate.release();
+              yield* gate.release;
               yield* Fiber.join(transaction);
               yield* Fiber.join(outside);
             }),
@@ -685,8 +935,8 @@ describe("SnowflakeClient.withTransaction connection use", () => {
       yield* withClient(fake, (sql) =>
         Effect.gen(function* forkThenCommit() {
           yield* Effect.forkChild(sql`SELECT forked`);
-          yield* Effect.promise(() => gate.entered);
-          yield* Effect.sync(() => gate.release());
+          yield* gate.entered;
+          yield* gate.release;
         }).pipe(sql.withTransaction)
       );
 
@@ -766,38 +1016,106 @@ describe("waiting for a connection that is busy or closing", () => {
           fake,
           (sql) =>
             Effect.gen(function* reserveThenLeave() {
-              const second = yield* Effect.scoped(
-                Effect.gen(function* reservation() {
-                  const connection = yield* sql.reserve;
+              const scope = yield* Scope.make();
+              const face = yield* Scope.provide(sql.reserve, scope);
+              const pooled = yield* internalsOf(face);
 
-                  yield* Effect.forkDetach(
-                    connection.execute("SELECT first", [], noTransform)
-                  );
-                  yield* Effect.promise(() => gate.entered);
-
-                  // Passes the lease check, then waits for the connection.
-                  const fiber = yield* Effect.forkDetach(
-                    connection.execute("SELECT second", [], noTransform)
-                  );
-
-                  for (let turn = 0; turn < 5; turn += 1) {
-                    yield* Effect.yieldNow;
-                  }
-
-                  return fiber;
-                })
+              const first = yield* Effect.forkChild(
+                Effect.exit(face.execute("SELECT first", [], noTransform))
               );
 
-              // The reservation ended; the connection may go to anyone.
-              gate.release();
+              yield* gate.entered;
 
-              return yield* Effect.flip(Fiber.join(second));
+              const second = yield* Effect.forkChild(
+                face.execute("SELECT second", [], noTransform)
+              );
+
+              const error = yield* Effect.gen(function* closeWhileWaiting() {
+                yield* until(() => pooled.permitUsers === 2);
+
+                const closing = yield* Effect.forkChild(
+                  Scope.close(scope, Exit.void)
+                );
+
+                yield* until(() => second.pollUnsafe() !== undefined).pipe(
+                  Effect.ensuring(gate.release)
+                );
+                yield* Fiber.join(closing);
+
+                return yield* Effect.flip(Fiber.join(second));
+              }).pipe(
+                Effect.ensuring(gate.release),
+                Effect.ensuring(Scope.close(scope, Exit.void))
+              );
+
+              yield* Fiber.join(first);
+
+              return error;
             }),
           { maxConnections: 1 }
         );
 
         expect(queued.reason.operation).toBe(SnowflakeOperation.Closed);
         expect(fake.connections[0]?.sql).not.toContain("SELECT second");
+      })
+  );
+
+  it.effect(
+    "releases a reservation while its stream consumer stays paused",
+    () =>
+      Effect.gen(function* pausedReservation() {
+        const fake = fakeDriver();
+        fake.results.set("SELECT reserved_stream", batches(3));
+        const pulled = yield* Deferred.make<boolean>();
+        const proceed = yield* Deferred.make<boolean>();
+
+        yield* withClient(
+          fake,
+          (sql) =>
+            Effect.gen(function* closeReservation() {
+              const scope = yield* Scope.make("parallel");
+              const face = yield* Scope.provide(sql.reserve, scope);
+
+              const consumer = yield* face
+                .executeStream("SELECT reserved_stream", [], noTransform)
+                .pipe(
+                  Stream.tap(() =>
+                    Effect.andThen(
+                      Deferred.succeed(pulled, true),
+                      Deferred.await(proceed)
+                    )
+                  ),
+                  Stream.runDrain,
+                  Effect.flip,
+                  Effect.forkChild
+                );
+
+              yield* Deferred.await(pulled);
+
+              const pulls = fake.events.filter(
+                (event) => event === "1:next"
+              ).length;
+
+              yield* Scope.close(scope, Exit.void);
+
+              expect(consumer.pollUnsafe()).toBeUndefined();
+              expect(fake.connections[0]?.closes).toBe(1);
+              expect(yield* sql`SELECT next_borrower`).toEqual([{ n: 1 }]);
+              expect(fake.connections[1]?.sql).toContain(
+                "SELECT next_borrower"
+              );
+              expect(fake.maxOpen).toBe(1);
+
+              yield* Deferred.succeed(proceed, true);
+              expect((yield* Fiber.join(consumer)).reason.operation).toBe(
+                SnowflakeOperation.Closed
+              );
+              expect(
+                fake.events.filter((event) => event === "1:next")
+              ).toHaveLength(pulls);
+            }),
+          { maxConnections: 1 }
+        );
       })
   );
 
@@ -838,9 +1156,9 @@ describe("waiting for a connection that is busy or closing", () => {
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
         // Ends while the stream's consumer is still paused.
-        yield* Effect.promise(() =>
-          until(() => transaction.pollUnsafe() !== undefined)
-        ).pipe(Effect.onError(() => Deferred.succeed(proceed, true)));
+        yield* until(() => transaction.pollUnsafe() !== undefined).pipe(
+          Effect.onError(() => Deferred.succeed(proceed, true))
+        );
         const exit = yield* Fiber.join(transaction);
 
         assert(Exit.isFailure(exit));
@@ -879,7 +1197,7 @@ describe("waiting for a connection that is busy or closing", () => {
                   connection.execute("SELECT first", [], noTransform)
                 );
 
-                yield* Effect.promise(() => gate.entered);
+                yield* gate.entered;
 
                 // Both pass the idle check while the statement runs.
                 const consumer = yield* Effect.forkChild(
@@ -902,7 +1220,7 @@ describe("waiting for a connection that is busy or closing", () => {
 
                 yield* Effect.yieldNow;
 
-                gate.release();
+                yield* gate.release;
                 yield* Fiber.join(statement);
                 yield* Deferred.await(pulled);
 
@@ -923,8 +1241,8 @@ describe("waiting for a connection that is busy or closing", () => {
                   Fiber.interrupt(opener)
                 );
 
-                yield* Effect.promise(() =>
-                  until(() => interruption.pollUnsafe() !== undefined)
+                yield* until(
+                  () => interruption.pollUnsafe() !== undefined
                 ).pipe(Effect.onError(() => Deferred.succeed(proceed, true)));
                 expect(Exit.hasInterrupts(yield* Fiber.await(opener))).toBe(
                   true

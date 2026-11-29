@@ -501,7 +501,7 @@ describe("Snowflake SqlError sanitization", () => {
     }
   });
 
-  it("never runs getters or proxy traps", () => {
+  it("never invokes getters and ignores throwing descriptor traps", () => {
     let reads = 0;
 
     const getter = Object.defineProperty({}, "sqlState", {
@@ -523,10 +523,43 @@ describe("Snowflake SqlError sanitization", () => {
 
     const inherited = Object.create({ vendorCode: 390_100 });
 
-    for (const input of [getter, trap, inherited]) {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+
+    revoke();
+
+    for (const input of [getter, trap, inherited, proxy]) {
       expect(classifyError(input, "query").reason).toBeInstanceOf(UnknownError);
     }
 
     expect(reads).toBe(0);
+  });
+
+  it("keeps valid signals even when another descriptor trap throws", () => {
+    const input = new Proxy(
+      { sqlState: "08006" },
+      {
+        get: () => {
+          throw new Error(secret);
+        },
+        getOwnPropertyDescriptor: (target, key) => {
+          if (key === "code") {
+            throw new Error(secret);
+          }
+
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      }
+    );
+
+    const error = classifyError(input, "query");
+
+    expect(error.reason).toBeInstanceOf(ConnectionError);
+    expect(error.reason.cause).toStrictEqual(
+      new SnowflakeError({
+        message: "Snowflake query failed",
+        operation: "query",
+        sqlState: "08006",
+      })
+    );
   });
 });

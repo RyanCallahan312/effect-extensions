@@ -1,4 +1,4 @@
-import { Predicate, Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
 
 import type { SnowflakeOperationLabel } from "./operations.ts";
 
@@ -99,23 +99,23 @@ const isSqlState = Schema.is(SqlState);
 const isVendorCode = Schema.is(VendorCode);
 const isAdbcStatus = Schema.is(AdbcStatus);
 
+const getOwnDescriptor = Option.liftThrowable((cause: unknown, key: string) =>
+  Predicate.isObject(cause)
+    ? Object.getOwnPropertyDescriptor(cause, key)
+    : undefined
+);
+
 /**
  * Read an own data property without running getters or inherited accessors.
  * Proxies and exotic objects that throw are treated as carrying nothing.
  */
-const ownValue = (cause: unknown, key: string) => {
-  let descriptor: PropertyDescriptor | undefined;
+// oxlint-disable-next-line anti-slop/no-unknown-returns -- Callers validate the extracted data property with its schema.
+const ownValue = (cause: unknown, key: string): unknown => {
+  const descriptor = Option.getOrUndefined(getOwnDescriptor(cause, key));
 
-  try {
-    descriptor = Predicate.isObject(cause)
-      ? Object.getOwnPropertyDescriptor(cause, key)
-      : undefined;
-  } catch {
-    // A throwing proxy trap carries no signal.
-  }
-
-  // Accessor descriptors have no `value`, so getters are never invoked.
-  return descriptor?.value;
+  return descriptor !== undefined && Object.hasOwn(descriptor, "value")
+    ? descriptor.value
+    : undefined;
 };
 
 const sqlStateOf = (cause: unknown) => {
