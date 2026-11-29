@@ -1,54 +1,189 @@
 # @rc312/effect-aws-imds
 
-An **Effect-native client for the AWS EC2 Instance Metadata Service** (IMDSv2). It has no runtime dependencies besides its `effect` peer.
+An Effect-native client for the AWS EC2 Instance Metadata Service (**IMDSv2**). It has no runtime dependencies beyond its `effect` peer.
+
+## Installation & Compatibility
 
 ```sh
-bun add @rc312/effect-aws-imds 'effect@^4.1.2'
+bun add @rc312/effect-aws-imds 'effect@^4.1.7'
 ```
 
-## Usage
+- **Peer dependency:** `effect` `^4.1.7`
+- **Runtime:** Node.js `>= 22.19.0` (or Bun), ESM-only (`"type": "module"`, `"sideEffects": false`)
+- **Dependencies:** none beyond `effect`
+
+## Quick Start
 
 ```ts
 import * as AwsImds from "@rc312/effect-aws-imds";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 
 const program = Effect.gen(function* () {
-  // Yield the Effect to obtain the decoded, memoized document.
+  // Decoded against IdentityDocument and memoized after the first success.
   const document = yield* AwsImds.identityDocument;
-  // document.instanceType is already available without another request.
-  // This extra request demonstrates uncached reads with get(path).
-  const instanceType = yield* AwsImds.get("/latest/meta-data/instance-type");
+
+  // Uncached metadata read; map 404 to Option.none() while keeping other errors.
+  const spotAction = yield* AwsImds.get(
+    "/latest/meta-data/spot/instance-action"
+  ).pipe(AwsImds.optional, Effect.map(Option.getOrNull));
 
   return {
     accountId: document.accountId,
+    instanceId: document.instanceId,
     region: document.region,
-    instanceType,
+    spotAction,
   };
 });
 
 Effect.runPromise(program.pipe(Effect.provide(AwsImds.layerFetch)));
 ```
 
-`layerFetch` uses the platform `fetch`. Use `AwsImds.layer` instead to supply your own `HttpClient`, such as a Node or Bun platform client or a test double. Both are plain `Layer` values. Build one into your runtime (for example a single `ManagedRuntime` or one composed application layer) so the whole program shares one token cache and one identity document cache; each separate `Effect.provide` builds its own.
+`AwsImds.layerFetch` uses the platform `fetch` via `FetchHttpClient.layer`. Use `AwsImds.layer` instead when supplying your own `HttpClient` (such as a platform-specific client or a test double).
 
-## Composition
+Build one IMDS layer into your application runtime (for example a single `ManagedRuntime` or root layer) so the whole program shares one session-token cache and one identity-document cache. Separate `Effect.provide` calls create separate caches.
 
-The package is a small graph of services, each with its own layer:
+## Credential-Free Local & Test Quickstart
 
-| Service | Provides | `layer` requires |
+You do not need an EC2 instance, AWS credentials, or access to `169.254.169.254` to develop or test against this package.
+
+### 1. Unit tests with no network
+
+Code that only reads `AwsImds.identityDocument` can stub `InstanceIdentity` directly with `Layer.succeed`:
+
+```ts
+import * as AwsImds from "@rc312/effect-aws-imds";
+import { Effect, Layer, Schema } from "effect";
+
+const mockDocument = Schema.decodeUnknownSync(AwsImds.IdentityDocument)({
+  accountId: "123456789012",
+  architecture: "arm64",
+  availabilityZone: "us-east-1a",
+  imageId: "ami-0123456789abcdef0",
+  instanceId: "i-0abc123def4567890",
+  instanceType: "m7g.large",
+  pendingTime: "2026-10-01T08:30:00Z",
+  privateIp: "10.0.0.12",
+  region: "us-east-1",
+  version: "2017-09-30",
+});
+
+const TestIdentity = Layer.succeed(
+  AwsImds.InstanceIdentity,
+  AwsImds.InstanceIdentity.of({
+    document: Effect.succeed(mockDocument),
+    invalidate: Effect.void,
+  })
+);
+
+const region = Effect.runSync(
+  AwsImds.identityDocument.pipe(
+    Effect.map((doc) => doc.region),
+    Effect.provide(TestIdentity)
+  )
+);
+```
+
+To exercise `AwsImds.get`, `AwsImds.getSchema`, token refreshes, or retries without touching the network, provide an in-memory `HttpClient` to `AwsImds.layer` (see [`test/fixtures.ts`](test/fixtures.ts) for a full pattern).
+
+### 2. Local loopback mock server
+
+This repository includes a strict, credential-free loopback IMDSv2 mock and runnable CLI in [`examples/instance-info`](examples/instance-info/README.md). On a fresh checkout, build the workspace packages first so both the package and example `dist/` entrypoints exist:
+
+```sh
+bun install
+bun run build
+```
+
+Then run the mock and CLI in two terminals:
+
+```sh
+# Terminal 1: start the local mock on 127.0.0.1:1338
+MOCK_IMDS_SCENARIO=healthy bun run --cwd packages/effect-aws-imds/examples/instance-info mock
+
+# Terminal 2: run the example CLI against the mock
+AWS_EC2_METADATA_SERVICE_ENDPOINT=http://127.0.0.1:1338 \
+  bun run --cwd packages/effect-aws-imds/examples/instance-info start
+```
+
+## Public API
+
+### Reading & Cache Control
+
+| Export | Description |
+| --- | --- |
+| `get(path)` | Reads raw text at a metadata path such as `/latest/meta-data/instance-id`. Uncached. |
+| `getSchema(path, codec)` | Reads `path` and decodes its text with `codec` (for example `Schema.fromJsonString(MySchema)`). Decode failures become `AwsImdsMetadataError` for `path` with no `status`. |
+| `optional` | Combinator that maps a `404` `AwsImdsMetadataError` to `Option.none()` and successes to `Option.some`, preserving every other failure (including `AwsImdsTokenError`). |
+| `identityDocument` | Effect returning the decoded, memoized `IdentityDocument` from `InstanceIdentity`. |
+| `clearCache` | Discards both the cached session token and the cached identity document. |
+
+### Layers & Services
+
+| Export | Role | `layer` requires |
 | --- | --- | --- |
-| `AwsImdsConfig` | Settings (a `Context.Reference` with defaults) | — |
-| `AwsImdsToken` | `get`, `invalidate(token)`, and `clear` for IMDSv2 session tokens | `HttpClient` |
-| `AwsImds` | `get(path)`: uncached metadata reads with session auth | `HttpClient`, `AwsImdsToken` |
-| `InstanceIdentity` | `document` (memoized) and `invalidate` | `AwsImds` |
+| `layer` | Composes `AwsImdsToken.layer`, `AwsImds.layer`, and `InstanceIdentity.layer` with `Layer.provideMerge` so all three services are exposed. | `HttpClient` |
+| `layerFetch` | `layer` backed by `FetchHttpClient.layer`. | — |
+| `AwsImdsConfig` | `Context.Reference<AwsImdsSettings>` with defaults; provides `.layer(options)` and `.layerConfig(config)`. | — |
+| `AwsImdsToken` | Service exposing `get`, `invalidate(rejected)`, and `clear` for IMDSv2 session tokens. | `HttpClient` |
+| `AwsImds` | Service exposing `get(path)` for uncached authenticated metadata reads. | `HttpClient`, `AwsImdsToken` |
+| `InstanceIdentity` | Service exposing `document` (memoized) and `invalidate`. | `AwsImds` |
 
-The top-level `layer` (`AwsImds.layer` with a namespace import) composes the `AwsImdsToken`, `AwsImds`, and `InstanceIdentity` layers with `Layer.provideMerge`, so all three stay available to your program. Those layers read `AwsImdsConfig` while they are built. Each service also has its own `layer` static, such as `AwsImds.AwsImds.layer`, for building a different graph. Replace any one of them to change one concern:
+### Configuration, Transport, Schema & Errors
+
+| Export | Description |
+| --- | --- |
+| `retryPolicy(times)` | Jittered exponential backoff starting at `50 ms`, bounded to `times` retries (`Schedule.upTo({ times })`). |
+| `imdsTransport(settings)` | `HttpClient` combinator applying `endpoint`, per-attempt timeout (including body download), `filterStatusOk`, scoped response release, and transient retries on `retrySchedule`. |
+| `withSessionToken(token)` | `HttpClient` combinator attaching `x-aws-ec2-metadata-token`, redacting it in spans, and refreshing once on `401`. Apply after `imdsTransport`. |
+| `IdentityDocument` | Schema (and decoded type) for `/latest/dynamic/instance-identity/document`. Unknown keys are ignored; optional nullable fields default to `null`; `pendingTime` decodes to `Date`. |
+| `AwsImdsTokenError` | `Schema.TaggedError` (`_tag: "AwsImdsTokenError"`) with `message` and optional `status` (set on non-2xx responses). |
+| `AwsImdsMetadataError` | `Schema.TaggedError` (`_tag: "AwsImdsMetadataError"`) with `path`, `message`, and optional `status` (set on non-2xx responses). |
+| `AwsImdsError` _(type)_ | Union `AwsImdsMetadataError \| AwsImdsTokenError`. |
+| `AwsImdsOptions`, `AwsImdsSettings` _(types)_ | Partial input options and resolved settings shapes for `AwsImdsConfig`. |
+
+## Configuration
+
+Provide `AwsImdsConfig` **into** the IMDS layer with `Layer.provide`. Merging a config layer beside `AwsImds.layerFetch` or `AwsImds.layer` does not affect how those layers are built, so they would silently keep the defaults.
+
+```ts
+import * as AwsImds from "@rc312/effect-aws-imds";
+import { Config, Duration, Layer } from "effect";
+
+const ImdsLive = AwsImds.layerFetch.pipe(
+  Layer.provide(
+    AwsImds.AwsImdsConfig.layerConfig({
+      attemptTimeout: Config.Duration("IMDS_ATTEMPT_TIMEOUT").pipe(
+        Config.withDefault(Duration.seconds(1))
+      ),
+      endpoint: Config.String("AWS_EC2_METADATA_SERVICE_ENDPOINT").pipe(
+        Config.withDefault("http://169.254.169.254")
+      ),
+      retrySchedule: Config.Int("IMDS_RETRIES").pipe(
+        Config.withDefault(2),
+        Config.map(AwsImds.retryPolicy)
+      ),
+    })
+  )
+);
+```
+
+`AwsImdsConfig.layer(options)` accepts the same fields as plain values (omitted fields keep their defaults).
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `endpoint` | `http://169.254.169.254` | Use `http://[fd00:ec2::254]` on IPv6-only instances, or `http://127.0.0.1:<port>` for a local mock. |
+| `tokenTtl` | `6 hours` | Rounded down to whole seconds and clamped to `1 second` through `6 hours` (`21600` s). |
+| `attemptTimeout` | `1 second` | Applies to each individual HTTP attempt, including downloading its response text body. Token fetches run outside a metadata read's timeout. |
+| `retrySchedule` | `retryPolicy(2)` | Must be a bounded `Schedule` (e.g. `Schedule.upTo` or `Schedule.recurs`). It is the only retry bound; an unbounded schedule retries forever when IMDS is unreachable. |
+
+## Composition & Customizing Layers
+
+Each service exposes its own `.layer` static, so you can replace a single concern without rewriting the rest. For example, supplying a fixed session token issued elsewhere:
 
 ```ts
 import * as AwsImds from "@rc312/effect-aws-imds";
 import { Effect, Layer, Redacted } from "effect";
 
-// A fixed session token, for example one issued elsewhere.
 const StaticToken = Layer.succeed(
   AwsImds.AwsImdsToken,
   AwsImds.AwsImdsToken.of({
@@ -61,19 +196,15 @@ const StaticToken = Layer.succeed(
 const Reads = AwsImds.AwsImds.layer.pipe(Layer.provide(StaticToken));
 ```
 
-### Client combinators
+### Customizing the HTTP pipeline
 
-The HTTP policy is exposed as two `HttpClient` combinators, so you can build your own client around them:
-
-- `imdsTransport(settings)` applies the endpoint, buffers successful text bodies within the per-attempt timeout, treats non-2xx statuses as errors, and applies `retrySchedule`, including retries for interrupted body downloads.
-- `withSessionToken(token)` resolves a session token from an `AwsImdsToken` before each request, outside that request's timeout and retries, and refreshes it once after a `401`. Apply it after `imdsTransport`.
+`imdsTransport(settings)` and `withSessionToken(token)` can be composed directly onto any `HttpClient`. Always apply `withSessionToken` **after** `imdsTransport` so the transport timeout and retries cover each metadata request while token acquisition runs outside that request's deadline:
 
 ```ts
 import * as AwsImds from "@rc312/effect-aws-imds";
 import { Effect } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
-// An IMDS client that also tags every request with a trace id.
 const tracedImdsClient = (traceId: string) =>
   Effect.gen(function* () {
     const settings = yield* AwsImds.AwsImdsConfig;
@@ -87,73 +218,53 @@ const tracedImdsClient = (traceId: string) =>
   });
 ```
 
-Code that needs only the identity document can depend on `InstanceIdentity` and receive a fixed document from `Layer.succeed` in tests, with no HTTP at all.
+## IMDSv2 Behavior
 
-### Settings
+### Session Tokens & Caching
 
-Provide settings with `Layer.provide`. A settings layer merged beside the IMDS layers is not used to build them, so they silently keep the defaults.
+- **IMDSv2 only:** Tokens are requested via `PUT /latest/api/token` with `x-aws-ec2-metadata-token-ttl-seconds`.
+- **Proactive refresh:** Cached tokens expire after `max(ttl - 30s, ttl / 2)` (30 seconds before expiry, or halfway through a short-lived token).
+- **Single-flight deduplication:** Concurrent callers share one in-flight token `PUT` or identity-document `GET`.
+- **Targeted `401` refresh:** On a `401`, `withSessionToken` calls `AwsImdsToken.invalidate(rejected)` and retries the request once. `invalidate` only evicts the cached token if it still matches `rejected`, so concurrent `401`s trigger a single refresh and a delayed `401` cannot evict a newer token.
+- **Success-only caching:** Only successful token fetches and identity-document decodes are cached; failures are never cached and are retried on the next call. `AwsImds.get` and `AwsImds.getSchema` are never cached.
+- **Manual invalidation:** Use `AwsImds.clearCache` to discard both caches, or `AwsImdsToken.clear` / `InstanceIdentity.invalidate` individually.
 
-```ts
-import * as AwsImds from "@rc312/effect-aws-imds";
-import { Config, Layer } from "effect";
+### Retries & Timeouts
 
-const ImdsLive = AwsImds.layerFetch.pipe(
-  Layer.provide(
-    AwsImds.AwsImdsConfig.layerConfig({
-      endpoint: Config.String("AWS_EC2_METADATA_SERVICE_ENDPOINT").pipe(
-        Config.withDefault("http://169.254.169.254")
-      ),
-      retrySchedule: Config.Int("IMDS_RETRIES").pipe(
-        Config.withDefault(2),
-        Config.map(AwsImds.retryPolicy)
-      ),
-    })
-  )
-);
-```
+- **Per-attempt deadline:** `attemptTimeout` covers both receiving headers and reading the full response text body. A stalled body after `200` headers times out and is retried within the same retry budget.
+- **Transient retries:** `retrySchedule` retries timeouts, transport errors, interrupted response bodies, and statuses `408`, `429`, `500`, `502`, `503`, and `504`. Delays honor `Retry-After` headers when present.
+- **Immediate failures:** Permanent statuses (`400`, `403`, `404`, `405`, etc.) and schema decoding failures are not retried.
+- **Resource cleanup:** Unread error response bodies are released via `Effect.scoped` before retrying or returning a terminal error.
 
-| Setting | Default | Notes |
-| --- | --- | --- |
-| `endpoint` | `http://169.254.169.254` | Use `http://[fd00:ec2::254]` on IPv6-only instances. |
-| `tokenTtl` | `6 hours` | Clamped to 1 second through 6 hours. |
-| `attemptTimeout` | `1 second` | Applies to each HTTP attempt, including reading its response body. Token requests run before a read, outside its timeout. |
-| `retrySchedule` | `retryPolicy(2)` | A bounded `Schedule` (for example with `Schedule.upTo`), applied to timeouts, transport errors, and transient statuses (408, 429, 500, 502, 503, 504). It is the only bound on retries: an unbounded schedule retries forever when IMDS is unreachable. |
+### Errors & Running Outside EC2
 
-`AwsImdsConfig.layer(options)` takes the same fields as plain values.
+- Both `AwsImdsTokenError` and `AwsImdsMetadataError` are `Schema.TaggedError` classes and can be handled with `Effect.catchTag` / `Effect.catchTags`.
+- `status` is populated only when IMDS returned a non-2xx HTTP response; timeouts, transport failures, and schema decode errors omit `status`.
+- Outside EC2 (local dev, CI, or a container beyond the IMDS hop limit), operations fail with a typed error rather than returning `undefined`. Wrap with `Effect.option` when metadata is optional outside EC2, or `AwsImds.optional` for `404` paths on EC2.
+- With default settings (`attemptTimeout: 1 second`, `retryPolicy(2)`), a hanging endpoint fails after ~3.2 seconds (3 attempts plus backoff), while a refused connection fails in a fraction of a second. Lower `attemptTimeout` or use `AwsImds.retryPolicy(0)` to fail faster.
 
-## Reading metadata
+### Cancellation & Interruption
 
-| Export | Description |
-| --- | --- |
-| `get(path)` | The raw text at a path such as `/latest/meta-data/instance-id`. |
-| `getSchema(path, codec)` | Reads `path` and decodes the text with `codec`, for example `Schema.fromJsonString(MySchema)`. Decode failures are `AwsImdsMetadataError`s for `path`. |
-| `optional` | A combinator that maps a `404` to `Option.none()` and a success to `Option.some`, keeping every other failure: `get(path).pipe(AwsImds.optional)`. |
-| `identityDocument` | The decoded instance identity document from `InstanceIdentity`. |
-| `clearCache` | Discards the cached session token and identity document. |
-| `retryPolicy(times)` | Jittered exponential backoff from 50 ms, bounded to `times` retries. Compose your own `Schedule` instead if you need a different policy. |
-| `IdentityDocument` | Schema for the identity document. Unknown keys are ignored. |
-| `AwsImdsTokenError` | Failure to obtain a session token, with a `message` and, for non-2xx responses, `status`. |
-| `AwsImdsMetadataError` | Failure to read or decode a path, with `path`, a sanitized `message` and, for non-2xx responses, `status`. |
+- **Shared in-flight requests:** If multiple fibers await the same in-flight `AwsImdsToken.get` or `InstanceIdentity.document` request, interrupting one fiber does not cancel the HTTP request for the others. The underlying request is aborted (via `AbortSignal`) only when the last waiting fiber is interrupted.
+- **Single-caller requests:** Interrupting an `AwsImds.get` / `AwsImds.getSchema` fiber (or shutting down a CLI on `SIGINT`/`SIGTERM`) aborts the in-flight HTTP request cleanly.
 
-## Behavior
+### Token Redaction & Observability
 
-- **IMDSv2 only.** Session tokens come from `PUT /latest/api/token`, are cached until 30 seconds before they expire (or half their TTL, if that is later), and are refreshed once when a read returns `401`. When several concurrent reads are rejected with the same token, only one replacement is requested.
-- **Retries.** Retries use jittered exponential backoff starting at 50 ms and honor `Retry-After`.
-- **Caching.** Only successful results are cached. A failed lookup is retried the next time it is requested.
-- **Outside EC2.** Operations fail with `AwsImdsTokenError` or `AwsImdsMetadataError` instead of returning `undefined`; use `Effect.option` if the value is optional. With the defaults, an endpoint that accepts connections but never answers fails after about 3.2 seconds (three 1-second attempts plus backoff); a refused connection fails within a fraction of a second. Lower `attemptTimeout` or use `retryPolicy(0)` to fail faster.
+- Session tokens are stored as `Redacted<string>` (labeled `x-aws-ec2-metadata-token`), preventing accidental logging or JSON serialization.
+- `x-aws-ec2-metadata-token` is added to `Headers.CurrentRedactedNames` on metadata requests, so tracing spans that capture request headers record `<redacted>`.
+- `AwsImdsTokenError` and `AwsImdsMetadataError` keep only `message`, `path` (metadata errors), and optional `status`—never the underlying HTTP request or headers.
+- Named spans are emitted for `AwsImdsToken.fetch`, `AwsImds.get` (with attribute `aws.imds.path`), and `InstanceIdentity.resolve`.
 
-- **Token handling.** The session token is held as a `Redacted` value. `x-aws-ec2-metadata-token` is added to `Headers.CurrentRedactedNames` for metadata requests, so client spans that capture request headers record it as `<redacted>`. Neither error type keeps the underlying HTTP request or its headers.
+## Example & Development
 
-## Example and end-to-end tests
-
-[`examples/instance-info`](examples/instance-info) is a CLI that uses the built package against a strict mock IMDS. Its end-to-end tests run the CLI as a real process for the healthy, throttled, token-expiry, malformed-document, unresponsive, and unreachable cases. See its [README](examples/instance-info/README.md) to run it by hand.
-
-## Development
+- **Runnable example & E2E tests:** [`examples/instance-info`](examples/instance-info/README.md) — a CLI using the built package against a strict local IMDSv2 mock across healthy, flaky, token-expiry, malformed-document, hanging, interrupted, and unreachable scenarios.
+- **Changelog & license:** [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE)
 
 ```sh
 bun run --cwd packages/effect-aws-imds build
 bun run --cwd packages/effect-aws-imds typecheck
 bun run --cwd packages/effect-aws-imds test
+bun run --cwd packages/effect-aws-imds/examples/instance-info test
 ```
 
-Unit tests use an in-memory `HttpClient`, `TestClock`, and a loopback server; they never contact a real metadata endpoint. The example's end-to-end tests run with `bun run --cwd packages/effect-aws-imds/examples/instance-info test`, and both suites run in `bun run check`.
+Unit tests use an in-memory `HttpClient`, `TestClock`, and a local loopback server; they never contact a real metadata endpoint. Both unit and example E2E suites run in `bun run check`.
