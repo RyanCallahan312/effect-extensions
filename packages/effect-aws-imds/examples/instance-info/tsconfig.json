@@ -6,7 +6,10 @@
       {
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": ["effect/http/FetchHttpClient"]
+        "allowedUnstableApis": [
+          "@effect/platform-node/NodeRuntime#runMain",
+          "effect/http/FetchHttpClient"
+        ]
       }
     ]
   },

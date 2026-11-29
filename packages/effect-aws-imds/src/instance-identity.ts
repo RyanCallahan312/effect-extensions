@@ -3,7 +3,7 @@ import { Cache, Context, Duration, Effect, Layer, Schema } from "effect";
 import { AwsImds, decodeAt } from "./aws-imds.ts";
 import type { AwsImdsError } from "./aws-imds.ts";
 import { IdentityDocument } from "./identity-document.ts";
-import { cacheOnSuccess } from "./internal.ts";
+import { cacheSuccessfulRead } from "./internal.ts";
 
 const IDENTITY_DOCUMENT_PATH = "/latest/dynamic/instance-identity/document";
 
@@ -40,10 +40,10 @@ class InstanceIdentity extends Context.Service<
             Effect.withSpan("InstanceIdentity.resolve")
           );
 
-        const documents = yield* Cache.makeWith(() => resolve, {
-          capacity: 1,
-          timeToLive: cacheOnSuccess(Duration.infinity),
-        });
+        const documents = yield* cacheSuccessfulRead(
+          resolve,
+          Duration.infinity
+        );
 
         return InstanceIdentity.of({
           document: Cache.get(documents, IDENTITY_DOCUMENT_PATH),

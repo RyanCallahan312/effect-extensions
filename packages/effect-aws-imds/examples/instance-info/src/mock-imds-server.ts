@@ -3,22 +3,24 @@
  *
  *   MOCK_IMDS_PORT=1338 MOCK_IMDS_SCENARIO=flaky bun run mock
  */
-import { Schema } from "effect";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import { Config, Console, Effect } from "effect";
 
 import { Scenario, startMockImds } from "./mock-imds.ts";
 
-const scenario = Schema.decodeUnknownSync(Scenario)(
-  process.env.MOCK_IMDS_SCENARIO ?? "healthy"
+NodeRuntime.runMain(
+  Effect.gen(function* serve() {
+    const scenario = yield* Config.schema(Scenario, "MOCK_IMDS_SCENARIO").pipe(
+      Config.withDefault("healthy")
+    );
+
+    const port = yield* Config.Int("MOCK_IMDS_PORT").pipe(
+      Config.withDefault(1338)
+    );
+
+    const mock = yield* startMockImds(scenario, port);
+    yield* Console.log(`Mock IMDS (${scenario}) listening on ${mock.url}`);
+
+    return yield* Effect.never;
+  }).pipe(Effect.scoped)
 );
-
-const port = Schema.decodeSync(Schema.FiniteFromString.check(Schema.isInt()))(
-  process.env.MOCK_IMDS_PORT ?? "1338"
-);
-
-const mock = await startMockImds(scenario, port);
-
-process.stdout.write(`Mock IMDS (${scenario}) listening on ${mock.url}\n`);
-
-process.once("SIGINT", () => {
-  void mock.close();
-});

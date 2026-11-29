@@ -10,7 +10,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { Option, Schema } from "effect";
+import { Clock, Effect, Latch, Option, Schema } from "effect";
 
 /**
  * - `healthy`: every request succeeds.
@@ -42,7 +42,7 @@ interface MockImds {
   readonly url: string;
   readonly port: number;
   readonly requests: readonly MockImdsRequest[];
-  readonly close: () => Promise<void>;
+  readonly stalled: Effect.Effect<void>;
 }
 
 const TOKEN_PATH = "/latest/api/token";
@@ -88,7 +88,7 @@ const TtlSeconds = Schema.FiniteFromString.check(
 
 const decodeTtl = Schema.decodeUnknownOption(TtlSeconds);
 
-const decodeAddress = Schema.decodeUnknownSync(
+const decodeAddress = Schema.decodeUnknownEffect(
   Schema.Struct({ port: Schema.Int })
 );
 
@@ -105,8 +105,13 @@ const identityDocumentBody = (scenario: Scenario) =>
       : identityDocument
   );
 
-/** Starts a mock IMDS on `127.0.0.1`. Port `0` picks a free port. */
-const startMockImds = async (scenario: Scenario = "healthy", port = 0) => {
+/** Serves on loopback until the caller's scope closes. Port `0` picks a free port. */
+const startMockImds = Effect.fnUntraced(function* startMockImds(
+  scenario: Scenario = "healthy",
+  port = 0
+) {
+  const clock = yield* Clock.Clock;
+  const stalled = yield* Latch.make();
   const requests: MockImdsRequest[] = [];
   const tokens = new Map<string, { expiresAt: number; reads: number }>();
   let issued = 0;
@@ -134,7 +139,10 @@ const startMockImds = async (scenario: Scenario = "healthy", port = 0) => {
   const issueToken = (ttlSeconds: number) => {
     issued += 1;
     const token = `mock-token-${issued}`;
-    tokens.set(token, { expiresAt: Date.now() + ttlSeconds * 1000, reads: 0 });
+    tokens.set(token, {
+      expiresAt: clock.currentTimeMillisUnsafe() + ttlSeconds * 1000,
+      reads: 0,
+    });
 
     return token;
   };
@@ -142,7 +150,10 @@ const startMockImds = async (scenario: Scenario = "healthy", port = 0) => {
   const isLive = (token: string | undefined) => {
     const entry = token === undefined ? undefined : tokens.get(token);
 
-    if (entry === undefined || entry.expiresAt <= Date.now()) {
+    if (
+      entry === undefined ||
+      entry.expiresAt <= clock.currentTimeMillisUnsafe()
+    ) {
       return false;
     }
 
@@ -182,6 +193,7 @@ const startMockImds = async (scenario: Scenario = "healthy", port = 0) => {
         token: header(request, "x-aws-ec2-metadata-token"),
         ttl: header(request, "x-aws-ec2-metadata-token-ttl-seconds"),
       });
+      stalled.openUnsafe();
 
       return;
     }
@@ -235,24 +247,29 @@ const startMockImds = async (scenario: Scenario = "healthy", port = 0) => {
     }
   });
 
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
+  yield* Effect.acquireRelease(
+    Effect.tryPromise(() =>
+      once(server.listen(port, "127.0.0.1"), "listening")
+    ),
+    () =>
+      Effect.callback((resume) => {
+        server.close((error) =>
+          resume(error ? Effect.die(error) : Effect.void)
+        );
+        // A "hang" request would otherwise keep the close callback waiting forever.
+        server.closeAllConnections();
+      })
+  );
 
-  const address = decodeAddress(server.address());
+  const address = yield* decodeAddress(server.address());
 
-  const mock: MockImds = {
-    close: async () => {
-      server.closeAllConnections();
-      server.close();
-      await once(server, "close");
-    },
+  return {
     port: address.port,
     requests,
+    stalled: stalled.await,
     url: `http://127.0.0.1:${address.port}`,
-  };
-
-  return mock;
-};
+  } satisfies MockImds;
+});
 
 export { identityDocument, Scenario, startMockImds };
 

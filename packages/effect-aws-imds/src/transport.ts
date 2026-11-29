@@ -29,12 +29,15 @@ const imdsTransport =
   (settings: AwsImdsSettings) =>
   <E, R>(client: HttpClient.HttpClient.With<E, R>) =>
     client.pipe(
+      HttpClient.withScope,
       HttpClient.mapRequest(HttpClientRequest.prependUrl(settings.endpoint)),
       HttpClient.filterStatusOk,
       // HTTP responses memoize their text, so callers can read it again after
       // the complete download has succeeded within the attempt's deadline.
       HttpClient.tap((response) => response.text),
       HttpClient.transformResponse(Effect.timeout(settings.attemptTimeout)),
+      // Release unread error bodies before retrying or returning a terminal status.
+      HttpClient.transformResponse(Effect.scoped),
       HttpClient.retryTransient({
         schedule: settings.retrySchedule,
         // Reading the text body can fail after headers have already arrived.
