@@ -4,9 +4,10 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { useEffect, useRef, useState } from "react";
 
+import { useComponentRunner } from "../../../use-component-runner.ts";
 import {
   getNote,
   renameNote,
@@ -67,6 +68,7 @@ type Attempt = { input: RenameInput; recover: boolean } & (
 export const Route = createFileRoute("/")({
   component: () => {
     const hydrated = useHydrated();
+    const run = useComponentRunner();
     const note = Route.useLoaderData();
     const router = useRouter();
     const [recoverMissing, setRecoverMissing] = useState(false);
@@ -84,35 +86,42 @@ export const Route = createFileRoute("/")({
       }
     }, [attempt]);
 
-    const runRename = async (input: RenameInput, recover: boolean) => {
+    const runRename = (input: RenameInput, recover: boolean) => {
       setAttempt({ input, recover, state: "pending" });
 
-      try {
-        const outcome = await (recover ? renameIfPresent : rename)({
-          data: input,
-        });
+      return run(
+        Effect.tryPromise((signal) =>
+          (recover ? renameIfPresent : rename)({ data: input, signal })
+        ).pipe(
+          Effect.tap(() =>
+            Effect.tryPromise(() => router.invalidate({ sync: true }))
+          ),
+          Effect.match({
+            onFailure: ({ cause }) => {
+              const failure = Schema.is(Failure)(cause)
+                ? { ...cause, message: cause.message }
+                : { message: String(cause) };
 
-        await router.invalidate({ sync: true });
-        setAttempt({
-          input,
-          message: outcome.saved ? "Saved" : "Skipped missing note",
-          payload: JSON.stringify(outcome, null, 2),
-          recover,
-          state: "success",
-        });
-      } catch (error) {
-        const failure = Schema.is(Failure)(error)
-          ? { ...error, message: error.message }
-          : { message: String(error) };
-
-        setAttempt({
-          input,
-          message: failure.message,
-          payload: JSON.stringify(failure, null, 2),
-          recover,
-          state: "failure",
-        });
-      }
+              setAttempt({
+                input,
+                message: failure.message,
+                payload: JSON.stringify(failure, null, 2),
+                recover,
+                state: "failure",
+              });
+            },
+            onSuccess: (outcome) => {
+              setAttempt({
+                input,
+                message: outcome.saved ? "Saved" : "Skipped missing note",
+                payload: JSON.stringify(outcome, null, 2),
+                recover,
+                state: "success",
+              });
+            },
+          })
+        )
+      );
     };
 
     return (
@@ -183,9 +192,10 @@ export const Route = createFileRoute("/")({
               <code>crash</code>.
             </p>
             <form
-              onSubmit={async (event) => {
+              onSubmit={(event) => {
                 event.preventDefault();
-                await runRename({ id, title }, recoverMissing);
+
+                return runRename({ id, title }, recoverMissing);
               }}
             >
               <fieldset disabled={!hydrated || pending}>
@@ -335,5 +345,5 @@ export const Route = createFileRoute("/")({
       </>
     );
   },
-  loader: () => getNote(),
+  loader: ({ abortController }) => getNote({ signal: abortController.signal }),
 });

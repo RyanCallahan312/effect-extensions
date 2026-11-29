@@ -1,4 +1,15 @@
-import { expect, test } from "./fixtures.ts";
+import { expect } from "@playwright/test";
+import type { Locator, Page, Response } from "@playwright/test";
+import { Effect } from "effect";
+
+import { clickForResponse, readRenderedJson, test } from "./fixtures.ts";
+
+const isMutation = (response: Response) =>
+  response.url().includes("/_serverFn/") &&
+  response.request().method() === "POST";
+
+const submitMutation = (page: Page, save: Locator) =>
+  clickForResponse(page, isMutation, save);
 
 test("mobile presets bring the actual result into view without horizontal overflow", async ({
   page,
@@ -22,10 +33,15 @@ test("scenario buttons display exact public failures, recovery, and successful s
 }) => {
   await page.goto("/");
   const status = page.getByRole("status", { name: "Request status" });
+  const saveStatus = page.getByRole("status", { name: "Save status" });
+  const savedTitle = page.getByLabel("Saved title");
+  const recovery = page.getByLabel("Recover missing notes with catchTag");
+  const payload = page.getByLabel("Response payload");
   await expect(status).toHaveText("Ready");
-  const before = (await page.getByLabel("Saved title").textContent()) ?? "";
 
-  // oxlint-disable eslint/no-await-in-loop -- These scenarios must run sequentially against the same service state to verify failure/recovery transitions.
+  const before = (await savedTitle.textContent()) ?? "";
+
+  // oxlint-disable eslint/no-await-in-loop -- Run scenarios sequentially against the same service state.
   for (const scenario of [
     {
       id: "1",
@@ -52,25 +68,18 @@ test("scenario buttons display exact public failures, recovery, and successful s
       .click();
     await expect(status).toHaveText("Failure");
     await expect(page.getByRole("alert")).toHaveText(scenario.payload.message);
-    expect(
-      JSON.parse(
-        (await page.getByLabel("Response payload").textContent()) ?? ""
-      )
-    ).toEqual(scenario.payload);
-    expect(
-      JSON.parse((await page.getByLabel("Submitted input").textContent()) ?? "")
-    ).toEqual({ id: scenario.id, title: scenario.title });
+    expect(await readRenderedJson(payload)).toEqual(scenario.payload);
+    expect(await readRenderedJson(page.getByLabel("Submitted input"))).toEqual({
+      id: scenario.id,
+      title: scenario.title,
+    });
     await expect(page.getByLabel("Note ID")).toHaveValue(scenario.id);
     await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
       scenario.title
     );
-    await expect(page.getByLabel("Saved title")).toHaveText(before);
-    await expect(
-      page.getByLabel("Recover missing notes with catchTag")
-    ).not.toBeChecked();
-    await expect(page.getByRole("status", { name: "Save status" })).toHaveCount(
-      0
-    );
+    await expect(savedTitle).toHaveText(before);
+    await expect(recovery).not.toBeChecked();
+    await expect(saveStatus).toHaveCount(0);
     await expect(page.locator("body")).not.toContainText(
       "services-private-diagnostic"
     );
@@ -81,16 +90,13 @@ test("scenario buttons display exact public failures, recovery, and successful s
     .getByRole("button", { exact: true, name: "Recover missing note" })
     .click();
   await expect(status).toHaveText("Success");
-  await expect(page.getByRole("status", { name: "Save status" })).toHaveText(
-    "Skipped missing note"
-  );
-  expect(
-    JSON.parse((await page.getByLabel("Response payload").textContent()) ?? "")
-  ).toEqual({ saved: false, title: null });
-  await expect(
-    page.getByLabel("Recover missing notes with catchTag")
-  ).toBeChecked();
-  await expect(page.getByLabel("Saved title")).toHaveText(before);
+  await expect(saveStatus).toHaveText("Skipped missing note");
+  expect(await readRenderedJson(payload)).toEqual({
+    saved: false,
+    title: null,
+  });
+  await expect(recovery).toBeChecked();
+  await expect(savedTitle).toHaveText(before);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(
     page.getByText("POST · renameNoteIfPresent", { exact: true })
@@ -99,97 +105,77 @@ test("scenario buttons display exact public failures, recovery, and successful s
   await page
     .getByRole("button", { exact: true, name: "Successful save" })
     .click();
-  await expect(page.getByRole("status", { name: "Save status" })).toHaveText(
-    "Saved"
-  );
-  expect(
-    JSON.parse((await page.getByLabel("Response payload").textContent()) ?? "")
-  ).toEqual({ saved: true, title: "Saved from a preset" });
-  await expect(
-    page.getByLabel("Recover missing notes with catchTag")
-  ).not.toBeChecked();
-  await expect(page.getByLabel("Saved title")).toHaveText(
-    "Saved from a preset"
-  );
+  await expect(saveStatus).toHaveText("Saved");
+  expect(await readRenderedJson(payload)).toEqual({
+    saved: true,
+    title: "Saved from a preset",
+  });
+  await expect(recovery).not.toBeChecked();
+  await expect(savedTitle).toHaveText("Saved from a preset");
   await page.reload();
-  await expect(page.getByLabel("Saved title")).toHaveText(
-    "Saved from a preset"
-  );
+  await expect(savedTitle).toHaveText("Saved from a preset");
 });
 
 test("mutates the service, refreshes the loader, and persists across reloads", async ({
   page,
   request,
+  run,
 }) => {
   await page.goto("/");
   const save = page.getByRole("button", { name: "Save note" });
+  const savedTitle = page.getByLabel("Saved title");
   await expect(save).toBeEnabled();
   await page.getByLabel("Title", { exact: true }).fill("Saved by the browser");
 
-  const rpc = page.waitForResponse(
-    (response) =>
-      response.url().includes("/_serverFn/") &&
-      response.request().method() === "POST"
-  );
+  const response = await run(submitMutation(page, save));
 
-  await save.click();
-  const response = await rpc;
   expect(response.ok()).toBe(true);
   expect(await response.text()).toContain("Saved by the browser");
   await expect(page.getByRole("status", { name: "Save status" })).toHaveText(
     "Saved"
   );
-  await expect(page.getByLabel("Saved title")).toHaveText(
-    "Saved by the browser"
-  );
+  await expect(savedTitle).toHaveText("Saved by the browser");
 
   const document = await request.get("/");
   expect(document.ok()).toBe(true);
   expect(await document.text()).toContain("Saved by the browser");
   await page.reload();
-  await expect(page.getByLabel("Saved title")).toHaveText(
-    "Saved by the browser"
-  );
+  await expect(savedTitle).toHaveText("Saved by the browser");
 });
 
 test("catchTag turns a missing note into a successful skip and still allows mutations", async ({
   page,
+  run,
 }) => {
   await page.goto("/");
   const save = page.getByRole("button", { name: "Save note" });
+  const saveStatus = page.getByRole("status", { name: "Save status" });
+  const savedTitle = page.getByLabel("Saved title");
+  const recovery = page.getByLabel("Recover missing notes with catchTag");
+  const title = page.getByLabel("Title", { exact: true });
   await expect(save).toBeEnabled();
-  const before = await page.getByLabel("Saved title").textContent();
+
+  const before = await savedTitle.textContent();
+
   expect(before).not.toBeNull();
-  await page.getByLabel("Recover missing notes with catchTag").check();
+  await recovery.check();
   await page.getByLabel("Note ID").fill("missing");
-  await page.getByLabel("Title", { exact: true }).fill("Saved after recovery");
+  await title.fill("Saved after recovery");
 
-  const rpc = page.waitForResponse(
-    (response) =>
-      response.url().includes("/_serverFn/") &&
-      response.request().method() === "POST"
-  );
+  const response = await run(submitMutation(page, save));
 
-  await save.click();
-  const response = await rpc;
   expect(response.ok()).toBe(true);
-  await expect(page.getByRole("status", { name: "Save status" })).toHaveText(
-    "Skipped missing note"
-  );
+  await expect(saveStatus).toHaveText("Skipped missing note");
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await expect(page.getByLabel("Saved title")).toHaveText(before ?? "");
+  await expect(savedTitle).toHaveText(before ?? "");
   await page.reload();
-  await expect(page.getByLabel("Saved title")).toHaveText(before ?? "");
+  await expect(savedTitle).toHaveText(before ?? "");
   await expect(save).toBeEnabled();
-  await page.getByLabel("Recover missing notes with catchTag").check();
-  await page.getByLabel("Title", { exact: true }).fill("Saved after recovery");
+  await recovery.check();
+  await title.fill("Saved after recovery");
   await save.click();
-  await expect(page.getByRole("status", { name: "Save status" })).toHaveText(
-    "Saved"
-  );
-  await expect(page.getByLabel("Saved title")).toHaveText(
-    "Saved after recovery"
-  );
+  await expect(saveStatus).toHaveText("Saved");
+  await expect(savedTitle).toHaveText("Saved after recovery");
 });
 
 for (const scenario of [
@@ -199,8 +185,11 @@ for (const scenario of [
   test(`catchTag does not swallow a ${scenario.name}`, async ({ page }) => {
     await page.goto("/");
     const save = page.getByRole("button", { name: "Save note" });
+    const savedTitle = page.getByLabel("Saved title");
     await expect(save).toBeEnabled();
-    const before = await page.getByLabel("Saved title").textContent();
+
+    const before = await savedTitle.textContent();
+
     expect(before).not.toBeNull();
     await page.getByLabel("Recover missing notes with catchTag").check();
     await page.getByLabel("Title", { exact: true }).fill(scenario.title);
@@ -210,7 +199,7 @@ for (const scenario of [
       0
     );
     await page.reload();
-    await expect(page.getByLabel("Saved title")).toHaveText(before ?? "");
+    await expect(savedTitle).toHaveText(before ?? "");
   });
 }
 
@@ -231,23 +220,21 @@ for (const scenario of [
 ]) {
   test(`handles ${scenario.name} without leaking diagnostics or mutating state`, async ({
     page,
+    run,
   }) => {
     await page.goto("/");
     const save = page.getByRole("button", { name: "Save note" });
+    const savedTitle = page.getByLabel("Saved title");
     await expect(save).toBeEnabled();
-    const before = await page.getByLabel("Saved title").textContent();
+
+    const before = await savedTitle.textContent();
+
     expect(before).not.toBeNull();
     await page.getByLabel("Note ID").fill(scenario.id);
     await page.getByLabel("Title", { exact: true }).fill(scenario.title);
 
-    const rpc = page.waitForResponse(
-      (response) =>
-        response.url().includes("/_serverFn/") &&
-        response.request().method() === "POST"
-    );
+    const response = await run(submitMutation(page, save));
 
-    await save.click();
-    const response = await rpc;
     const body = await response.text();
     expect(body).not.toContain("services-private-diagnostic");
 
@@ -257,26 +244,40 @@ for (const scenario of [
     }
 
     await expect(page.getByRole("alert")).toHaveText(scenario.message);
-    await expect(page.getByLabel("Saved title")).toHaveText(before ?? "");
+    await expect(savedTitle).toHaveText(before ?? "");
     await page.reload();
-    await expect(page.getByLabel("Saved title")).toHaveText(before ?? "");
+    await expect(savedTitle).toHaveText(before ?? "");
   });
 }
 
-test("keeps service implementation out of delivered browser JavaScript", async ({
+test("keeps service implementation out of delivered browser JavaScript", ({
   page,
-}) => {
-  const scripts: Promise<string>[] = [];
-  page.on("response", (response) => {
-    if (response.request().resourceType() === "script" && response.ok()) {
-      scripts.push(response.text());
-    }
-  });
-  await page.goto("/");
-  await expect(page.getByRole("button", { name: "Save note" })).toBeEnabled();
-  const sources = await Promise.all(scripts);
-  const source = sources.join("\n");
-  expect(scripts.length).toBeGreaterThan(0);
-  expect(source).not.toContain("services-private-diagnostic");
-  expect(source).not.toContain("example/Notes");
-});
+  run,
+}) =>
+  run(
+    Effect.gen(function* deliveredScripts() {
+      const scripts: Response[] = [];
+
+      const record = (response: Response) => {
+        if (response.request().resourceType() === "script" && response.ok()) {
+          scripts.push(response);
+        }
+      };
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() => page.on("response", record)),
+        () => Effect.sync(() => page.off("response", record))
+      );
+      yield* Effect.tryPromise(() => page.goto("/"));
+      yield* Effect.tryPromise(() =>
+        expect(page.getByRole("button", { name: "Save note" })).toBeEnabled()
+      );
+      expect(scripts.length).toBeGreaterThan(0);
+
+      for (const script of scripts) {
+        const source = yield* Effect.tryPromise(() => script.text());
+        expect(source).not.toContain("services-private-diagnostic");
+        expect(source).not.toContain("example/Notes");
+      }
+    }).pipe(Effect.scoped)
+  ));
