@@ -12,8 +12,15 @@
         "name": "@effect/language-service",
         "namespaceImportPackages": ["effect", "@effect/*"],
         "allowedUnstableApis": [
+          "@effect/platform-node/NodeFileSystem#layer",
+          "@effect/platform-node/NodeHttpServer#make",
+          "@effect/platform-node-shared/NodeFileSystem#layer",
           "@effect/vitest",
           "effect/ErrorReporter",
+          "effect/FileSystem#FileSystem",
+          "effect/http/FetchHttpClient#layer",
+          "effect/http/HttpClient",
+          "effect/http/HttpServer#formatAddress",
           "effect/http/HttpServerRequest",
           "effect/Effect#withErrorReporting"
         ]

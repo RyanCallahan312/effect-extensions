@@ -1,5 +1,8 @@
-import type { Effect, Scope } from "effect";
+import { Context } from "effect";
+import type { Effect, Ref, Scope } from "effect";
 import type { HttpServerRequest } from "effect/http";
+
+import type { FailureReport } from "./effect-middleware.ts";
 
 /**
  * Native middleware-context key shared by the compiler bridge and runtime owner.
@@ -16,11 +19,20 @@ export const executionKey = "@rc312/tss-effect-serverfn/execution";
  */
 export type RequestServices = Scope.Scope | HttpServerRequest.HttpServerRequest;
 
+/** Per-call phase shared by the compiler bridge and post-cleanup failure projection. @internal */
+export class ExecutionPhase extends Context.Service<
+  ExecutionPhase,
+  Ref.Ref<FailureReport["phase"]>
+>()("@rc312/tss-effect-serverfn/ExecutionPhase") {}
+
 /**
  * Request-local execution contract used by generated handlers.
  *
  * Phase notifications occur inside the running Effect immediately before each
- * stage. Calls to `run` are rejected after the enclosing native middleware ends.
+ * stage. Returning from native middleware rejects new calls and callers still
+ * waiting for configuration or runtime acquisition, without cancelling the
+ * shared layer build. Admitted work is interruptible until the handler Effect
+ * exits. Request-Scope cleanup and failure projection still run to completion.
  *
  * @template R - Services supplied by the application runtime.
  * @internal
@@ -29,11 +41,7 @@ export interface ExecutionCapability<R> {
   readonly [executionKey]: {
     /** Run scoped work and await cleanup before resolving or rejecting the Promise. */
     readonly run: <A, E>(
-      program: Effect.Effect<A, E, R | RequestServices>
+      program: Effect.Effect<A, E, R | RequestServices | ExecutionPhase>
     ) => Promise<A>;
-    /** Classify subsequent failures as input-decoding failures. */
-    readonly beginInput: () => void;
-    /** Classify subsequent failures as handler-execution failures. */
-    readonly beginExecution: () => void;
   };
 }
