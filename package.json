@@ -24,11 +24,11 @@
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
-    "@effect/platform-node": "4.1.7",
+    "@effect/platform-node": "4.2.0",
     "@effect/tsgo": "0.67.5",
     "@oxlint/plugins": "1.88.0",
     "@types/node": "^26.6.5",
-    "effect": "^4.1.7",
+    "effect": "^4.2.0",
     "oxfmt": "^0.73.0",
     "oxlint": "1.88.0",
     "turbo": "^2.11.8",

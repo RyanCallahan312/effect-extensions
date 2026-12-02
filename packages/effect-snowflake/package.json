@@ -1,6 +1,6 @@
 {
   "name": "@rc312/effect-snowflake",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Effect 4 effect/sql SqlClient for Snowflake over Apache Arrow ADBC, with a connection pool, lossless type mapping, and an Arrow surface.",
   "license": "MIT",
   "repository": {
@@ -53,8 +53,8 @@
   },
   "devDependencies": {
     "@apache-arrow/adbc-driver-manager": "~0.24.0",
-    "@effect/platform-node": "4.1.7",
-    "@effect/vitest": "^4.1.7",
+    "@effect/platform-node": "4.2.0",
+    "@effect/vitest": "^4.2.0",
     "@types/node": "^26.6.5",
     "@vitest/coverage-v8": "5.0.4",
     "vitest": "^5.0.4"
@@ -62,7 +62,7 @@
   "peerDependencies": {
     "@apache-arrow/adbc-driver-manager": "~0.24.0",
     "apache-arrow": "^21.2.0",
-    "effect": "^4.1.7"
+    "effect": "^4.2.0"
   },
   "peerDependenciesMeta": {
     "@apache-arrow/adbc-driver-manager": {
