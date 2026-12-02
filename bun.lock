@@ -20,7 +20,7 @@
     },
     "packages/effect-aws-imds": {
       "name": "@rc312/effect-aws-imds",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "devDependencies": {
         "@effect/platform-node": "4.2.0",
         "@effect/vitest": "^4.2.0",
@@ -47,7 +47,7 @@
     },
     "packages/effect-snowflake": {
       "name": "@rc312/effect-snowflake",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "devDependencies": {
         "@apache-arrow/adbc-driver-manager": "~0.24.0",
         "@effect/platform-node": "4.2.0",
@@ -67,7 +67,7 @@
     },
     "packages/tss-effect-serverfn": {
       "name": "@rc312/tss-effect-serverfn",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "dependencies": {
         "@babel/core": "^7.29.7",
         "@babel/types": "^7.29.8",

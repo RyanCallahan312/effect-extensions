@@ -1,5 +1,11 @@
 # @rc312/tss-effect-serverfn
 
+## 0.3.1
+
+### Patch Changes
+
+- 81894ec: Raise the minimum supported Effect version to 4.2.0 and update the Effect Node platform and Vitest integrations to 4.2.0.
+
 ## 0.3.0
 
 ### Minor Changes
