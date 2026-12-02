@@ -47,7 +47,7 @@
     },
     "packages/effect-snowflake": {
       "name": "@rc312/effect-snowflake",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "devDependencies": {
         "@apache-arrow/adbc-driver-manager": "~0.24.0",
         "@effect/platform-node": "4.1.7",
