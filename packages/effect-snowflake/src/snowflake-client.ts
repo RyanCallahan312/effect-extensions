@@ -23,15 +23,15 @@
  * @since 0.4.0
  */
 import type { DataType } from "apache-arrow";
-import { Config, Context, Effect, Exit, Layer, Scope, pipe } from "effect";
+import { Config, Context, Effect, Exit, Layer, Scope } from "effect";
 import type { Duration, Redacted } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
-import { layer as driverLayer } from "./adbc-driver.ts";
-import type { AdbcDriver } from "./adbc-driver.ts";
+import type { AdbcDriver } from "./internal/adbc-driver.ts";
+import { layer as driverLayer } from "./internal/adbc-node.ts";
 import * as InternalArrow from "./internal/arrow.ts";
 import * as Compiler from "./internal/compiler.ts";
 import * as Dialect from "./internal/dialect.ts";
@@ -532,9 +532,21 @@ export const make = Effect.fnUntraced(function* makeClient(
   return Object.assign(snowflake, { safe: snowflake });
 });
 
-const contextOf = (client: Client) =>
-  Context.make(SnowflakeClient, client).pipe(
-    Context.add(SqlClient.SqlClient, client)
+const layerFrom = <E>(
+  acquire: Effect.Effect<
+    Client,
+    E,
+    Scope.Scope | Reactivity.Reactivity | AdbcDriver
+  >
+) =>
+  acquire.pipe(
+    Effect.map((client) =>
+      Context.make(SnowflakeClient, client).pipe(
+        Context.add(SqlClient.SqlClient, client)
+      )
+    ),
+    Layer.effectContext,
+    Layer.provide(Reactivity.layer)
   );
 
 /**
@@ -545,9 +557,7 @@ const contextOf = (client: Client) =>
 export const layerWithDriver = (
   config: SnowflakeClientConfig
 ): Layer.Layer<SqlClient.SqlClient | SnowflakeClient, SqlError, AdbcDriver> =>
-  Layer.effectContext(pipe(make(config), Effect.map(contextOf))).pipe(
-    Layer.provide(Reactivity.layer)
-  );
+  layerFrom(make(config));
 
 /**
  * As {@link layerWithDriver}, reading the config when the layer is built.
@@ -559,10 +569,7 @@ export const layerConfigWithDriver = (
   SqlClient.SqlClient | SnowflakeClient,
   Config.ConfigError | SqlError,
   AdbcDriver
-> =>
-  Layer.effectContext(
-    Config.unwrap(config).pipe(Effect.flatMap(make), Effect.map(contextOf))
-  ).pipe(Layer.provide(Reactivity.layer));
+> => layerFrom(Effect.flatMap(Config.unwrap(config), make));
 
 /**
  * Provide `SnowflakeClient` and `SqlClient` with the standard ADBC driver.

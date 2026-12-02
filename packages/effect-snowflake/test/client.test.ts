@@ -765,14 +765,14 @@ describe("SnowflakeClient layers", () => {
           SqlClient.SqlClient.pipe(
             Effect.map((sql) => ({ read: sql`SELECT r` }))
           )
-        ),
+        ).pipe(Layer.provide(live)),
         Layer.effect(
           Writer,
           SqlClient.SqlClient.pipe(
             Effect.map((sql) => ({ write: sql`SELECT w` }))
           )
-        )
-      ).pipe(Layer.provide(live));
+        ).pipe(Layer.provide(live))
+      );
 
       yield* Effect.all([
         Reader.pipe(Effect.flatMap((reader) => reader.read)),

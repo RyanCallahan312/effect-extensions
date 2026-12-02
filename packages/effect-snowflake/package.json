@@ -51,10 +51,8 @@
     "example:composition": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/composition.js",
     "example:migrator": "bun run build:examples && node --env-file-if-exists=.env .cache/examples/examples/migrator.js"
   },
-  "dependencies": {
-    "@apache-arrow/adbc-driver-manager": "~0.24.0"
-  },
   "devDependencies": {
+    "@apache-arrow/adbc-driver-manager": "~0.24.0",
     "@effect/platform-node": "4.1.7",
     "@effect/vitest": "^4.1.7",
     "@types/node": "^26.6.5",
@@ -62,8 +60,14 @@
     "vitest": "^5.0.4"
   },
   "peerDependencies": {
+    "@apache-arrow/adbc-driver-manager": "~0.24.0",
     "apache-arrow": "^21.2.0",
     "effect": "^4.1.7"
+  },
+  "peerDependenciesMeta": {
+    "@apache-arrow/adbc-driver-manager": {
+      "optional": true
+    }
   },
   "engines": {
     "node": ">=22.19.0"

@@ -53,8 +53,8 @@ import {
 } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 
-import type { Connection, Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
+import type { Connection, Database } from "./adbc-driver.ts";
 import { callNative, initialState, shutdown } from "./native.ts";
 import type {
   CancelTarget,

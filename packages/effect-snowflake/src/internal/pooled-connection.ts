@@ -47,15 +47,15 @@ import type { Result } from "effect";
 import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
 
+import { SnowflakeOperation } from "../operations.ts";
+import type { SnowflakeOperationLabel } from "../operations.ts";
+import * as SnowflakeTypes from "../snowflake-types.ts";
 import type {
   Cancellable,
   Connection as NativeConnection,
   Database,
   Statement,
-} from "../adbc-driver.ts";
-import { SnowflakeOperation } from "../operations.ts";
-import type { SnowflakeOperationLabel } from "../operations.ts";
-import * as SnowflakeTypes from "../snowflake-types.ts";
+} from "./adbc-driver.ts";
 import * as Canceller from "./cancellation.ts";
 import type { ConnectionSettings } from "./config.ts";
 import {

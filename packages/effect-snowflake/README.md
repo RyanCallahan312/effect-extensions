@@ -10,22 +10,25 @@ An [`effect/sql`](https://effect.website/docs/v4/api/effect/sql) `SqlClient` for
 
 To try this checkout before publication, run `bun install && bun run --cwd packages/effect-snowflake build` from the repository root. See the [runnable examples](#runnable-examples).
 
-To install the 0.4.x API from npm:
+Install the client and its required peers for **Node.js 22.19 or newer**.
 
 ```sh
-bun add '@rc312/effect-snowflake@^0.4.1' 'effect@^4.1.7' 'apache-arrow@^21.2.0'
+bun add @rc312/effect-snowflake 'effect@^4.1.7' 'apache-arrow@^21.2.0'
 ```
 
-This is a server-only package for **Node.js 22.19 or newer**. It bundles the ADBC driver manager (`@apache-arrow/adbc-driver-manager` 0.24.x), while the Snowflake ADBC driver itself is a native shared library installed separately:
+These packages are sufficient for applications that supply their own driver. See [Custom drivers and tests](#custom-drivers-and-tests).
+
+For the standard driver used by `SnowflakeClient.layer` and `layerConfig`, also install the optional Node driver manager and the Snowflake native shared library. If you are upgrading from 0.4.x with the standard driver, add the manager to your application's runtime dependencies.
 
 ```sh
+bun add '@apache-arrow/adbc-driver-manager@~0.24.0'
 npm install -g @columnar-tech/dbc
 dbc install snowflake
 ```
 
 Key runtime requirements:
 
-- **Driver discovery:** By default, the client loads the `snowflake` driver via ADBC manifest search. Set `driver` to an absolute path to a driver library or manifest, or pass extra directories in `manifestSearchPaths`. Importing the package does not load the native addon; the first connection does.
+- **Driver discovery:** Building the standard client layer loads the Node addon and opens the ADBC database. If the manager is missing, the layer fails with operation `driver.load`. The manager finds `snowflake` via ADBC manifest search. Set `driver` to an absolute library or manifest path, or pass extra directories in `manifestSearchPaths`.
 - **`Date` and `Uint8Array` binds:** Require a Snowflake ADBC driver from [adbc-drivers/snowflake](https://github.com/adbc-drivers/snowflake) **go/v1.11.0 or newer**. Older drivers (including the Go driver shipped with `apache/arrow-adbc` through release 23) only accept boolean, integer, float, and string binds and reject other types with ADBC status `NotImplemented`. On older drivers, bind text and cast in SQL (see [Typed binds](#typed-binds)).
 - **libuv thread pool:** Every running native call holds a libuv thread. Start Node with `UV_THREADPOOL_SIZE` set to at least `maxConnections + 2` (see [Cancellation and shutdown](#cancellation-and-shutdown)).
 
@@ -521,7 +524,7 @@ Fibers holding connections are not interrupted; their next call fails with `clos
 
 None of the options below are implemented in this package; they document available mitigations and upstream paths:
 
-**(a) Upstream native cancel in the ADBC Node binding.** Snowflake's Go ADBC driver implements `AdbcStatementCancel`, which cancels the call's Go context and asks Snowflake to abort the query (read from source; not run). Exposing it to Node requires a `cancel()` method in `arrow-adbc`'s JS binding. Two locks blocked this: the Rust driver manager's cancel lock ([apache/arrow-adbc#4817](https://github.com/apache/arrow-adbc/issues/4817), fixed in [#4858](https://github.com/apache/arrow-adbc/pull/4858) for ADBC 25) and the Node binding's own statement lock held during `executeQuery`. This package bundles driver manager 0.24.x and would need to upgrade once both are released.
+**(a) Upstream native cancel in the ADBC Node binding.** Snowflake's Go ADBC driver implements `AdbcStatementCancel`, which cancels the call's Go context and asks Snowflake to abort the query (read from source; not run). Exposing it to Node requires a `cancel()` method in `arrow-adbc`'s JS binding. Two locks blocked this: the Rust driver manager's cancel lock ([apache/arrow-adbc#4817](https://github.com/apache/arrow-adbc/issues/4817), fixed in [#4858](https://github.com/apache/arrow-adbc/pull/4858) for ADBC 25) and the Node binding's own statement lock held during `executeQuery`. The standard layer targets driver manager 0.24.x.
 
 Because the `AdbcDriver` seam already prefers a driver-supplied `cancel` (statement first, then connection) over the control session, a future binding can drop in via a custom driver layer (where `cancelStatement` stands in for the missing binding method):
 
@@ -827,7 +830,21 @@ const program = Effect.gen(function* () {
 
 ## Custom drivers and tests
 
-`SnowflakeClient.make`, `layerWithDriver`, and `layerConfigWithDriver` obtain the native driver from the `AdbcDriver` service instead of the default driver manager—useful for custom native loaders or deterministic tests against a fake driver. The seam uses minimal structural interfaces (`AdbcDriver.Database`, `Connection`, `Statement`). `AdbcDriver.open` must fail with a sanitized `SnowflakeError`.
+`SnowflakeClient.layerWithDriver` takes a plain config and requires an `AdbcDriver` service. Use `layerConfigWithDriver` for Effect `Config` values. Provide the driver where you assemble your application layers. For example, this composes the same standard driver used by `SnowflakeClient.layer`.
+
+```ts
+import { layer as adbcLayer } from "@rc312/effect-snowflake/AdbcDriver";
+import { layerWithDriver } from "@rc312/effect-snowflake/SnowflakeClient";
+import { Layer } from "effect";
+
+const SnowflakeLive = layerWithDriver({
+  account: "myorg-myaccount",
+}).pipe(Layer.provide(adbcLayer));
+```
+
+Use named subpath imports for tree shaking. Some bundlers retain the whole namespace when importing from the package root. The standard layer loads the manager with Node's module loader when the database opens, so deploy the manager in `node_modules` alongside the server bundle. Applications that control module loading can provide `AdbcDriver.layerFromModule(() => import("@apache-arrow/adbc-driver-manager"))`. Mark the manager as external when bundling that explicit import.
+
+Custom implementations and tests can omit the manager entirely. `SnowflakeClient.make` and both `*WithDriver` layers use your implementation of the structural `AdbcDriver.Database`, `Connection`, and `Statement` interfaces. A custom `open` must return a sanitized `SnowflakeError` on failure.
 
 ```ts
 import { AdbcDriver, SnowflakeClient } from "@rc312/effect-snowflake";

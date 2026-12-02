@@ -1,7 +1,7 @@
-import type { ConnectOptions } from "@apache-arrow/adbc-driver-manager";
 import { Redacted } from "effect";
 
 import type { SnowflakeClientConfig } from "../snowflake-client.ts";
+import type { ConnectOptions } from "./adbc-driver.ts";
 
 export const configuration = (
   options: SnowflakeClientConfig

@@ -17,7 +17,7 @@ import {
 import { TestClock } from "effect/testing";
 import { describe, expect } from "vitest";
 
-import { AdbcDriver } from "../src/adbc-driver.ts";
+import { AdbcDriver, layerFromModule } from "../src/adbc-driver.ts";
 import * as SnowflakePool from "../src/internal/pool.ts";
 import { SnowflakeOperation } from "../src/operations.ts";
 import type { SnowflakeClientConfig } from "../src/snowflake-client.ts";
@@ -753,6 +753,47 @@ describe("pool", () => {
       expectSanitized(failed);
       expect(scope.state).toEqual(initial);
     })
+  );
+
+  it.effect("sanitizes a module export getter that throws during load", () =>
+    Effect.gen(function* throwingExport() {
+      const driver = layerFromModule(() =>
+        Promise.resolve({
+          get AdbcDatabase(): never {
+            throw adbcError();
+          },
+        })
+      );
+
+      const failure = yield* SnowflakePool.make(options).pipe(
+        Effect.provide(driver),
+        Effect.flip
+      );
+
+      expect(failure).toBeInstanceOf(SqlError);
+      expect(failure.reason.operation).toBe(SnowflakeOperation.DriverLoad);
+      expect(failure.message).toBe("Snowflake driver.load failed");
+      expectSanitized(failure);
+    })
+  );
+
+  it.effect(
+    "classifies missing and non-constructible exports as driver.load",
+    () =>
+      Effect.gen(function* invalidExports() {
+        for (const module of [{}, { AdbcDatabase: () => ({}) }]) {
+          // @ts-expect-error -- A JavaScript loader can return a malformed module.
+          const driver = layerFromModule(() => module);
+
+          const failure = yield* SnowflakePool.make(options).pipe(
+            Effect.provide(driver),
+            Effect.flip
+          );
+
+          expect(failure.reason.operation).toBe(SnowflakeOperation.DriverLoad);
+          expect(failure.message).toBe("Snowflake driver.load failed");
+        }
+      })
   );
 
   it.effect("closes the database immediately if make is interrupted", () =>

@@ -48,10 +48,8 @@
     "packages/effect-snowflake": {
       "name": "@rc312/effect-snowflake",
       "version": "0.4.1",
-      "dependencies": {
-        "@apache-arrow/adbc-driver-manager": "~0.24.0",
-      },
       "devDependencies": {
+        "@apache-arrow/adbc-driver-manager": "~0.24.0",
         "@effect/platform-node": "4.1.7",
         "@effect/vitest": "^4.1.7",
         "@types/node": "^26.6.5",
@@ -59,9 +57,13 @@
         "vitest": "^5.0.4",
       },
       "peerDependencies": {
+        "@apache-arrow/adbc-driver-manager": "~0.24.0",
         "apache-arrow": "^21.2.0",
         "effect": "^4.1.7",
       },
+      "optionalPeers": [
+        "@apache-arrow/adbc-driver-manager",
+      ],
     },
     "packages/tss-effect-serverfn": {
       "name": "@rc312/tss-effect-serverfn",

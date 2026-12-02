@@ -36,11 +36,11 @@ import {
 } from "effect";
 import type { SqlError } from "effect/sql/SqlError";
 
-import { AdbcDriver } from "../adbc-driver.ts";
-import type { Connection, Database } from "../adbc-driver.ts";
 import { SnowflakeOperation } from "../operations.ts";
 import type { SnowflakeClientConfig } from "../snowflake-client.ts";
 import type { SnowflakeError } from "../snowflake-error.ts";
+import { AdbcDriver } from "./adbc-driver.ts";
+import type { Connection, Database } from "./adbc-driver.ts";
 import * as Canceller from "./cancellation.ts";
 import { resolvePoolConfig } from "./config.ts";
 import type { ResolvedPoolConfig } from "./config.ts";
