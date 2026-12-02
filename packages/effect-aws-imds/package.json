@@ -30,14 +30,14 @@
     "prepack": "bun run build"
   },
   "devDependencies": {
-    "@effect/platform-node": "4.1.7",
-    "@effect/vitest": "^4.1.7",
+    "@effect/platform-node": "4.2.0",
+    "@effect/vitest": "^4.2.0",
     "@types/node": "^26.6.5",
-    "effect": "^4.1.7",
+    "effect": "^4.2.0",
     "vitest": "^5.0.4"
   },
   "peerDependencies": {
-    "effect": "^4.1.7"
+    "effect": "^4.2.0"
   },
   "engines": {
     "node": ">=22.19.0"
