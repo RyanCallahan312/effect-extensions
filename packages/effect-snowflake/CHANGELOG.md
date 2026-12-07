@@ -1,5 +1,11 @@
 # @rc312/effect-snowflake
 
+## 0.5.2
+
+### Patch Changes
+
+- 5586e25: Raise the minimum supported Effect version to 4.2.1 and update the Effect Node platform and Vitest integrations to 4.2.1.
+
 ## 0.5.1
 
 ### Patch Changes

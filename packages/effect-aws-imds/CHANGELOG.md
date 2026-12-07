@@ -1,5 +1,11 @@
 # @rc312/effect-aws-imds
 
+## 0.2.4
+
+### Patch Changes
+
+- 5586e25: Raise the minimum supported Effect version to 4.2.1 and update the Effect Node platform and Vitest integrations to 4.2.1.
+
 ## 0.2.3
 
 ### Patch Changes
