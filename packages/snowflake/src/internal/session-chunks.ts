@@ -19,6 +19,7 @@ import { SessionError } from "./session-error.ts";
 import { traceResultStage } from "./tracing.ts";
 
 export interface SessionChunk {
+  readonly budget?: ChunkBytes | undefined;
   readonly rowCount: number;
   readonly compressedSize?: number | undefined;
   readonly uncompressedSize?: number | undefined;
@@ -208,9 +209,47 @@ const normalizeHeaders = (
   return headers;
 };
 
-// Count decompressed storage bytes from the first block up to ordered
-// delivery. Consumers own delivered values. This budget is local to a read.
-const ChunkWindow = Context.Reference<{ remaining: number } | undefined>(
+// One instance per standalone client or pool, including its future logins.
+// Updates are synchronous. Never wait while holding a partial chunk or an
+// out-of-order result, because the consumer may be waiting for another read.
+export interface ChunkBytes {
+  readonly limit: number;
+  decoded: number;
+  encoded: number;
+}
+
+export const chunkBudgetState = (limit = maxArrowBytes): ChunkBytes => ({
+  decoded: 0,
+  encoded: 0,
+  limit,
+});
+
+export const ChunkBudget = Context.Reference<ChunkBytes | undefined>(
+  "@rc312/snowflake/ChunkBudget",
+  { defaultValue: constUndefined }
+);
+
+const available = (budget: ChunkBytes) =>
+  budget.limit - budget.decoded - budget.encoded;
+
+const capacityError = (queryId: string) =>
+  chunkError(
+    queryId,
+    "Snowflake prefetched chunks exceeded the byte limit. Reduce concurrent reads or the result chunk size."
+  );
+
+interface ReadWindow {
+  readonly budget: ChunkBytes;
+  readonly limit: number;
+  decoded: number;
+}
+
+const releaseBytes = (window: ReadWindow, size: number) => {
+  window.decoded -= size;
+  window.budget.decoded -= size;
+};
+
+const ChunkWindow = Context.Reference<ReadWindow | undefined>(
   "@rc312/snowflake/ChunkWindow",
   { defaultValue: constUndefined }
 );
@@ -226,7 +265,8 @@ export const chunkTail = <A>(
   limit = maxArrowBytes
 ) =>
   Stream.suspend(() => {
-    const window = { remaining: limit };
+    const budget = chunks[0]?.budget ?? chunkBudgetState();
+    const window = { budget, decoded: 0, limit };
 
     let largest = 1;
 
@@ -241,7 +281,10 @@ export const chunkTail = <A>(
     // enforce the true aggregate on the stream even when sizes are omitted.
     const parallel = Math.max(
       1,
-      Math.min(concurrency, Math.floor(limit / largest))
+      Math.min(
+        concurrency,
+        Math.floor(Math.min(limit, available(budget)) / largest)
+      )
     );
 
     return Stream.fromArray(chunks).pipe(
@@ -260,11 +303,14 @@ export const chunkTail = <A>(
         { concurrency: parallel }
       ),
       Stream.map(({ size, value }) => {
-        window.remaining += size;
+        releaseBytes(window, size);
 
         return value;
       }),
-      Stream.provideService(ChunkWindow, window)
+      Stream.provideService(ChunkWindow, window),
+      // After worker finalizers, release decoded pages abandoned by an early
+      // return, a failed decoder, or a cancelled out-of-order download.
+      Stream.ensuring(Effect.sync(() => releaseBytes(window, window.decoded)))
     );
   });
 
@@ -292,16 +338,15 @@ const collectBytes = Effect.fnUntraced(function* collectBytes(
         }
 
         if (window !== undefined) {
-          if (block.byteLength > window.remaining) {
-            return Effect.fail(
-              chunkError(
-                queryId,
-                "Snowflake prefetched chunks exceeded the byte limit. Lower chunk concurrency."
-              )
-            );
+          if (
+            block.byteLength > available(window.budget) ||
+            block.byteLength > window.limit - window.decoded
+          ) {
+            return Effect.fail(capacityError(queryId));
           }
 
-          window.remaining -= block.byteLength;
+          window.decoded += block.byteLength;
+          window.budget.decoded += block.byteLength;
           retained += block.byteLength;
         }
 
@@ -329,7 +374,7 @@ const collectBytes = Effect.fnUntraced(function* collectBytes(
       Effect.sync(() => {
         // Release partial downloads before a transient failure retries.
         if (window !== undefined) {
-          window.remaining += retained;
+          releaseBytes(window, retained);
         }
       })
     )
@@ -366,6 +411,38 @@ const compressedPieces = function* compressedPieces(
   }
 };
 
+// The inflater writes each piece before pulling the next. Account for the
+// input block while those views keep it alive, alongside any inflated output.
+const gzipBlock = (
+  block: Uint8Array,
+  queryId: string,
+  budget: ChunkBytes | undefined
+) => {
+  if (budget === undefined) {
+    return Stream.fromIterable(compressedPieces(block));
+  }
+
+  const size = block.byteLength;
+
+  return Stream.fromIterableEffect(
+    Effect.acquireRelease(
+      Effect.suspend(() => {
+        if (size > available(budget)) {
+          return Effect.fail(capacityError(queryId));
+        }
+
+        budget.encoded += size;
+
+        return Effect.succeed(compressedPieces(block));
+      }),
+      () =>
+        Effect.sync(() => {
+          budget.encoded -= size;
+        })
+    )
+  ).pipe(Stream.scoped);
+};
+
 /** Read bytes from Fetch, including storage responses with a bare gzip body. */
 const readSessionChunkBody = Effect.fnUntraced(function* readSessionChunkBody(
   source: Stream.Stream<Uint8Array, SessionError>,
@@ -386,6 +463,7 @@ const readSessionChunkBody = Effect.fnUntraced(function* readSessionChunkBody(
     try: () => new DecompressionStream("gzip"),
   });
 
+  const window = yield* ChunkWindow;
   let encodedBytes = 0;
 
   const decoded = complete.pipe(
@@ -401,7 +479,7 @@ const readSessionChunkBody = Effect.fnUntraced(function* readSessionChunkBody(
           )
         : Effect.succeed(block);
     }),
-    Stream.flatMap((block) => Stream.fromIterable(compressedPieces(block))),
+    Stream.flatMap((block) => gzipBlock(block, queryId, window?.budget)),
     Stream.pipeThroughChannel(
       Channel.fromTransformStream<
         SessionError,
@@ -551,6 +629,7 @@ export const prepareChunks = Effect.fnUntraced(function* prepareChunks(
   }
 
   const chunks: SessionChunk[] = [];
+  const budget = yield* ChunkBudget;
   const sessionOrigin = new URL(origin);
   const hasSecretHeaders = Object.keys(headers).length > 0;
 
@@ -566,6 +645,7 @@ export const prepareChunks = Effect.fnUntraced(function* prepareChunks(
     }
 
     chunks.push({
+      budget,
       compressedSize,
       // Passing a URL object to HttpClient would reserialize the signed query.
       download: downloadChunk(

@@ -286,7 +286,9 @@ for (const { data, kind, downloaded, description } of [
   });
 }
 
-const malformedRecord = (target: "body" | "buffer" | "missing") => {
+const malformedRecord = (
+  target: "body" | "buffer" | "missing" | "nodes" | "rows" | "nulls"
+) => {
   const changed = Buffer.from(bytes);
   const recordStart = 8 + changed.readInt32LE(4);
   const metadataStart = recordStart + 8;
@@ -304,7 +306,24 @@ const malformedRecord = (target: "body" | "buffer" | "missing") => {
   if (target !== "body") {
     const header = metadata.reference(message, 2);
     assert.ok(header !== null);
-    const buffers = metadata.vector(metadata.table(header), 2, 16);
+    const record = metadata.table(header);
+
+    if (target === "nodes" || target === "rows" || target === "nulls") {
+      const nodes = metadata.vector(record, 1, 16);
+      assert.ok(nodes.count > 0);
+
+      if (target === "nodes") {
+        metadata.view.setUint32(nodes.start - 4, nodes.count - 1, true);
+      } else if (target === "rows") {
+        metadata.view.setBigInt64(nodes.start, 0n, true);
+      } else {
+        metadata.view.setBigInt64(nodes.start + 8, 2n, true);
+      }
+
+      return changed;
+    }
+
+    const buffers = metadata.vector(record, 2, 16);
     assert.ok(buffers.count > 0);
 
     if (target === "missing") {
@@ -329,9 +348,12 @@ const corruptFrames = [
   { data: malformedRecord("body"), name: "oversized declared record body" },
   { data: malformedRecord("buffer"), name: "oversized declared record buffer" },
   { data: malformedRecord("missing"), name: "missing record buffers" },
+  { data: malformedRecord("nodes"), name: "missing field nodes" },
+  { data: malformedRecord("rows"), name: "inconsistent root row counts" },
+  { data: malformedRecord("nulls"), name: "excess null counts" },
 ];
 
-const replayFailure = (data: Uint8Array, raw: boolean) => {
+const replayFailure = (data: Uint8Array, mode: "query" | "typed" | "raw") => {
   const { layer, trace } = fixture(arrow, true, () =>
     Promise.resolve(new Response(Uint8Array.from(data)))
   );
@@ -339,11 +361,25 @@ const replayFailure = (data: Uint8Array, raw: boolean) => {
   return Effect.gen(function* inspectFailure() {
     const session = yield* ConnectorSession;
 
-    const request = raw
-      ? Stream.runDrain(streamArrowIpc("SELECT private expression"))
-      : session.queryValues("SELECT private expression");
+    const sql = "SELECT private expression";
+    const delivered: number[] = [];
+    const record = (rows: number) => Effect.sync(() => delivered.push(rows));
 
-    const error = yield* Effect.flip(request);
+    const requests = {
+      query: () => session.queryValues(sql),
+      raw: () =>
+        Stream.runForEach(streamArrowIpc(sql), (chunk) =>
+          record(chunk.rowCount)
+        ),
+      typed: () =>
+        Stream.runForEach(session.streamArrowBatches(sql), (batch) =>
+          record(batch.numRows)
+        ),
+    };
+
+    const error = yield* Effect.flip(requests[mode]());
+    // Only the valid inline batch may escape before the external chunk fails.
+    assert.deepEqual(delivered, mode === "query" ? [] : [1]);
     assert.equal(error.operation, "decode");
     assert.equal(error.kind, "protocol");
     assert.equal(error.queryId, queryId);
@@ -362,7 +398,11 @@ const replayFailure = (data: Uint8Array, raw: boolean) => {
 for (const { data, name } of corruptFrames) {
   test(`typed and raw Arrow reject ${name} in an external chunk without query replay`, async () => {
     await Effect.runPromise(
-      Effect.all([replayFailure(data, false), replayFailure(data, true)])
+      Effect.all([
+        replayFailure(data, "query"),
+        replayFailure(data, "typed"),
+        replayFailure(data, "raw"),
+      ])
     );
   });
 }

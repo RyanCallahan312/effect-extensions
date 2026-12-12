@@ -238,20 +238,28 @@ for (const [name, options] of Object.entries(commitFaults)) {
     );
 
     await Effect.runPromise(
-      server.provide(
-        Effect.gen(function* failedCommitPoll() {
-          const sql = yield* SqlClient;
-          const failure = yield* Effect.flip(sql.withTransaction(Effect.void));
-          const diagnostics = getSnowflakeDiagnostics(failure);
-          assert.equal(diagnostics?.outcome, "commit-unknown");
-          assert.equal(diagnostics.queryOutcomeUnknown, true);
-          assert.equal(diagnostics.acknowledgementUnknown, undefined);
-          assert.equal(diagnostics.queryId, pendingCommitId);
-          assert.match(diagnostics.requestId ?? "", /^[\da-f-]{36}$/iu);
-          assert.notEqual(diagnostics.code, "001003");
-          assert.doesNotMatch(JSON.stringify(failure), /different|private/u);
-        })
-      )
+      server
+        .provide(
+          Effect.gen(function* failedCommitPoll() {
+            const sql = yield* SqlClient;
+
+            const transaction = yield* Effect.forkChild(
+              Effect.flip(sql.withTransaction(Effect.void))
+            );
+
+            yield* TestClock.adjust("3 seconds");
+            const failure = yield* Fiber.join(transaction);
+            const diagnostics = getSnowflakeDiagnostics(failure);
+            assert.equal(diagnostics?.outcome, "commit-unknown");
+            assert.equal(diagnostics.queryOutcomeUnknown, true);
+            assert.equal(diagnostics.acknowledgementUnknown, undefined);
+            assert.equal(diagnostics.queryId, pendingCommitId);
+            assert.match(diagnostics.requestId ?? "", /^[\da-f-]{36}$/iu);
+            assert.notEqual(diagnostics.code, "001003");
+            assert.doesNotMatch(JSON.stringify(failure), /different|private/u);
+          })
+        )
+        .pipe(Effect.provide(TestClock.layer()))
     );
 
     assert.deepEqual(server.statements, [begin, commit]);

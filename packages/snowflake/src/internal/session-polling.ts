@@ -1,4 +1,4 @@
-import { Duration, Effect, Option, Predicate, Schema } from "effect";
+import { Duration, Effect, Option, Predicate, Schedule, Schema } from "effect";
 
 import { SessionError } from "./session-error.ts";
 import { sameQueryId } from "./session-query-status.ts";
@@ -188,3 +188,72 @@ export const pollDelay = (polls: number, fromServer?: Duration.Duration) => {
 
   return fromServer === undefined ? delay : Duration.max(delay, fromServer);
 };
+
+// Keep provider pacing internal to the transport. The caller still receives
+// the last sanitized SessionError, including the HTTP operation and status.
+type ReadFailure =
+  | SessionError
+  | {
+      readonly error: SessionError;
+      readonly retryAfter: Duration.Duration | undefined;
+    };
+
+export const sessionFailure = (failure: ReadFailure) =>
+  failure instanceof SessionError ? failure : failure.error;
+
+const transientStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const readBudget = Duration.seconds(60);
+
+const readRetry = {
+  schedule: Schedule.exponential("250 millis").pipe(
+    Schedule.jittered,
+    Schedule.upTo({ times: 3 }),
+    Schedule.setInputType<ReadFailure>(),
+    Schedule.modifyDelay(({ input, duration }) =>
+      Effect.succeed(
+        input instanceof SessionError || input.retryAfter === undefined
+          ? duration
+          : Duration.max(duration, input.retryAfter)
+      )
+    ),
+    // Do not shorten a provider delay or pass an oversized wait to a timer.
+    Schedule.while(
+      ({ duration, elapsed }) =>
+        Duration.toMillis(duration) + elapsed < Duration.toMillis(readBudget)
+    )
+  ),
+  while: (failure: ReadFailure) => {
+    const error = sessionFailure(failure);
+
+    return (
+      (error.kind === "transport" && !error.timedOut) ||
+      (error.status !== undefined && transientStatuses.has(error.status))
+    );
+  },
+};
+
+// Retry a single immutable GET, including its body, never a submission,
+// cancellation or token renewal. Each attempt owns an independent HTTP scope.
+export const readWithRetry = <A>(
+  attempt: Effect.Effect<A, ReadFailure>,
+  method: string,
+  operation: "query" | "status" | "cancel"
+) =>
+  (method === "GET"
+    ? attempt.pipe(
+        Effect.retry(readRetry),
+        Effect.timeoutOrElse({
+          duration: readBudget,
+          orElse: () =>
+            Effect.fail(
+              new SessionError({
+                kind: "transport",
+                message: "Snowflake connector read timed out",
+                operation,
+                timedOut: true,
+              })
+            ),
+        })
+      )
+    : attempt
+  ).pipe(Effect.mapError(sessionFailure));

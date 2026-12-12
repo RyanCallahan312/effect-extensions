@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections import Counter
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -93,11 +94,30 @@ def envelope():
     }}
 
 
+def sliced_stream(source, compression=None):
+    # Begin and end inside record batches, including validity bits and nested offsets.
+    table = pa.ipc.open_stream(source).read_all().slice(1, 7)
+    assert table["D"].chunk(0).offset == 1
+    sink = pa.BufferOutputStream()
+    options = pa.ipc.IpcWriteOptions(compression=compression, emit_dictionary_deltas=True)
+    with pa.ipc.new_stream(sink, SCHEMA, options=options) as writer:
+        writer.write_table(table)
+    wire = sink.getvalue().to_pybytes()
+    assert pa.ipc.open_stream(wire).read_all().to_pylist() == table.to_pylist()
+    return wire
+
+
 def run():
     data = envelope()["data"]
     assert json.loads(FIXTURE.read_text(encoding="utf-8"))["data"] == data
     chunk = stream([(["chunk-reset"], [0, None, 0])])
     bad = base64.b64encode(stream(STRINGS, malformed=True)).decode("ascii")
+
+    source = base64.b64decode(data["rowsetBase64"])
+    slices = {
+        SQL + " /* sliced */": sliced_stream(source),
+        SQL + " /* compressed */": sliced_stream(source, "zstd"),
+    }
 
     class Dictionary(Handler):
         def do_POST(self):
@@ -124,6 +144,9 @@ def run():
                     "url": "https://dictionary-storage.example.test/tail", "rowCount": 3,
                     "uncompressedSize": len(chunk), "compressedSize": len(chunk),
                 }]})
+            elif sql in slices:
+                self.send_json({**data, "returned": 7, "total": 7,
+                                "rowsetBase64": base64.b64encode(slices[sql]).decode("ascii")})
             elif sql == SQL + " /* malformed */":
                 self.send_json({**data, "rowsetBase64": bad})
             else:
@@ -155,9 +178,13 @@ def run():
         subprocess.run(
             ["node", "--test", str(Path(__file__).with_name("connector-dictionary.mjs"))],
             check=True, timeout=30,
-            env={**os.environ, "DICTIONARY_FIXTURE_ORIGIN": origin},
+            env={
+                **os.environ, "DICTIONARY_FIXTURE_ORIGIN": origin,
+                "DICTIONARY_SLICE_HASH": sha256(slices[SQL + " /* sliced */"]).hexdigest(),
+                "DICTIONARY_COMPRESSED_HASH": sha256(slices[SQL + " /* compressed */"]).hexdigest(),
+            },
         )
-        assert exchanges == Counter(login=4, submitQuery=8, logout=4), exchanges
+        assert exchanges == Counter(login=4, submitQuery=12, logout=4), exchanges
 
 
 if __name__ == "__main__":

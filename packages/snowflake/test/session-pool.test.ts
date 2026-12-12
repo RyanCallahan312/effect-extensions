@@ -13,11 +13,15 @@ import {
   Scope,
   Stream,
 } from "effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import type { HttpClientRequest } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 
+import {
+  ChunkBudget,
+  chunkBudgetState,
+} from "../src/internal/session-chunks.ts";
 import { ReserveSession } from "../src/internal/session-reservation.ts";
 import { make, ready, stats } from "../src/session-pool.ts";
 import {
@@ -151,6 +155,89 @@ const fixture = (
 
   return { http, traces };
 };
+
+test(
+  "pooled streams share one byte limit and interruption returns partial body bytes",
+  { timeout: 5000 },
+  async () => {
+    const reading = Promise.withResolvers<true>();
+    const cancelled = Promise.withResolvers<true>();
+    const budget = chunkBudgetState(8);
+
+    const { http } = fixture((sql, request, id) =>
+      Effect.succeed(
+        result(request, id, sql, {
+          chunks: [{ rowCount: 1, url: `https://storage.example.test/${sql}` }],
+          total: 2,
+        })
+      )
+    );
+
+    const fetch: typeof globalThis.fetch = (input) => {
+      const { pathname } = new URL(
+        input instanceof Request ? input.url : input
+      );
+
+      if (pathname !== "/park") {
+        return Promise.resolve(new Response('["123"]'));
+      }
+
+      const body = new ReadableStream(
+        {
+          cancel: () => cancelled.resolve(true),
+          pull: () => reading.resolve(true),
+          start: (controller) =>
+            controller.enqueue(new TextEncoder().encode('["12')),
+        },
+        { highWaterMark: 0 }
+      );
+
+      return Promise.resolve(new Response(body));
+    };
+
+    await Effect.runPromise(
+      Effect.gen(function* checkSharedBudget() {
+        const pool = yield* make(config, { maxConnections: 2 }).pipe(
+          Effect.provideService(ChunkBudget, budget)
+        );
+
+        const first = yield* Effect.forkChild(
+          Stream.runDrain(pool.streamValues("park"))
+        );
+
+        yield* Effect.promise(() => reading.promise);
+        assert.equal(budget.decoded, 4);
+
+        const error = yield* Effect.flip(
+          Stream.runDrain(pool.streamValues("concurrent"))
+        );
+
+        assert.equal(error.queryId, "query-2");
+        assert.equal(error.chunkIndex, 1);
+        assert.match(error.message, /prefetched chunks/u);
+        assert.equal(budget.decoded, 4);
+
+        const independent = yield* make(config, { maxConnections: 1 });
+        assert.deepEqual(yield* independent.queryValues("separate"), [
+          [3n],
+          [123n],
+        ]);
+        assert.equal(budget.decoded, 4);
+
+        yield* Fiber.interrupt(first);
+        yield* Effect.promise(() => cancelled.promise);
+        assert.equal(budget.decoded, 0);
+        const rows = yield* pool.queryValues("again");
+        assert.deepEqual(rows[1], [123n]);
+        assert.equal(budget.decoded, 0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provideService(FetchHttpClient.Fetch, fetch)
+      )
+    );
+  }
+);
 
 test("Effect readiness logs in lazily, returns the lease, and never submits SQL", async () => {
   const { http, traces } = fixture();

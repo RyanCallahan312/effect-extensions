@@ -2,19 +2,21 @@ import { check, count64 } from "./arrow-flatbuffer.ts";
 import type { FlatTable, MetadataReader } from "./arrow-flatbuffer.ts";
 import {
   dictionaryId,
-  recordRows,
+  fieldNode,
+  maxNestedDepth,
+  maxPhysicalFields,
+  recordNodes,
   scanArrowIpc,
+  schemaField,
   visitBuffers,
 } from "./arrow-ipc.ts";
 
 const maxRawColumns = 1024;
-const maxFieldDepth = 64;
-const maxSchemaFields = 16_384;
 
 interface RecordLayout {
   readonly buffers: number | undefined;
   readonly nodes: number;
-  readonly roots: readonly number[];
+  readonly roots: ReadonlySet<number>;
   readonly references: ReadonlyMap<number, bigint>;
 }
 
@@ -71,7 +73,7 @@ const inspectSchema = (
   );
   const dictionaries = new Map<bigint, RecordLayout>();
   const references = new Map<number, bigint>();
-  const roots: number[] = [];
+  const roots = new Set<number>();
   let visited = 0;
 
   const inspectField = (
@@ -82,27 +84,23 @@ const inspectSchema = (
   ): Pick<RecordLayout, "nodes" | "buffers"> => {
     visited += 1;
     check(
-      depth <= maxFieldDepth && visited <= maxSchemaFields,
+      depth <= maxNestedDepth && visited <= maxPhysicalFields,
       "schema nesting or field limit"
     );
 
-    const type = meta.reference(field, 3);
-    const typeId = meta.scalar(field, 2, 1);
-    const nullable = meta.scalar(field, 1, 1);
-    check(type !== null && typeId !== 0, "missing physical type");
-    check(nullable === 0 || nullable === 1, "invalid column nullability");
-    meta.table(type);
-    meta.vector(field, 6, 4);
+    const { children, dictionaryOffset, physicalType } = schemaField(
+      meta,
+      field
+    );
 
-    const children = meta.vector(field, 5, 4);
-    const dictionaryOffset = meta.reference(field, 4);
+    meta.vector(field, 6, 4);
 
     const childReferences =
       dictionaryOffset === null ? parentReferences : new Map<number, bigint>();
 
     const childOffset = dictionaryOffset === null ? indexOffset : 0;
     let nodes = 1;
-    let buffers = ownBuffers(typeId);
+    let buffers = ownBuffers(physicalType);
 
     for (let index = 0; index < children.count; index += 1) {
       const child = meta.table(meta.relativeOffset(children.start + index * 4));
@@ -140,7 +138,7 @@ const inspectSchema = (
       buffers,
       nodes,
       references: childReferences,
-      roots: [0],
+      roots: new Set([0]),
     });
 
     // Record batches carry just the index vector. Dictionary values and
@@ -157,7 +155,7 @@ const inspectSchema = (
       meta.string(field, 0) === columns[index]?.name,
       "connector and Arrow column name mismatch"
     );
-    roots.push(nodes);
+    roots.add(nodes);
     const layout = inspectField(field, 1, nodes, references);
     nodes += layout.nodes;
     buffers = addBuffers(buffers, layout.buffers);
@@ -174,25 +172,20 @@ const inspectRecord = (
   layout: RecordLayout,
   available: ReadonlySet<bigint>
 ) => {
-  const nodes = meta.vector(header, 1, 16);
-  check(nodes.count === layout.nodes, "field node count does not match schema");
+  const nodes = recordNodes(meta, header, layout.nodes);
 
-  for (let index = 0; index < nodes.count; index += 1) {
-    const node = nodes.start + index * 16;
-    const length = count64(meta.view, node, Number.MAX_SAFE_INTEGER);
-    const nulls = count64(meta.view, node + 8, length);
+  for (let index = 0; index < layout.nodes; index += 1) {
+    const { length, nulls } = fieldNode(
+      meta.view,
+      nodes + index * 16,
+      layout.roots.has(index) ? rows : undefined
+    );
+
     const dictionary = layout.references.get(index);
     // Completely null index arrays may precede their dictionary definition.
     check(
       dictionary === undefined || available.has(dictionary) || length === nulls,
       "missing dictionary for nonnull indices"
-    );
-  }
-
-  for (const root of layout.roots) {
-    check(
-      count64(meta.view, nodes.start + root * 16, rows) === rows,
-      "field node row count"
     );
   }
 
@@ -237,26 +230,13 @@ export const inspectSnowflakeArrowIpc = (
   const available = new Set<bigint>();
 
   return scanArrowIpc(bytes, expectedRows, {
-    dictionary(meta, header, body) {
-      const id = dictionaryId(meta, header);
+    dictionary(meta, record, body, { id, delta, rows }) {
       const layout = schema?.dictionaries.get(id);
-      const offset = meta.reference(header, 1);
-      const delta = meta.scalar(header, 2, 1);
       check(
-        layout !== undefined &&
-          offset !== null &&
-          (delta === 0 || (delta === 1 && available.has(id))),
+        layout !== undefined && (!delta || available.has(id)),
         "invalid dictionary batch"
       );
-      const batch = meta.table(offset);
-      inspectRecord(
-        meta,
-        batch,
-        body,
-        recordRows(meta, batch),
-        layout,
-        available
-      );
+      inspectRecord(meta, record, body, rows, layout, available);
       available.add(id);
     },
     raw: true,

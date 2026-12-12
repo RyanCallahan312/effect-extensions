@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
@@ -27,6 +28,18 @@ const expected = [
 
 const chunked = `${sql} /* chunk */`;
 const malformed = `${sql} /* malformed */`;
+const sliced = `${sql} /* sliced */`;
+const compressed = `${sql} /* compressed */`;
+
+const verifyForwarding = async (session, query, digest) => {
+  const chunks = await Array.fromAsync(session.streamArrowIpc(query));
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].rowCount, 7);
+  assert.equal(
+    createHash("sha256").update(chunks[0].bytes).digest("hex"),
+    digest
+  );
+};
 
 const verify = (rows, expectedText = expected) => {
   assert.deepEqual(
@@ -78,6 +91,17 @@ test("reads typed dictionary snapshots, nested values and chunk-local tables", a
   try {
     const rows = await session.queryValues(sql);
     verify(rows);
+    assert.deepEqual(await session.queryValues(sliced), rows.slice(1, 8));
+    await verifyForwarding(session, sliced, process.env.DICTIONARY_SLICE_HASH);
+    await verifyForwarding(
+      session,
+      compressed,
+      process.env.DICTIONARY_COMPRESSED_HASH
+    );
+    await assert.rejects(
+      () => session.queryValues(compressed),
+      (error) => error.operation === "decode" && error.kind === "protocol"
+    );
     rows[0][2][0] = 42;
     assert.deepEqual(rows[1][2], Uint8Array.of(0, 255));
     const streamed = [];

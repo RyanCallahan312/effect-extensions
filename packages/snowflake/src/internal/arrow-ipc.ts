@@ -18,6 +18,8 @@ const maxMessages = 65_536;
 
 export const maxArrowBytes = 512 * 1024 * 1024;
 export const maxColumns = 256;
+export const maxNestedDepth = 64;
+export const maxPhysicalFields = 16_384;
 export const maxRows = 20_000_000;
 
 interface IpcVisitor {
@@ -29,14 +31,19 @@ interface IpcVisitor {
     body: Uint8Array,
     rows: number
   ) => void;
-  readonly dictionary?: (
+  readonly dictionary: (
     meta: MetadataReader,
-    header: FlatTable,
-    body: Uint8Array
+    record: FlatTable,
+    body: Uint8Array,
+    batch: {
+      readonly id: bigint;
+      readonly delta: boolean;
+      readonly rows: number;
+    }
   ) => void;
 }
 
-export const recordRows = (meta: MetadataReader, header: FlatTable) => {
+const recordRows = (meta: MetadataReader, header: FlatTable) => {
   const length = meta.field(header, 0, 8);
 
   return length === null ? 0 : count64(meta.view, length, maxRows);
@@ -46,6 +53,47 @@ export const dictionaryId = (meta: MetadataReader, table: FlatTable) => {
   const field = meta.field(table, 0, 8);
 
   return field === null ? 0n : meta.view.getBigInt64(field, true);
+};
+
+// Only the typed reader interprets the physical type and logical metadata.
+export const schemaField = (meta: MetadataReader, field: FlatTable) => {
+  const typeRef = meta.reference(field, 3);
+  const physicalType = meta.scalar(field, 2, 1);
+  const nullable = meta.scalar(field, 1, 1);
+  check(typeRef !== null && physicalType !== 0, "missing physical type");
+  check(nullable === 0 || nullable === 1, "invalid column nullability");
+
+  return {
+    children: meta.vector(field, 5, 4),
+    dictionaryOffset: meta.reference(field, 4),
+    nullable,
+    physicalType,
+    type: meta.table(typeRef),
+  };
+};
+
+export const recordNodes = (
+  meta: MetadataReader,
+  header: FlatTable,
+  expected: number
+) => {
+  const nodes = meta.vector(header, 1, 16);
+  check(nodes.count === expected, "field node count does not match schema");
+
+  return nodes.start;
+};
+
+// A root node must match the batch. Child lengths depend on the physical
+// layout, so only the typed reader can supply their expected row counts.
+export const fieldNode = (
+  view: DataView,
+  position: number,
+  expected?: number
+) => {
+  const length = count64(view, position, expected ?? Number.MAX_SAFE_INTEGER);
+  check(expected === undefined || length === expected, "field node row count");
+
+  return { length, nulls: count64(view, position + 8, length) };
 };
 
 export const visitBuffers = (
@@ -196,8 +244,16 @@ export const scanArrowIpc = (
     count += 1;
     const body = bytes.subarray(bodyStart, cursor);
 
-    if (kind === dictionaryMessage && visitor.dictionary !== undefined) {
-      visitor.dictionary(meta, header, body);
+    if (kind === dictionaryMessage) {
+      const data = meta.reference(header, 1);
+      const delta = meta.scalar(header, 2, 1);
+      check(data !== null && delta <= 1, "invalid dictionary batch");
+      const record = meta.table(data);
+      visitor.dictionary(meta, record, body, {
+        delta: delta === 1,
+        id: dictionaryId(meta, header),
+        rows: recordRows(meta, record),
+      });
       continue;
     }
 

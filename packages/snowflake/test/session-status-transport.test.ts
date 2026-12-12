@@ -40,6 +40,118 @@ const basic = (request: HttpClientRequest.HttpClientRequest, url: URL) => {
   }
 };
 
+test("monitoring respects HTTP-date pacing and never shortens a delay beyond its retry budget", async () => {
+  const reads: string[] = [];
+
+  const http = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const initial = basic(request, url);
+
+      if (initial !== undefined) {
+        return initial;
+      }
+
+      assert.equal(url.pathname, statusPath);
+      assert.equal(request.method, "GET");
+      reads.push(url.href);
+
+      if (reads.length === 2) {
+        return ok(request, { queries: [{ id: queryId, status: "RUNNING" }] });
+      }
+
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(null, {
+          headers: {
+            "retry-after":
+              reads.length === 1 ? new Date(2000).toUTCString() : "2592000",
+          },
+          status: reads.length === 1 ? 408 : 503,
+        })
+      );
+    })
+  );
+
+  await Effect.runPromise(
+    Effect.gen(function* monitoring() {
+      const transport = yield* makeSessionTransport(options);
+      const status = yield* Effect.forkChild(transport.getQueryStatus(queryId));
+      yield* TestClock.adjust("1999 millis");
+      assert.equal(reads.length, 1);
+      yield* TestClock.adjust("1 millis");
+      assert.equal(yield* Fiber.join(status), "RUNNING");
+      assert.equal(reads[0], reads[1]);
+      const unavailable = yield* Effect.flip(transport.getQueryStatus(queryId));
+      assert.equal(unavailable.operation, "status");
+      assert.equal(unavailable.queryId, queryId);
+      assert.equal(unavailable.status, 503);
+      assert.equal(reads.length, 3);
+      assert.ok(yield* transport.reusable);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(TestClock.layer()),
+      Effect.provideService(HttpClient.HttpClient, http)
+    )
+  );
+});
+
+test("interrupting a throttled status read or exhausting queryTimeout cancels the retry without a query abort", async () => {
+  let reads = 0;
+
+  const http = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const initial = basic(request, url);
+
+      if (initial !== undefined) {
+        return initial;
+      }
+
+      assert.equal(url.pathname, statusPath);
+      assert.equal(request.method, "GET");
+      reads += 1;
+
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(null, {
+          headers: { "retry-after": "2" },
+          status: 500,
+        })
+      );
+    })
+  );
+
+  await Effect.runPromise(
+    Effect.gen(function* stopRetry() {
+      const transport = yield* makeSessionTransport({
+        ...options,
+        queryTimeout: "1 second",
+      });
+
+      const interrupted = yield* Effect.forkChild(
+        transport.getQueryStatus(queryId)
+      );
+
+      yield* TestClock.adjust("10 millis");
+      yield* Fiber.interrupt(interrupted);
+
+      const timed = yield* Effect.forkChild(
+        Effect.flip(transport.getQueryStatus(queryId))
+      );
+
+      yield* TestClock.adjust("3 seconds");
+      const error = yield* Fiber.join(timed);
+      assert.equal(error.timedOut, true);
+      assert.equal(error.queryId, queryId);
+      assert.equal(reads, 2);
+      assert.ok(yield* transport.reusable);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(TestClock.layer()),
+      Effect.provideService(HttpClient.HttpClient, http)
+    )
+  );
+});
+
 for (const kind of ["malformed", "unreadable", "codeless rejection"] as const) {
   test(`a ${kind} cancellation response preserves acknowledgement uncertainty`, async () => {
     const http = HttpClient.make((request, url) =>
@@ -351,7 +463,13 @@ test("only an explicit token expiry renews and once even when the replay is reje
       assert.equal(expiredAgain.code, "390112");
       assert.equal(expiredAgain.operation, "status");
       assert.equal(yield* transport.reusable, false);
-    }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.filterStatusOk(http)
+      )
+    )
   );
   assert.equal(snapshots, 3);
   assert.equal(renewals, 1);

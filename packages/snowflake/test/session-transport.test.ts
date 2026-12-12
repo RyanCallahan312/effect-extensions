@@ -1113,6 +1113,10 @@ test("rejects invalid JSON chunk layouts, counts and destinations before storage
     { rowsetBase64: "AQI=" },
     { rowtype: [] },
     { rowset: [["bad", "width"]] },
+    { rowset: ["private-invalid-row"] },
+    { rowset: [[{ value: "private" }]] },
+    { rowset: [[1]] },
+    { rowset: [[false]] },
     {
       chunks: [
         { rowCount: Number.MAX_SAFE_INTEGER, url: storageUrl },
@@ -1826,7 +1830,8 @@ test("polls repeated pending connector responses and still submits each query on
       assert.equal(polls, 2);
       yield* TestClock.adjust("1 millis");
       assert.equal(polls, 3);
-      yield* TestClock.adjust("119 millis");
+      // Retrying a failed read does not count as a new pending poll.
+      yield* TestClock.adjust("59 millis");
       assert.equal(polls, 3);
       yield* TestClock.adjust("1 millis");
       const result = yield* Fiber.join(running);
@@ -1926,7 +1931,13 @@ test("correlates a failed response body or poll with the original submission and
 
           yield* Effect.gen(function* execute() {
             const session = yield* makeSessionTransport(options);
-            const error = yield* Effect.flip(session.query("select 1"));
+
+            const query = yield* Effect.forkChild(
+              Effect.flip(session.query("select 1"))
+            );
+
+            yield* TestClock.adjust("3 seconds");
+            const error = yield* Fiber.join(query);
             assert.equal(error.kind, kinds[failure]);
             assert.equal(error.operation, "query");
             assert.equal(
@@ -1949,13 +1960,20 @@ test("correlates a failed response body or poll with the original submission and
             assert.equal(closed.requestId, undefined);
           }).pipe(
             Effect.scoped,
+            Effect.provide(TestClock.layer()),
             Effect.provideService(HttpClient.HttpClient, http)
           );
 
           assert.deepEqual(
             paths,
             failure === "poll"
-              ? [loginPath, queryPath, statusPath, abortPath, logoutPath]
+              ? [
+                  loginPath,
+                  queryPath,
+                  ...Array.from({ length: 4 }, () => statusPath),
+                  abortPath,
+                  logoutPath,
+                ]
               : [loginPath, queryPath, logoutPath]
           );
         }),

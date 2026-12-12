@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { Deferred, Effect, Stream } from "effect";
+import { Deferred, Effect, Fiber, Stream } from "effect";
 
 import { maxArrowBytes } from "../src/internal/arrow.ts";
 import {
+  ChunkBudget,
   chunkTail,
+  chunkBudgetState,
   prepareChunks,
   readSessionArrowChunkBody,
 } from "../src/internal/session-chunks.ts";
@@ -56,6 +58,176 @@ const readBlocks = (blocks: readonly Uint8Array[], limit: number) =>
   );
 
 const decode = (data: Uint8Array) => Effect.succeed(data.byteLength);
+
+test("partial chunk charges are returned before the same download retries", async () => {
+  const budget = chunkBudgetState(4);
+
+  const failure = new SessionError({
+    kind: "transport",
+    message: "fixture reset",
+    operation: "chunk",
+    queryId,
+  });
+
+  let attempts = 0;
+
+  const retrying = Effect.suspend(() => {
+    assert.equal(budget.decoded, 0);
+    attempts += 1;
+    const body = Stream.succeed(new Uint8Array(4));
+
+    const source =
+      attempts === 1
+        ? Stream.concat(
+            body,
+            Stream.suspend(() => {
+              assert.equal(budget.decoded, 4);
+
+              return Stream.fail(failure);
+            })
+          )
+        : body;
+
+    return readSessionArrowChunkBody(source, queryId);
+  }).pipe(Effect.scoped, Effect.retry({ times: 1 }));
+
+  const read = chunkTail(
+    [{ budget, download: retrying, rowCount: 1 }],
+    decode,
+    1
+  );
+
+  assert.deepEqual(await Effect.runPromise(Stream.runCollect(read)), [4]);
+  assert.equal(attempts, 2);
+  assert.equal(budget.decoded, 0);
+});
+
+test(
+  "a parked gzip result shares capacity with other reads, including their encoded input",
+  timeout,
+  async () => {
+    const wide = new Uint8Array(1024 * 1024);
+    const tiny = new Uint8Array(2048);
+    const budget = chunkBudgetState(wide.length + tiny.length);
+
+    const prepare = (bytes: Uint8Array) =>
+      prepareChunks(
+        queryId,
+        [{ rowCount: 1, url: "https://storage.example.test/chunk" }],
+        "https://fixture.snowflakecomputing.com",
+        () => Promise.resolve(new Response(Uint8Array.from(bytes)))
+      ).pipe(Effect.provideService(ChunkBudget, budget));
+
+    await Effect.runPromise(
+      Effect.gen(function* checkCoexistingReads() {
+        const started = yield* Deferred.make<true>();
+        const large = yield* prepare(gzipSync(wide));
+        const encoded = yield* prepare(gzipSync(tiny, { level: 0 }));
+        const plain = yield* prepare(tiny);
+
+        const parked = chunkTail(
+          large,
+          () =>
+            Deferred.succeed(started, true).pipe(Effect.andThen(Effect.never)),
+          1
+        );
+
+        const fiber = yield* Effect.forkChild(Stream.runDrain(parked));
+        yield* Deferred.await(started);
+        assert.equal(budget.decoded, wide.length);
+        assert.equal(budget.encoded, 0);
+
+        // The decoded bytes fit, but their uncompressed gzip envelope does not.
+        const error = yield* Effect.flip(
+          Stream.runDrain(chunkTail(encoded, decode, 1))
+        );
+
+        assert.match(error.message, /prefetched chunks/u);
+        assert.deepEqual(
+          yield* Stream.runCollect(chunkTail(plain, decode, 1)),
+          [tiny.length]
+        );
+        assert.equal(budget.decoded, wide.length);
+
+        yield* Fiber.interrupt(fiber);
+        assert.equal(budget.decoded, 0);
+        assert.deepEqual(
+          yield* Stream.runCollect(chunkTail(encoded, decode, 1)),
+          [tiny.length]
+        );
+        assert.equal(budget.encoded, 0);
+        assert.equal(budget.decoded, 0);
+      })
+    );
+  }
+);
+
+test(
+  "early return and decoder failure release every out-of-order page",
+  timeout,
+  async () => {
+    const budget = chunkBudgetState(8);
+
+    const chunks = await Effect.runPromise(
+      prepareChunks(
+        queryId,
+        [1, 2].map((id) => ({
+          rowCount: 1,
+          url: `https://storage.example.test/${id}`,
+        })),
+        "https://fixture.snowflakecomputing.com",
+        () => Promise.resolve(new Response("1234"))
+      ).pipe(Effect.provideService(ChunkBudget, budget))
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* verifyCleanup() {
+        for (const reject of [false, true]) {
+          const ready = yield* Deferred.make<true>();
+
+          const read = chunkTail(
+            chunks,
+            (bytes, _, index) => {
+              if (index === 2) {
+                return Deferred.succeed(ready, true).pipe(
+                  Effect.as(bytes.length)
+                );
+              }
+
+              return Deferred.await(ready).pipe(
+                Effect.flatMap(() => {
+                  assert.equal(budget.decoded, 8);
+
+                  return reject
+                    ? Effect.fail(
+                        new SessionError({
+                          kind: "protocol",
+                          message: "decode failed",
+                          operation: "chunk",
+                        })
+                      )
+                    : decode(bytes);
+                })
+              );
+            },
+            2
+          );
+
+          const first = Stream.runCollect(Stream.take(read, 1));
+
+          if (reject) {
+            const error = yield* Effect.flip(first);
+            assert.equal(error.message, "decode failed");
+          } else {
+            assert.deepEqual(yield* first, [4]);
+          }
+
+          assert.equal(budget.decoded, 0);
+        }
+      })
+    );
+  }
+);
 
 test(
   "unknown-size chunks share the byte cap while the first decode is blocked",

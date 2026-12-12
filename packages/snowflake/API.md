@@ -57,6 +57,8 @@ Use `signal` to cancel opening or an operation. Use `queryTag` on operations tha
 
 The connector's `connectTimeout` covers credential acquisition and login. `queryTimeout` bounds the connector's statement or monitoring exchange, including its status polling. It does not bound application work or subsequent result consumption. A result download has its own per-chunk deadline and bounded GET retries. Explicit cancellation has a five-second deadline. Use a caller deadline when the whole interaction needs one budget. Session renewal can retry a POST only after an explicit expiry response that establishes the statement was rejected before execution.
 
+For a connector poll, status lookup or result GET, the driver retries at most three times on transport failures, connection resets while reading a body, or HTTP 408, 429, 500, 502, 503 and 504. Backoff starts at 250 ms and doubles with 20% jitter. A valid `Retry-After` can extend the delay. A 60-second window covers the original GET, delays and retries. If a delay cannot fit, the last error is returned. A successful pending response starts normal poll pacing. The caller's deadline can end the entire operation earlier. Caller cancellation stops the read and any pending retry. This policy never replays a POST.
+
 Managed BEGIN, COMMIT and ROLLBACK each have a ten-second control deadline, shortened by a lower configured `queryTimeout`. In JavaScript, aborting the transaction body triggers rollback. Once the body has finished and COMMIT starts, caller abort and pool shutdown allow that bounded exchange to settle. An acknowledged commit returns the callback's result. A sent commit with an unresolved outcome fails with `commit-unknown`; use the diagnostic IDs to reconcile before retrying application work.
 
 Connector JSON bodies are bounded to 128 MiB for query results and to 1 MiB for session-management, HTTP 202, and optional HTTP error bodies. Inline Arrow is capped at 64 MiB after base64 decoding. Individual query body reads are limited to 60 seconds for results and five seconds for HTTP 202 responses. Optional error details have a one-second budget. Signed external chunks use their separate download limits.
@@ -89,6 +91,7 @@ In JavaScript, run transaction work through the callback's lease-bound connectio
 | Pool `ready({ timeout })` | Startup or health-check time to acquire one lease, five seconds by default. |
 | Connector `connectTimeout` | One physical connection's credential and login exchange. |
 | Connector `queryTimeout` | One statement or status exchange, including protocol polling. Managed transaction commands additionally have the control deadline above. |
+| Connector poll, status or result GET | Up to 60 seconds per GET including its retries. A new poll has its own budget within the statement deadline. |
 | Connector external chunk | A 60-second budget per external download, including its GET retries. |
 | Explicit cancellation | A five-second budget. Successful cancellation acknowledgement is separate from a terminal statement result. |
 
@@ -149,7 +152,7 @@ Raw SQL API batches always use `string \| null` cells. Raw IPC preserves Snowfla
 
 ### Arrow limits
 
-Connector reads budget up to 512 MiB of decompressed external chunk data in flight per result stream. The driver reduces prefetch concurrency when advertised sizes are large and checks the bytes actually received. If concurrent chunks exceed this budget, reduce `chunkConcurrency` or `streamChunkConcurrency`. Parser allocations, inline results, and rows retained by your application consume additional memory.
+A connector client or pool shares a 512 MiB external chunk budget across active reads and physical sessions. The driver counts decompressed bytes awaiting ordered delivery and bare gzip input while it is being inflated. It reduces parallelism based on advertised sizes and checks actual bytes as they arrive. If even the next required chunk cannot fit, the read fails with a chunk error without waiting on a slow consumer. Reduce `chunkConcurrency`, `streamChunkConcurrency` or the number of simultaneous reads. Separate clients have independent budgets. Transport buffers, temporary copies, parser allocations, inline results and values held by your application can consume additional memory.
 
 The typed Arrow reader supports up to 256 top-level columns per IPC stream. Use `streamArrowIpc` with a compatible Arrow reader for wider projections up to 1,024 columns, or split the projection. Both paths validate framing, metadata and buffer bounds, with up to 20 million rows, 512 MiB per external IPC stream, 1 MiB of metadata per message and 65,536 record and dictionary messages per stream. The inline Arrow limit is 64 MiB. Supported dictionary layouts preserve replacement and delta semantics. Raw IPC forwards validated physical layouts to the consumer, which owns decoding.
 

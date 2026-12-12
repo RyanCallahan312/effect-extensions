@@ -21,11 +21,14 @@ import {
 } from "./arrow-flatbuffer.ts";
 import type { FlatTable, MetadataReader } from "./arrow-flatbuffer.ts";
 import {
-  dictionaryId,
+  fieldNode,
   maxColumns,
+  maxNestedDepth,
+  maxPhysicalFields,
   maxRows,
-  recordRows,
+  recordNodes,
   scanArrowIpc,
+  schemaField,
   visitBuffers,
 } from "./arrow-ipc.ts";
 import {
@@ -90,8 +93,6 @@ type NativeLayout =
       readonly value: ArrowField;
     };
 
-const maxNestedDepth = 64;
-const maxPhysicalFields = 16_384;
 const maxMemoizedDictionaryRows = 256;
 const maxMemoizedDictionaryTextLength = 4096;
 const maxMemoizedDictionaryTextUnits = 512 * 1024;
@@ -418,18 +419,12 @@ const readSchema = (
     role: "column" | "objectField" | "element" | "mapKey"
   ): ArrowField => {
     consumeField(depth);
-    const dictionaryOffset = meta.reference(field, 4);
-    const children = meta.vector(field, 5, 4);
-    const typeRef = meta.reference(field, 3);
-    check(typeRef !== null, "missing physical type");
 
-    const type = meta.table(typeRef);
-    const nullable = meta.scalar(field, 1, 1);
-    check(nullable === 0 || nullable === 1, "invalid column nullability");
+    const { children, dictionaryOffset, nullable, physicalType, type } =
+      schemaField(meta, field);
 
     const name = meta.string(field, 0);
     const metadata = readMetadata(meta, field, 6);
-    const physicalType = meta.scalar(field, 2, 1);
 
     if (expected !== undefined) {
       const label = expected.name;
@@ -1192,8 +1187,6 @@ const readBatchColumns = (
   check(meta.reference(header, 3) === null, "compressed record batches");
   check(meta.vector(header, 4, 8).count === 0, "variadic record batch buffers");
 
-  const nodes = meta.vector(header, 1, 16);
-
   const counts = { buffers: 0, nodes: 0 };
 
   for (const field of fields) {
@@ -1202,23 +1195,17 @@ const readBatchColumns = (
     counts.nodes += count.nodes;
   }
 
-  check(nodes.count === counts.nodes, "field node count does not match schema");
-
+  const nodes = recordNodes(meta, header, counts.nodes);
   const buffers = readBuffers(meta, header, body, counts.buffers);
 
   let start = 0;
   let fieldIndex = 0;
 
-  const nextLength = (limit = maxRows) =>
-    count64(meta.view, nodes.start + fieldIndex * 16, limit);
-
   const nextNullCount = (expectedRows: number) => {
-    const length = nextLength(expectedRows);
-    const node = nodes.start + fieldIndex * 16;
+    const node = nodes + fieldIndex * 16;
     fieldIndex += 1;
-    check(length === expectedRows, "field node row count");
 
-    return count64(meta.view, node + 8, expectedRows);
+    return fieldNode(meta.view, node, expectedRows).nulls;
   };
 
   const readContainer = (
@@ -1255,7 +1242,7 @@ const readBatchColumns = (
       };
     }
 
-    const childRows = nextLength();
+    const childRows = count64(meta.view, nodes + fieldIndex * 16, maxRows);
     const data = buffers[offset + 1];
     check(data !== undefined, "missing container offsets");
     const offsets = checkedOffsets(data, childRows, rows);
@@ -1572,22 +1559,13 @@ export const readSnowflakeArrow = (
   };
 
   const numRows = scanArrowIpc(bytes, expectedRows, {
-    dictionary(meta, header, body) {
-      const id = dictionaryId(meta, header);
+    dictionary(meta, record, body, { id, delta, rows }) {
       const definition = definitions.get(id);
-      const data = meta.reference(header, 1);
-      const delta = meta.scalar(header, 2, 1);
-      check(
-        definition !== undefined && data !== null && delta <= 1,
-        "invalid dictionary batch"
-      );
+      check(definition !== undefined, "invalid dictionary batch");
 
-      const values =
-        delta === 1 ? dictionaries.get(id) : new DictionaryValues();
+      const values = delta ? dictionaries.get(id) : new DictionaryValues();
 
       check(values !== undefined, "dictionary delta before initial dictionary");
-      const record = meta.table(data);
-      const rows = recordRows(meta, record);
       const { layout } = definition.field;
 
       // Keep retained strings independent from the larger ASCII read-ahead

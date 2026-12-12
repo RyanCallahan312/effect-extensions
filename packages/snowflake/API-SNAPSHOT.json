@@ -45,12 +45,12 @@
       "target": "./dist/sql.js"
     },
     "./stage": {
-      "declarationSha256": "d3155915141973feb5c9b0a0971dcddaed0a5e080033d31d34a1b2541e7e9613",
+      "declarationSha256": "4e2ed0a3184d1dd343fd1b56ac2a87001282cc4b1ad3b82d8811d86d46757ed1",
       "symbols": ["exportCsv", "exportCsvResult", "loadCsv", "loadCsvResult"],
       "target": "./dist/stage.js"
     },
     "./session": {
-      "declarationSha256": "eff75dd869f0357049e93ec04f1e9fbf330afba2f8a15c6d5f91c988f15fc265",
+      "declarationSha256": "dbbb9616629eb446309ab5547b0071a08da2e75242a8ce11e831cbf6de055f67",
       "symbols": [
         "ConnectorSession",
         "CurrentQueryTag",
@@ -75,12 +75,12 @@
       "target": "./dist/session.js"
     },
     "./session-js": {
-      "declarationSha256": "e224a189cf667059cb19355f4ccc93f76df1c0878be9072388d5ed90d6d5097e",
+      "declarationSha256": "b972cccab8daed98460838125393cadee12710d9db94b3f6ee1c0630411913a0",
       "symbols": ["SessionError", "openPool", "openSession", "readArrowColumn"],
       "target": "./dist/session-js.js"
     },
     "./session-pool": {
-      "declarationSha256": "16b0a3b443f08dbd9090200b1d36456112b7dc85029cbb44e3d3d12f389e5b01",
+      "declarationSha256": "6d38f7ea0623dcce193eb4a0e21c464bff32a225bba4cbd10dca87a1aae1cb59",
       "symbols": [
         "layer",
         "layerConfig",
@@ -92,7 +92,7 @@
       "target": "./dist/session-pool.js"
     },
     "./session-sql": {
-      "declarationSha256": "10c9e5c08ef952f786ea1cd51251e6e67e4c6cd80d1f7b685de84088273fe1b0",
+      "declarationSha256": "ca14031c5129965606650fb9955ffc5ae773c088b13bfe12affa86f41c0a27b7",
       "symbols": [
         "layer",
         "layerConfig",
