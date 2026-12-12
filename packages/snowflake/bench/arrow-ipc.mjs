@@ -11,6 +11,8 @@ import { FetchHttpClient } from "effect/http";
 import { SnowflakeTypes } from "../../effect-snowflake/dist/index.js";
 import { layerWithHttpClient, streamArrowIpc } from "../dist/session.js";
 import { deliveryTimer, measure, summarize, verifyPair } from "./measure.mjs";
+import { manifest } from "./report.mjs";
+import { observeRequest } from "./response.mjs";
 import {
   exactIntegerReader,
   typedArrowRow,
@@ -63,11 +65,27 @@ const lowPayload = (row) => {
 const hostFetch = globalThis.fetch;
 let verifyEnvelope = false;
 let captured;
+let batchTrace;
 
 const fixtureFetch = async (input, init) => {
   const url = new URL(input);
   assert.equal(url.origin, "https://emulator.snowflakecomputing.com");
-  const response = await hostFetch(origin + url.pathname + url.search, init);
+  const send = () => hostFetch(origin + url.pathname + url.search, init);
+
+  if (batchTrace) {
+    const { trace, start } = batchTrace;
+    assert.equal(url.pathname, "/queries/v1/query-request");
+    assert.equal(trace.requestMs, undefined);
+
+    return observeRequest(send, trace, {
+      onBody: (bytes) => {
+        trace.inlineBytes = bytes;
+      },
+      start,
+    });
+  }
+
+  const response = await send();
 
   if (verifyEnvelope && url.pathname === "/queries/v1/query-request") {
     const { data } = await response.clone().json();
@@ -294,16 +312,35 @@ const measureBatchDelivery = async (name, workload, expected) => {
   const batches = [];
   const phases = { batches: 0, projectionAndSinkMs: 0, pullMs: 0 };
   const cpuStart = cpuUsage();
+  const trace = {};
   const delivery = deliveryTimer();
-  await modes[name](
-    workload,
-    (batch) => {
-      delivery.markFirst();
-      batches.push(batch);
-    },
-    phases
-  );
+
+  if (name === "publicArrowIpc") {
+    batchTrace = { start: delivery.start, trace };
+  }
+
+  try {
+    await modes[name](
+      workload,
+      (batch) => {
+        delivery.markFirst();
+        batches.push(batch);
+      },
+      phases
+    );
+  } finally {
+    batchTrace = undefined;
+  }
+
   const deliveryMs = delivery.elapsed();
+
+  if (name === "publicArrowIpc") {
+    assert.ok(trace.bodyMs <= delivery.firstMs && trace.inlineBytes > 0);
+    trace.bodyToBatchMs = delivery.firstMs - trace.bodyMs;
+    trace.openReaderMs = phases.openReaderMs;
+    trace.ipcBytes = phases.ipcBytes;
+  }
+
   const deliveryCpuMs = elapsedCpuMs(cpuStart);
   assert.ok(batches.length > 0);
   let verificationCpuMs;
@@ -332,6 +369,7 @@ const measureBatchDelivery = async (name, workload, expected) => {
   );
 
   return {
+    ...trace,
     batches: batches.length,
     deliveryCpuMs,
     deliveryMs,
@@ -453,6 +491,10 @@ try {
       {
         batchDeliveryMethodology:
           "After the row benchmark, 12 alternating pairs retain all Arrow JS record batches, release the statement and stop the delivery timer. The same projection, order check and SHA-256 sink then verify all retained rows in a separate interval. Process CPU covers every thread in Node, including native ADBC and garbage collection. CPU summaries use arithmetic means because individual samples are subject to OS timer granularity. The Fakesnow server runs in a separate process.",
+        manifest: manifest(
+          "arrow-ipc",
+          replay ? "wire-replay" : "live-fakesnow"
+        ),
         methodology:
           "Same 20k ordered rows from the same Fakesnow table. A narrow projection reads text row IDs and exact integers; the five-column projection adds scale-preserving Decimal128, nullable UTF-8, and binary. The public Effect stream yields validated inline Arrow IPC bytes and Apache Arrow JS opens them. Native ADBC executes through its native Snowflake driver and Node driver manager, exposing Arrow JS record batches after native conversion. One shared projection and independent digest verify both. The public bytes are compared to the query envelope's decoded base64 during warmup only. ADBC does not expose its original Snowflake IPC byte stream, and response byte counts do not establish equality of either client's internal representations. Warmup and authentication excluded; 12 counterbalanced samples. Observer phases overlap server activity and independent phase medians are non-additive. In replay, the capture server reuses actual response status, headers and bytes, with no SQL execution or server-side result serialization during measured samples.",
         mode: replay ? "wire-replay" : "live-fakesnow",

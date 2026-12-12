@@ -10,6 +10,36 @@ Use the fixtures and references below to compare a candidate with a known build.
 | Bulk ingestion | Compare [pre-staged CSV COPY and array-bound INSERT](./stage-copy.md). Both use identical rows and verify stored state after the timer stops. The COPY statement's wall time excludes staging. Report staging time and bytes separately. |
 | Cold import | Use the [fresh Node process runner](./STARTUP.md). It has no query, connection or network dependency. |
 
+## Matched driver comparison
+
+The main read runners write a single JSON report. Its `manifest` records the suite, mode, fixture seed, warmups, runtime, machine, versions, explicit GC setting and SHA-256 fingerprints of the built driver and benchmark sources. Keep the complete document. The ordered pairs or blocks next to each workload retain the measured samples, timings, memory observations and verified output digest. Use the same harness on both builds. Match workload, request counts, digest, mode and runtime before comparing medians. A change in the driver fingerprint is expected when the driver changes.
+
+The supported comparison set consists of the SDK, Arrow IPC, connector and SQL API rows, named rows, NDJSON, pool, startup and soak runners. Older one-off profiles are historical diagnostics. Run these examples from the root after building both packages. Use the [pinned SDK prefix](node-sdk.md) and the same local ADBC library for both builds.
+
+```sh
+uv run --script packages/snowflake/bench/run-fakesnow.py --node-sdk .cache/connector-reference-3.4.1 --sdk-version 3.4.1 --output sdk.json
+uv run --script packages/snowflake/bench/run-fakesnow.py --arrow-ipc --wire-replay --output ipc.json
+```
+
+### Observations on Windows x64
+
+Node 24.11.0, Effect 4.1.7 and Fakesnow 0.13.2 ran the same harness against the build at `68110b3` and the follow-up. The harness fingerprint starts with `a8eea15f5`. Built JavaScript fingerprints start with `1c472ce01` and `6d4826289`, respectively. Each compared query used one request. All ordered digests matched.
+
+| 20,000-row comparison | Driver build | First row (ms) | Completion (ms) | Sampled heap increase (MiB) | Sampled RSS increase (MiB) |
+| --- | --- | --: | --: | --: | --: |
+| Inline JSON, live Fakesnow | Baseline connector | 26.97 | 31.73 | 40.92 | 6.85 |
+| Inline JSON, live Fakesnow | Follow-up connector | 25.00 | 29.81 | 34.66 | 5.81 |
+| Inline JSON, live Fakesnow | SDK 3.4.1 paired with follow-up | 22.59 | 33.50 | 24.46 | 1.90 |
+| Wide Arrow, replay | Baseline raw IPC | 6.60 | 33.51 | 27.91 | 11.08 |
+| Wide Arrow, replay | Follow-up raw IPC | 5.89 | 32.45 | 27.91 | 10.27 |
+| Wide Arrow, replay | ADBC 1.11.0 paired with follow-up | 9.65 | 36.58 | 24.48 | 7.76 |
+
+JSON used two warmups and ten alternating pairs. The median within-pair connector/SDK ratios moved from 1.26 to 1.10 for first row and from 1.03 to 0.90 for completion. Five extra connector-only traces after timing measured the interval from fully reading the 1,529,524-byte body to the first row. The median moved from 9.44 to 6.74 ms after checking the inline arrays in place. This interval includes parsing, wire validation, row conversion and stream startup. The connector still materializes its inline result before first delivery. The SDK delivered the first row earlier and used less sampled heap.
+
+Arrow used one warmup and twelve alternating pairs per projection. In the follow-up, the separate wide-batch profile measured median first batch at 5.84 ms for the connector and 9.25 ms for native ADBC. The connector held a 1,574,056-byte decoded HTTP body containing 1,179,696 bytes of IPC. The median interval from body completion to first batch was 2.48 ms, including opening the reader. Timed row runs exclude this tracing. The two benchmark families have different projections, timing boundaries and server work. Compare drivers within the same family.
+
+All memory deltas are process samples. The inline sizes describe payloads and exclude copies, parsed objects and decoder allocations. ArrayBuffer memory can overlap external memory. Native memory is incompletely represented by the JS heap. Small-sample results on one host are evidence for investigation, with no automatic timing or RSS threshold.
+
 ## Concurrent ADBC comparison
 
 On Windows x64 with Node 24.11.0, Fakesnow 0.13.2 and native Snowflake ADBC 1.11.0, each batch ran eight concurrent queries returning 250 ordered text rows each. Eight paired blocks alternated the four configurations after warmup. Each configuration sent eight SQL requests and received 215,428 bytes per batch. Independent row checks and server metrics were outside the timed interval.

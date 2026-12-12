@@ -4,11 +4,15 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { gzipSync } from "node:zlib";
+
+import { manifest } from "./report.mjs";
 
 const { values } = parseArgs({
   options: {
+    bundle: { type: "boolean" },
     samples: { default: "15", type: "string" },
     sdk: { type: "string" },
     "sdk-version": { default: "3.4.1", type: "string" },
@@ -113,6 +117,31 @@ const summary = Object.fromEntries(
   ])
 );
 
+const bundle = (url) => {
+  const bytes = execFileSync(
+    "bun",
+    ["build", fileURLToPath(url), "--target=node", "--format=esm", "--minify"],
+    { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 }
+  );
+
+  assert.ok(bytes.length > 0);
+
+  return { bytes: bytes.length, gzipBytes: gzipSync(bytes).length };
+};
+
+const bundles = values.bundle
+  ? Object.fromEntries(
+      targets.slice(1, 3).map(({ name, url }) => [name, bundle(url)])
+    )
+  : undefined;
+
+const metadata = manifest("startup", "fresh-process", {
+  packages: values.bundle
+    ? { bun: execFileSync("bun", ["--version"], { encoding: "utf-8" }).trim() }
+    : undefined,
+  seed: "empty process and public entry imports",
+});
+
 process.stdout.write(
-  `${JSON.stringify({ arch: process.arch, platform: process.platform, results, runtime: process.version, samples, summary }, null, 2)}\n`
+  `${JSON.stringify({ arch: process.arch, bundles, manifest: metadata, platform: process.platform, results, runtime: process.version, samples, summary }, null, 2)}\n`
 );

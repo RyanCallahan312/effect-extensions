@@ -1,5 +1,18 @@
 # Connector resource replay
 
+## Multiple clients and loopback sockets
+
+Run `node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 5 6` after building. The third argument selects six independent pools. Each issues both streams and four other operations per round. Each pool uses a private Fetch override. Multi-client runs send the storage GETs to a loopback HTTP server and retain the deterministic control fixture. The runner counts open sockets at the server, waits for natural idle expiry and checks every cycle before starting the next one. A cycle fails on undrained requests, streams, borrowed leases, waiters or sockets. Final close also checks the retirement count, zero open sessions and one logout per successful login.
+
+Node 24.11.0 ran five 100-round cycles on Windows x64 and Ubuntu on WSL2 on the same host. Per OS, 3,000 measured rounds completed 6,000 early-return streams and requested 599,616,000 external payload bytes. With 30 warmups per pool, each run saw 6,372 logins and matching logouts, 6,360 retirements, and peak concurrency of 12 streams. All drain assertions passed. Control traffic uses simulated HTTP, so these counts exclude warehouse sockets.
+
+| OS | Peak storage sockets | Heap baseline / closed (MiB) | External baseline / closed (MiB) | ArrayBuffers baseline / closed (MiB) | RSS baseline / closed (MiB) |
+| --- | --: | --: | --: | --: | --: |
+| Windows | 36 | 32.25 / 31.00 | 4.40 / 4.38 | 0.56 / 0.54 | 250.02 / 279.16 |
+| Ubuntu under WSL2 | 10 | 32.23 / 31.18 | 4.29 / 4.27 | 0.56 / 0.54 | 310.53 / 391.09 |
+
+RSS remained elevated after close on both operating systems. Across two Linux runs on this host, the post-close RSS increase varied from about 23 to 81 MiB. Gate on deterministic cleanup counts. Keep allocator-sensitive measurements observational. These runs share hardware and provide limited evidence about prolonged operation on independent hosts.
+
 ## Reproduce
 
 Run from the repository root on Node with explicit garbage collection enabled.

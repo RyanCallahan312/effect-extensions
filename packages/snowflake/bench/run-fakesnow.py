@@ -661,14 +661,13 @@ def main():
             native_driver = verify_native_insert_version(
                 settings, native_library, native_driver, explicit=args.adbc_library is not None
             )
-        if args.insert or args.connect:
-            versions["nativeAdbc"] = native_driver
+        versions["nativeAdbc"] = native_driver
         script = (
             "connection.mjs" if args.connect else "pool.mjs" if args.pool
             else "insert.mjs" if args.insert else "arrow-ipc.mjs" if args.arrow_ipc else "fakesnow.mjs"
         )
         result = subprocess.run(
-            ["node", str(Path(__file__).with_name(script))],
+            ["node", *(["--expose-gc"] if args.arrow_ipc else []), str(Path(__file__).with_name(script))],
             check=True, stdout=subprocess.PIPE, text=True, timeout=300,
             env={
                 **os.environ,

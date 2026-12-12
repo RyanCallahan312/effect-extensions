@@ -1,15 +1,29 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import process from "node:process";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import {
+  setTimeout as delay,
+  setImmediate as nextTurn,
+} from "node:timers/promises";
 import { getHeapStatistics } from "node:v8";
 
 import { openPool } from "@rc312/snowflake/session-js";
 
+import { manifest } from "./report.mjs";
+
 const warmupRounds = 30;
 const roundsPerCycle = Number(process.argv[2] ?? 4000);
 const cycleCount = Number(process.argv[3] ?? 1);
-const rounds = roundsPerCycle * cycleCount;
+const clients = Number(process.argv[4] ?? 1);
+
+assert.ok(
+  Number.isSafeInteger(clients) && clients >= 1 && clients <= 16,
+  "Expected 1 to 16 clients"
+);
+
+const rounds = roundsPerCycle * cycleCount * clients;
 const sampleEvery = 50;
 const maxConnections = 4;
 
@@ -91,9 +105,9 @@ const insertData = {
 
 const success = (data) => Response.json({ data, success: true });
 const abortResponse = () => Response.json({ success: true });
-const nativeFetch = globalThis.fetch;
 
-let enteredSubmission;
+// With more than one client, serve real response bodies on loopback. The
+// control fixture remains in-process so cancellation and renewal are deterministic.
 let outstanding = 0;
 let peakOutstanding = 0;
 let externalBytes = 0;
@@ -101,22 +115,97 @@ let logins = 0;
 let logouts = 0;
 const loggedIn = new Set();
 
-const nextSubmission = (signal) => {
+const sockets = new Set();
+let peakSockets = 0;
+let streams = 0;
+let peakStreams = 0;
+let completedStreams = 0;
+
+const getPayload = (path) => {
+  const [, kind, index] = path.split("/");
+  const bytes = kind === "json" ? json[Number(index)] : ipc;
+  assert.ok(bytes);
+
+  return bytes;
+};
+
+const server =
+  clients === 1
+    ? undefined
+    : createServer((request, response) => {
+        const bytes = getPayload(request.url);
+        response.writeHead(200, { "Content-Length": bytes.length });
+        response.end(bytes);
+      });
+
+if (server) {
+  server.keepAliveTimeout = 250;
+  server.keepAliveTimeoutBuffer = 0;
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    peakSockets = Math.max(peakSockets, sockets.size);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+}
+
+const drain = async () => {
+  const until = performance.now() + 5000;
+
+  const pending = () => sockets.size > 0 || outstanding > 0;
+
+  while (pending() && performance.now() < until) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for the server's natural idle socket expiry.
+    await delay(20);
+  }
+
+  assert.equal(
+    sockets.size,
+    0,
+    "storage sockets must drain without forced closure"
+  );
+  assert.equal(outstanding, 0);
+  assert.equal(streams, 0);
+
+  return {
+    completedStreams,
+    logins,
+    logouts,
+    outstanding,
+    sockets: sockets.size,
+    streams,
+  };
+};
+
+const stream = async (consume, pool) => {
+  streams += 1;
+  peakStreams = Math.max(peakStreams, streams);
+
+  try {
+    await consume(pool);
+    completedStreams += 1;
+  } finally {
+    streams -= 1;
+  }
+};
+
+const nextSubmission = (signal, client) => {
   const reply = Promise.withResolvers();
   signal.addEventListener("abort", () => reply.reject(signal.reason), {
     once: true,
   });
-  enteredSubmission.resolve();
+  client.enteredSubmission.resolve();
 
   return reply.promise;
 };
 
-const statement = (init) => {
+const statement = (init, client) => {
   const { sqlText } = JSON.parse(new TextDecoder().decode(init.body));
 
   switch (sqlText) {
     case "SELECT interrupted": {
-      return nextSubmission(init.signal);
+      return nextSubmission(init.signal, client);
     }
 
     case "SELECT expired": {
@@ -143,7 +232,7 @@ const statement = (init) => {
   }
 };
 
-globalThis.fetch = async (input, init) => {
+const fixtureFetch = (client) => async (input, init) => {
   const url = new URL(input);
   outstanding += 1;
   peakOutstanding = Math.max(peakOutstanding, outstanding);
@@ -153,10 +242,15 @@ globalThis.fetch = async (input, init) => {
     init.signal?.throwIfAborted();
 
     if (url.origin === storage) {
-      const [, kind, index] = url.pathname.split("/");
-      const bytes = kind === "json" ? json[Number(index)] : ipc;
-      assert.ok(bytes);
+      const bytes = getPayload(url.pathname);
       externalBytes += bytes.length;
+
+      if (server) {
+        return await fetch(
+          `http://127.0.0.1:${server.address().port}${url.pathname}`,
+          { signal: init.signal }
+        );
+      }
 
       return new Response(Uint8Array.from(bytes));
     }
@@ -168,13 +262,13 @@ globalThis.fetch = async (input, init) => {
         logins += 1;
         const token = `physical-${logins}`;
         loggedIn.add(token);
-        assert.ok(loggedIn.size <= maxConnections);
+        assert.ok(loggedIn.size <= maxConnections * clients);
 
         return success({ token });
       }
 
       case "/queries/v1/query-request": {
-        return await statement(init);
+        return await statement(init, client);
       }
 
       case "/queries/v1/abort-request": {
@@ -235,8 +329,9 @@ const consumeArrow = async (pool) => {
   assert.equal(chunks, 2);
 };
 
-const workload = async (pool, round) => {
-  enteredSubmission = Promise.withResolvers();
+const workload = async (client, round) => {
+  const { pool } = client;
+  client.enteredSubmission = Promise.withResolvers();
   const controller = new AbortController();
   const reason = new Error("Fixture caller interrupted");
 
@@ -245,13 +340,13 @@ const workload = async (pool, round) => {
     { message: reason.message }
   );
 
-  await enteredSubmission.promise;
+  await client.enteredSubmission.promise;
 
   const concurrent = Promise.all([
     pool.queryValues("SELECT point"),
     pool.execute("INSERT INTO soak VALUES (?)", [round]),
-    consumeJson(pool),
-    consumeArrow(pool),
+    stream(consumeJson, pool),
+    stream(consumeArrow, pool),
     assert.rejects(pool.query("SELECT expired"), { code: "390112" }),
   ]);
 
@@ -260,6 +355,7 @@ const workload = async (pool, round) => {
   assert.deepEqual(rows, [[1n, "inline"]]);
   assert.equal(result.rowsAffected, 1n);
   const snapshot = await pool.stats();
+  assert.ok(snapshot.open <= maxConnections);
   assert.equal(snapshot.borrowed, 0);
   assert.equal(snapshot.waiting, 0);
 };
@@ -282,12 +378,30 @@ const baselineMemory = async () => {
   return memory();
 };
 
-const measureCycle = async (pool, completedRounds, sampledHigh) => {
+const all = [];
+
+const runRound = (round) =>
+  Promise.all(all.map((client) => workload(client, round)));
+
+const stats = async () => {
+  const snapshots = await Promise.all(all.map(({ pool }) => pool.stats()));
+
+  return Object.fromEntries(
+    Object.keys(snapshots[0]).map((key) => [
+      key,
+      snapshots.reduce((n, snapshot) => n + snapshot[key], 0),
+    ])
+  );
+};
+
+const close = () => Promise.all(all.map(({ pool }) => pool.close()));
+
+const measureCycle = async (completedRounds, sampledHigh) => {
   const start = performance.now();
 
   for (let round = 1; round <= roundsPerCycle; round += 1) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
-    await workload(pool, completedRounds + round);
+    await runRound(completedRounds + round);
 
     if (round % sampleEvery === 0 || round === roundsPerCycle) {
       const sample = memory();
@@ -299,38 +413,45 @@ const measureCycle = async (pool, completedRounds, sampledHigh) => {
   }
 
   const elapsedMs = performance.now() - start;
+  const resources = await drain();
   const afterGc = await baselineMemory();
-  const snapshot = await pool.stats();
+  const snapshot = await stats();
   assert.equal(snapshot.borrowed, 0);
   assert.equal(snapshot.waiting, 0);
   assert.equal(outstanding, 0);
   assert.equal(snapshot.open, loggedIn.size);
 
-  return { afterGc, elapsedMs, outstanding, pool: snapshot };
+  return { afterGc, elapsedMs, outstanding, pool: snapshot, resources };
 };
 
-const pool = await openPool(
-  {
-    account: "soak",
-    parameters: { AUTOCOMMIT: true },
-    streamChunkConcurrency: 2,
-    token: "fixture",
-    username: "fixture",
-  },
-  { maxConnections, maxWaiting: 8, minConnections: 1 }
-).catch((error) => {
-  globalThis.fetch = nativeFetch;
-  throw error;
-});
-
 try {
-  for (let round = 0; round < warmupRounds; round += 1) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
-    await workload(pool, round);
+  for (let index = 0; index < clients; index += 1) {
+    const client = {};
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Retain ownership of every pool if the next one fails to start.
+    client.pool = await openPool(
+      {
+        account: "soak",
+        fetch: fixtureFetch(client),
+        parameters: { AUTOCOMMIT: true },
+        streamChunkConcurrency: 2,
+        token: "fixture",
+        username: "fixture",
+      },
+      { maxConnections, maxWaiting: 8, minConnections: 1 }
+    );
+    all.push(client);
   }
 
+  for (let round = 0; round < warmupRounds; round += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
+    await runRound(round);
+  }
+
+  const baselineResources = await drain();
   const baseline = await baselineMemory();
-  const baselinePool = await pool.stats();
+  const baselinePool = await stats();
+  peakStreams = 0;
+  peakSockets = 0;
   const beforeBytes = externalBytes;
   peakOutstanding = outstanding;
   const sampledHigh = { ...baseline };
@@ -338,7 +459,7 @@ try {
 
   for (let cycle = 0; cycle < cycleCount; cycle += 1) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- GC-drain each cycle before starting the next.
-    cycles.push(await measureCycle(pool, cycle * roundsPerCycle, sampledHigh));
+    cycles.push(await measureCycle(cycle * roundsPerCycle, sampledHigh));
   }
 
   const elapsedMs = cycles.reduce((total, cycle) => total + cycle.elapsedMs, 0);
@@ -351,9 +472,19 @@ try {
   } = lastCycle;
 
   const shutdown = performance.now();
-  await pool.close();
+  await close();
   const shutdownMs = performance.now() - shutdown;
-  const closed = await pool.stats();
+  const closed = await stats();
+  const closedResources = await drain();
+  assert.equal(
+    completedStreams - baselineResources.completedStreams,
+    rounds * 2
+  );
+
+  if (server) {
+    assert.ok(peakSockets > 0);
+  }
+
   const recoveredMemory = await baselineMemory();
   assert.equal(outstanding, 0);
   assert.equal(loggedIn.size, 0);
@@ -366,11 +497,18 @@ try {
   process.stdout.write(
     `${JSON.stringify(
       {
+        baselineResources,
+        clients,
         closed,
+        closedResources,
         cycles,
         drained,
         elapsedMs,
         externalBytes: externalBytes - beforeBytes,
+        manifest: manifest("pool-soak", server ? "loopback" : "in-memory", {
+          seed: "fixed JSON text and connector-result.arrow",
+          warmups: warmupRounds,
+        }),
         memoryBytes: {
           baseline,
           drained: drainedMemory,
@@ -380,6 +518,8 @@ try {
         node: process.version,
         outstandingBeforeClose,
         peakOutstanding,
+        peakSockets,
+        peakStreams,
         platform: `${process.platform}/${process.arch}`,
         rounds,
         roundsPerCycle,
@@ -392,8 +532,8 @@ try {
   );
 } finally {
   try {
-    await pool.close();
+    await close();
   } finally {
-    globalThis.fetch = nativeFetch;
+    await server?.[Symbol.asyncDispose]();
   }
 }

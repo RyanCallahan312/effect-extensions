@@ -3,17 +3,12 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import {
-  arch,
-  cpuUsage,
-  env,
-  memoryUsage,
-  platform,
-  version,
-} from "node:process";
+import { arch, cpuUsage, env, platform, version } from "node:process";
 import { promisify } from "node:util";
 
 import { verifyPair } from "./measure.mjs";
+import { manifest, memorySampler } from "./report.mjs";
+import { observeRequest } from "./response.mjs";
 
 const sdkVersion = process.argv[3] ?? "2.3.1";
 const requireSdk = createRequire(path.join(process.argv[2], "package.json"));
@@ -142,17 +137,7 @@ const validate = async (execute, workload) => {
 const measure = async (execute, workload) => {
   const before = await metrics();
   globalThis.gc?.();
-  const baseline = memoryUsage();
-  let peakRss = baseline.rss;
-  let peakHeap = baseline.heapUsed;
-
-  const sample = () => {
-    const measured = memoryUsage();
-    peakRss = Math.max(peakRss, measured.rss);
-    peakHeap = Math.max(peakHeap, measured.heapUsed);
-  };
-
-  const timer = setInterval(sample, 10);
+  const memory = memorySampler();
   const startCpu = cpuUsage();
   const start = performance.now();
   let firstRowMs;
@@ -167,7 +152,7 @@ const measure = async (execute, workload) => {
         rows += 1;
 
         if (rows % 1024 === 0) {
-          sample();
+          memory.sample();
         }
       }
     } else {
@@ -175,21 +160,22 @@ const measure = async (execute, workload) => {
       firstRowMs = performance.now() - start;
     }
   } finally {
-    clearInterval(timer);
+    memory.stop();
   }
 
   const totalMs = performance.now() - start;
   const used = cpuUsage(startCpu);
-  sample();
+  const peaks = memory.deltas();
 
   const after = await metrics();
+  assert.equal(after.queryRequests - before.queryRequests, 1);
+  assert.equal(after.requests - before.requests, 1);
   assert.ok(firstRowMs !== undefined);
   assert.equal(rows, workload.rows);
 
   return {
     firstRowMs,
-    peakHeapDeltaMiB: (peakHeap - baseline.heapUsed) / 1024 ** 2,
-    peakRssDeltaMiB: (peakRss - baseline.rss) / 1024 ** 2,
+    ...peaks,
     processCpuMs: (used.user + used.system) / 1000,
     queryRequestBodyBytes: after.queryBodyBytes - before.queryBodyBytes,
     queryRequests: after.queryRequests - before.queryRequests,
@@ -225,6 +211,36 @@ const summary = (samples) => {
       ];
     })
   );
+};
+
+let activeTrace;
+
+const profileStream = async (execute, workload) => {
+  const traces = [];
+
+  for (let round = 0; round < 5; round += 1) {
+    const trace = {};
+    const start = performance.now();
+    activeTrace = { start, trace };
+    let rows = 0;
+
+    try {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- One traced stream at a time.
+      for await (const _row of execute(workload)) {
+        trace.firstRowMs ??= performance.now() - start;
+        rows += 1;
+      }
+    } finally {
+      activeTrace = undefined;
+    }
+
+    assert.equal(rows, workload.rows);
+    assert.ok(trace.bodyMs <= trace.firstRowMs && trace.inlineBytes > 0);
+    trace.bodyToRowMs = trace.firstRowMs - trace.bodyMs;
+    traces.push(trace);
+  }
+
+  return { samples: traces, summary: summary(traces) };
 };
 
 const run = async (driver) => {
@@ -268,9 +284,15 @@ const run = async (driver) => {
     const officialCheck = await validate(officialExecute, workload);
     verifyPair(connectorCheck, officialCheck);
 
+    const streamProfile = workload.streaming
+      ? // oxlint-disable-next-line eslint/no-await-in-loop -- Trace after both timed arms and verification.
+        await profileStream(connectorExecute, workload)
+      : undefined;
+
     results.push({
       correctness: connectorCheck,
       pairs,
+      streamProfile,
       summary: {
         connector: summary(pairs.map(({ connector }) => connector)),
         official: summary(pairs.map(({ official }) => official)),
@@ -295,15 +317,31 @@ const run = async (driver) => {
 await promisify(connection.connect.bind(connection))();
 
 try {
-  globalThis.fetch = (input, init) => {
+  const fetch = (input, init) => {
     const url = new URL(input);
     assert.equal(url.origin, "https://fixture.snowflakecomputing.com");
 
-    return originalFetch(origin + url.pathname + url.search, init);
+    const send = () => originalFetch(origin + url.pathname + url.search, init);
+
+    if (!activeTrace) {
+      return send();
+    }
+
+    const { trace, start } = activeTrace;
+    assert.equal(url.pathname, "/queries/v1/query-request");
+    assert.equal(trace.requestMs, undefined);
+
+    return observeRequest(send, trace, {
+      onBody: (bytes) => {
+        trace.inlineBytes = bytes;
+      },
+      start,
+    });
   };
 
   const driver = await openSession({
     ...inputs,
+    fetch,
     parameters: { USE_CACHED_RESULT: false },
     resultFormat: "json",
   });
@@ -319,6 +357,10 @@ try {
             ...JSON.parse(env.BENCH_PACKAGE_VERSIONS),
             snowflakeSdk: sdkVersion,
           },
+          manifest: manifest("node-sdk", "live-fakesnow", {
+            packages: { snowflakeSdk: sdkVersion },
+            warmups: Number(env.BENCH_SDK_WARMUPS),
+          }),
           methodology:
             "Paired warmed queries on one Fakesnow server with the same JSON result renderer; order alternates. Connections and independent row checks are outside timing. First row on collected reads is delivery of the result array. Measured streams count and discard rows. Independent executions validate ordered values and digests for each driver. CPU and sampled RSS/heap deltas are shared Node process measurements; response bytes are HTTP bodies at the server.",
           ...(await run(driver)),
@@ -329,7 +371,6 @@ try {
     );
   } finally {
     await driver.close();
-    globalThis.fetch = originalFetch;
   }
 } finally {
   await promisify(connection.destroy.bind(connection))();

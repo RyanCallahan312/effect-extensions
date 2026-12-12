@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { memoryUsage } from "node:process";
 
 import { Effect, Stream } from "effect";
+
+import { memorySampler } from "./report.mjs";
 
 const acceptRows = (rows, accept) => {
   for (const row of rows) {
@@ -64,14 +65,7 @@ export const measure = async (
   checkId = checkTextId
 ) => {
   globalThis.gc?.();
-  const baselineRss = memoryUsage.rss();
-  let peakRss = baselineRss;
-
-  const sampleMemory = () => {
-    peakRss = Math.max(peakRss, memoryUsage.rss());
-  };
-
-  const memoryTimer = setInterval(sampleMemory, 20);
+  const memory = memorySampler();
   const hash = createHash("sha256");
   let rows = 0;
   const delivery = deliveryTimer();
@@ -85,23 +79,23 @@ export const measure = async (
       hash.update("\n");
 
       if (rows === 1 || rows % 1024 === 0) {
-        sampleMemory();
+        memory.sample();
       }
     });
     const totalMs = delivery.elapsed();
-    sampleMemory();
+    const peaks = memory.deltas();
     assert.equal(rows, workload.rows, "unexpected row count");
 
     return {
       firstRowMs: delivery.firstMs,
-      peakRssDeltaMiB: (peakRss - baselineRss) / (1024 * 1024),
+      ...peaks,
       rows,
       rowsPerSecond: (rows * 1000) / totalMs,
       sha256: hash.digest("hex"),
       totalMs,
     };
   } finally {
-    clearInterval(memoryTimer);
+    memory.stop();
   }
 };
 

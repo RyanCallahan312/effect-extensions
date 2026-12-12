@@ -9,6 +9,12 @@ node packages/snowflake/bench/startup.mjs --sdk path/to/npm-prefix
 
 Each measured sample starts a separate Node process, checks the expected public export, and exits without constructing a client or connecting to Snowflake. The runner executes one unmeasured warmup per target and rotates the order across 15 measured samples. It reports both the import from within the process and the total process lifetime measured by the parent. Filesystem caches, host load and security software can affect the measurements. The empty process provides a spawn control.
 
+## Promise entry points
+
+Use `node packages/snowflake/bench/startup.mjs --bundle --samples 7` to add Bun's minified Node ESM output and its gzip size. Bundling runs outside the import samples and includes dependencies. These are complete entry point sizes. Downstream bundlers can remove unused exports.
+
+On Windows x64 with Node 24.11.0, Effect 4.1.7 and Bun 1.4.5, seven fresh processes per entry measured median SQL API and connector imports at 270 and 284 ms. Minified sizes were 237,622 and 295,433 bytes. Gzip sizes were 79,987 and 99,956 bytes. The 14 ms median gap includes the full difference between the entry points. It cannot establish the savings from loading Arrow lazily. Measure the first query as well as startup before splitting the connector.
+
 ## Example run
 
 Windows x64, Node 24.11.0, workspace Effect 4.1.7, and the local driver build. Each SDK release was measured in its own run.

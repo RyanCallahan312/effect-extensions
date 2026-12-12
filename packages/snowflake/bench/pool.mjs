@@ -9,6 +9,7 @@ import { FetchHttpClient } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 
 import { poolLayerWithHttpClient } from "../dist/session-sql.js";
+import { manifest } from "./report.mjs";
 import { observeRequest } from "./response.mjs";
 
 const rowsPerQuery = 250;
@@ -479,6 +480,7 @@ try {
           traceBlocks,
         },
         expected,
+        manifest: manifest("pool", "live-fakesnow", { warmups }),
         methodology:
           "Eight concurrent independent SELECTs use the public generic Effect SqlClient connector pool or a fixed-size Effect pool of direct native ADBC connections. Both fully materialize the same 250 ordered text records per query and verify against independent checksums after timing. Each fixed-size pool logs in exactly once per connection during warmup. Eight counterbalanced blocks per mode, no mode overlap. Query latency includes connection wait and named row materialization. Checksums and metrics calls are outside batch timing. Fakesnow handler counts measure overlapping HTTP handlers, not independent execution of DuckDB query work. This is local emulator throughput.",
         queriesPerBatch,

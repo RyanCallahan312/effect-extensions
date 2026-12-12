@@ -25,6 +25,7 @@ import {
   profileNamedRows,
 } from "./names.mjs";
 import { expectedNdjson, measureNdjson } from "./ndjson.mjs";
+import { manifest, memorySampler } from "./report.mjs";
 import { observeBody } from "./response.mjs";
 import {
   typedArrowRow,
@@ -41,6 +42,18 @@ const compareConnectorArrow = process.env.BENCH_CONNECTOR_ARROW === "1";
 const adbcNameCounter = nameCounter();
 const connectorNameCounter = nameCounter();
 const sqlNameCounter = nameCounter();
+
+const comparisonSuite = () => {
+  if (compareNames) {
+    return "names";
+  }
+
+  if (exportNdjson) {
+    return "ndjson";
+  }
+
+  return compareConnectorArrow ? "connector-arrow" : "sql-api";
+};
 
 const streamPartitionConcurrency = Number(
   process.env.SNOWFLAKE_BENCH_STREAM_CONCURRENCY ?? 1
@@ -489,14 +502,27 @@ const median = (values) => {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
-const timeSample = (workload, consumeRows, mapped) => {
-  if (workload.names) {
-    return measureNamedRows(consumeRows, mapped);
+const timeSample = async (workload, consumeRows, mapped) => {
+  if (!workload.names && !exportNdjson) {
+    return measure(
+      workload,
+      consumeRows,
+      workload.typed ? typedPayload : undefined
+    );
   }
 
-  return exportNdjson
-    ? measureNdjson(consumeRows)
-    : measure(workload, consumeRows, workload.typed ? typedPayload : undefined);
+  globalThis.gc?.();
+  const memory = memorySampler();
+
+  try {
+    const sample = workload.names
+      ? await measureNamedRows(consumeRows, mapped)
+      : await measureNdjson(consumeRows);
+
+    return { ...sample, ...memory.deltas() };
+  } finally {
+    memory.stop();
+  }
 };
 
 const sampleBlock = async (
@@ -564,6 +590,10 @@ const sampleBlock = async (
       ...adbcPhases,
       ...connectorPhases,
       firstRowMs: sample.firstRowMs,
+      peakArrayBuffersDeltaMiB: sample.peakArrayBuffersDeltaMiB,
+      peakExternalDeltaMiB: sample.peakExternalDeltaMiB,
+      peakHeapDeltaMiB: sample.peakHeapDeltaMiB,
+      peakRssDeltaMiB: sample.peakRssDeltaMiB,
       wallMs: sample.totalMs,
     };
 
@@ -615,7 +645,10 @@ const sampleBlock = async (
   }
 
   const phaseFields = Object.keys(samples[0]).filter(
-    (key) => key.startsWith("adbc") || key.startsWith("connector")
+    (key) =>
+      key.startsWith("adbc") ||
+      key.startsWith("connector") ||
+      key.startsWith("peak")
   );
 
   const block = {
@@ -992,6 +1025,10 @@ try {
           : undefined,
         connectorNullCheckRows,
         exportNdjson,
+        manifest: manifest(
+          comparisonSuite(),
+          wireReplay ? "wire-replay" : "live-fakesnow"
+        ),
         methodology: wireReplay
           ? "Warmed local HTTP wire replay. Fakesnow executed the same seeded-table queries once per mode during warmup. Timing uses captured status, headers, and HTTP bodies unchanged, including gzip SQL API partitions, inline Arrow from native ADBC, and reused response handles. Requests use loopback HTTP and both clients decode their native result formats. Driver order is counterbalanced within each workload. Query execution, serialization, and server-side compression are excluded from timed samples. Wall time includes ordered row and SHA-256 validation."
           : "Same seeded table for each comparison. One warmup per mode and query shape, then blocks with counterbalanced order. CPU is process-wide user + system time per query. Server handler wall time ends at emission of the final body; async work can continue between requests. Poll gap is elapsed from pending GET response headers until the next request starts. Response bytes count HTTP response bodies. Wall time includes ordered row and SHA-256 validation.",

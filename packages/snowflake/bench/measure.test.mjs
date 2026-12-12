@@ -12,9 +12,24 @@ import {
   summarize,
   verifyPair,
 } from "./measure.mjs";
+import { manifest } from "./report.mjs";
 import { observeBody, observeRequest } from "./response.mjs";
 
 const workload = { rows: 2 };
+
+test("reports identify the built driver and the harness independently of the working directory", () => {
+  const report = manifest("node-sdk", "live-fakesnow", {
+    packages: { snowflakeSdk: "3.4.1" },
+    warmups: 2,
+  });
+
+  assert.match(report.driverSha256, /^[a-f0-9]{64}$/u);
+  assert.match(report.harnessSha256, /^[a-f0-9]{64}$/u);
+  assert.notEqual(report.harnessSha256, report.driverSha256);
+  assert.equal(report.packages.snowflakeSdk, "3.4.1");
+  assert.equal(report.warmups, 2);
+  assert.match(report.seed, /SHA-256/u);
+});
 
 test("delivery time is fixed by the first row or batch", () => {
   const delivery = deliveryTimer();
@@ -87,6 +102,9 @@ test("paired comparison validates order, count, and content", async () => {
   assert.ok(first.totalMs >= first.firstRowMs);
   assert.ok(first.rowsPerSecond > 0);
   assert.ok(first.peakRssDeltaMiB >= 0);
+  assert.ok(first.peakArrayBuffersDeltaMiB >= 0);
+  assert.ok(first.peakExternalDeltaMiB >= 0);
+  assert.ok(first.peakHeapDeltaMiB >= 0);
 });
 
 test("summary reports the actual median of even and odd sample counts", () => {

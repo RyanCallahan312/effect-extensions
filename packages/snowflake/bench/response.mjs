@@ -44,7 +44,11 @@ export const observeBody = (response, complete, capture = false) => {
 
 // Pool and chunk traces report elapsed milliseconds. Decode profiles retain
 // absolute timestamps to compare with work measured outside the HTTP call.
-export const observeRequest = async (send, trace, { start, capture } = {}) => {
+export const observeRequest = async (
+  send,
+  trace,
+  { start, capture, onBody } = {}
+) => {
   const stamp = (phase, time) => {
     if (start === undefined) {
       trace[`${phase}At`] = time;
@@ -62,9 +66,10 @@ export const observeRequest = async (send, trace, { start, capture } = {}) => {
 
   return observeBody(
     response,
-    ({ bodyAt, readAt, bytes }) => {
+    ({ bodyAt, readAt, bytes, responseBytes }) => {
       assert.ok(requestAt <= headersAt && headersAt <= readAt);
       stamp("body", bodyAt);
+      onBody?.(responseBytes);
       capture?.(bytes);
     },
     capture !== undefined
