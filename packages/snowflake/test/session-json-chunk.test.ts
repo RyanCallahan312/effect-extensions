@@ -532,6 +532,93 @@ test(
   }
 );
 
+test(
+  "inline JSON streams convert one page at a time and stop before storage",
+  deadline,
+  async (context) => {
+    const rows = Array.from({ length: 1025 }, (_, index) => [
+      String(index + 1),
+      null,
+    ]);
+
+    const downloads = fixture(context, rows, [plain('["1026",null]')]);
+    let converted = 0;
+
+    const session = await openSession({
+      ...config,
+      resultCodecs: ({ name }) =>
+        name === "ID"
+          ? (value) => {
+              converted += 1;
+
+              return value;
+            }
+          : undefined,
+    });
+
+    context.after(session.close);
+    const iterator = session.stream("SELECT paged")[Symbol.asyncIterator]();
+    assert.equal(converted, 0);
+    const first = await iterator.next();
+    assert.deepEqual(first.value, { ID: 1n, OBJ: null });
+    assert.ok(converted > 0 && converted <= 256);
+    await iterator.return?.();
+    assert.deepEqual(downloads, []);
+    assert.ok(converted <= 256);
+    converted = 0;
+    const values = await collect(session.streamValues("SELECT paged"));
+    assert.equal(converted, 1026);
+    assert.deepEqual(
+      values,
+      Array.from({ length: 1026 }, (_, i) => [BigInt(i + 1), null])
+    );
+    assert.deepEqual(downloads, ["/chunk/0"]);
+  }
+);
+
+test(
+  "later inline JSON pages preserve absolute row positions and stop on codec failure",
+  deadline,
+  async (context) => {
+    const rows = Array.from({ length: 600 }, (_, index) => [
+      String(index),
+      null,
+    ]);
+
+    const downloads = fixture(context, rows, [plain('["600",null]')]);
+
+    const session = await openSession({
+      ...config,
+      resultCodecs: ({ name }) =>
+        name === "ID"
+          ? (value) => {
+              assert.notEqual(value, 513n, "private codec value");
+
+              return value;
+            }
+          : undefined,
+    });
+
+    context.after(session.close);
+
+    const expected = {
+      chunkIndex: 0,
+      columnIndex: 0,
+      decodeSource: "codec",
+      queryId,
+      rowIndex: 513,
+    };
+
+    await assert.rejects(
+      collect(session.streamValues("SELECT rows")),
+      expected
+    );
+    await assert.rejects(collect(session.stream("SELECT rows")), expected);
+    await assert.rejects(session.query("SELECT rows"), expected);
+    assert.deepEqual(downloads, []);
+  }
+);
+
 test("a codec failure locates the second external JSON chunk and its row", async (context) => {
   fixture(
     context,

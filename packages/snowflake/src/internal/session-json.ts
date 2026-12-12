@@ -23,7 +23,12 @@ export const decodeJsonChunk = Effect.fnUntraced(function* decodeJsonChunk<
     catch: () =>
       resultDecodeError(queryId, "Malformed Snowflake JSON chunk", chunkIndex),
     try: () => {
-      const rows: unknown = JSON.parse(`[${decodeUtf8(bytes)}]`);
+      const text = decodeUtf8(bytes);
+
+      // A single wide row is already valid JSON. Wrapping its text would
+      // force the parser to allocate a second copy of the entire chunk.
+      const rows: unknown =
+        expectedRows === 1 ? [JSON.parse(text)] : JSON.parse(`[${text}]`);
 
       return Array.isArray(rows) && rows.every(Array.isArray)
         ? rows

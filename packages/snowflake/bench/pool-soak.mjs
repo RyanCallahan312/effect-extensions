@@ -17,6 +17,12 @@ const warmupRounds = 30;
 const roundsPerCycle = Number(process.argv[2] ?? 4000);
 const cycleCount = Number(process.argv[3] ?? 1);
 const clients = Number(process.argv[4] ?? 1);
+const mode = process.argv[5] ?? (clients === 1 ? "in-memory" : "loopback");
+
+assert.ok(
+  mode === "loopback" || mode === "in-memory",
+  "Expected loopback or in-memory"
+);
 
 assert.ok(
   Number.isSafeInteger(clients) && clients >= 1 && clients <= 16,
@@ -106,7 +112,7 @@ const insertData = {
 const success = (data) => Response.json({ data, success: true });
 const abortResponse = () => Response.json({ success: true });
 
-// With more than one client, serve real response bodies on loopback. The
+// By default multiple clients use real response bodies on loopback. The
 // control fixture remains in-process so cancellation and renewal are deterministic.
 let outstanding = 0;
 let peakOutstanding = 0;
@@ -117,6 +123,7 @@ const loggedIn = new Set();
 
 const sockets = new Set();
 let peakSockets = 0;
+let socketsOpened = 0;
 let streams = 0;
 let peakStreams = 0;
 let completedStreams = 0;
@@ -130,7 +137,7 @@ const getPayload = (path) => {
 };
 
 const server =
-  clients === 1
+  mode === "in-memory"
     ? undefined
     : createServer((request, response) => {
         const bytes = getPayload(request.url);
@@ -139,9 +146,12 @@ const server =
       });
 
 if (server) {
-  server.keepAliveTimeout = 250;
+  // Advertise a usable idle interval. Sub-second timeouts can make Fetch
+  // open a fresh socket for every chunk, exhausting local ephemeral ports.
+  server.keepAliveTimeout = 3500;
   server.keepAliveTimeoutBuffer = 0;
   server.on("connection", (socket) => {
+    socketsOpened += 1;
     sockets.add(socket);
     peakSockets = Math.max(peakSockets, sockets.size);
     socket.once("close", () => sockets.delete(socket));
@@ -151,7 +161,7 @@ if (server) {
 }
 
 const drain = async () => {
-  const until = performance.now() + 5000;
+  const until = performance.now() + 8000;
 
   const pending = () => sockets.size > 0 || outstanding > 0;
 
@@ -174,6 +184,7 @@ const drain = async () => {
     logouts,
     outstanding,
     sockets: sockets.size,
+    socketsOpened,
     streams,
   };
 };
@@ -369,16 +380,61 @@ const memory = () => {
   return { arrayBuffers, external, heapTotal, heapUsed, physicalHeap, rss };
 };
 
+// Linux may continue counting reclaimable anonymous pages in RSS. Read
+// aggregate counters only at settled boundaries, outside workload timing.
+const linuxPages = async () => {
+  if (process.platform !== "linux") {
+    return;
+  }
+
+  const rollup = await readFile("/proc/self/smaps_rollup", "utf-8").catch(
+    () => null
+  );
+
+  if (rollup === null) {
+    return;
+  }
+
+  const bytes = (name) => {
+    const value = rollup
+      .split("\n")
+      .find((line) => line.startsWith(`${name}:`))
+      ?.split(/\s+/u)[1];
+
+    return value === undefined ? undefined : Number(value) * 1024;
+  };
+
+  return {
+    anonymous: bytes("Anonymous"),
+    lazyFree: bytes("LazyFree"),
+    privateDirty: bytes("Private_Dirty"),
+    rss: bytes("Rss"),
+  };
+};
+
 const baselineMemory = async () => {
   await nextTurn();
   globalThis.gc();
   await nextTurn();
   globalThis.gc();
 
-  return memory();
+  return { ...memory(), linuxPages: await linuxPages() };
 };
 
 const all = [];
+
+// Sample after dropping the harness’s last strong references. WeakRef is
+// diagnostic only. Resource closure is asserted independently of GC timing.
+const afterRelease = async () => {
+  const refs = all.map(({ pool }) => new WeakRef(pool));
+  all.length = 0;
+  const released = await baselineMemory();
+  await delay(1000);
+  const idle = await baselineMemory();
+  const reachablePools = refs.filter((ref) => ref.deref() !== undefined).length;
+
+  return { idle, reachablePools, released };
+};
 
 const runRound = (round) =>
   Promise.all(all.map((client) => workload(client, round)));
@@ -424,7 +480,7 @@ const measureCycle = async (completedRounds, sampledHigh) => {
   return { afterGc, elapsedMs, outstanding, pool: snapshot, resources };
 };
 
-try {
+const openClients = async () => {
   for (let index = 0; index < clients; index += 1) {
     const client = {};
     // oxlint-disable-next-line eslint/no-await-in-loop -- Retain ownership of every pool if the next one fails to start.
@@ -441,6 +497,10 @@ try {
     );
     all.push(client);
   }
+};
+
+try {
+  await openClients();
 
   for (let round = 0; round < warmupRounds; round += 1) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
@@ -454,7 +514,7 @@ try {
   peakSockets = 0;
   const beforeBytes = externalBytes;
   peakOutstanding = outstanding;
-  const sampledHigh = { ...baseline };
+  const sampledHigh = memory();
   const cycles = [];
 
   for (let cycle = 0; cycle < cycleCount; cycle += 1) {
@@ -494,6 +554,7 @@ try {
   assert.equal(closed.borrowed, 0);
   assert.equal(closed.retired - baselinePool.retired, rounds * 2);
 
+  const release = await afterRelease();
   process.stdout.write(
     `${JSON.stringify(
       {
@@ -505,7 +566,7 @@ try {
         drained,
         elapsedMs,
         externalBytes: externalBytes - beforeBytes,
-        manifest: manifest("pool-soak", server ? "loopback" : "in-memory", {
+        manifest: manifest("pool-soak", mode, {
           seed: "fixed JSON text and connector-result.arrow",
           warmups: warmupRounds,
         }),
@@ -513,6 +574,7 @@ try {
           baseline,
           drained: drainedMemory,
           recovered: recoveredMemory,
+          ...release,
           sampledHigh,
         },
         node: process.version,

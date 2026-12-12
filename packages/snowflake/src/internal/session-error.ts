@@ -74,7 +74,8 @@ export const resultValueError = (
   queryId: string,
   error: SnowflakeValueError,
   chunkIndex?: number,
-  batchIndex?: number
+  batchIndex?: number,
+  rowOffset = 0
 ) =>
   new SessionError({
     batchIndex,
@@ -85,5 +86,6 @@ export const resultValueError = (
     message: error.message,
     operation: "decode",
     queryId,
-    rowIndex: error.rowIndex,
+    rowIndex:
+      error.rowIndex === undefined ? undefined : rowOffset + error.rowIndex,
   });

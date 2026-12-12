@@ -242,6 +242,16 @@ export const manageClient = <
       signal: listener.signal,
     });
 
+    const takeBuffered = () => {
+      const item = buffered?.next();
+
+      if (item && !item.done) {
+        return item;
+      }
+
+      buffered = undefined;
+    };
+
     const readNext = async (): Promise<IteratorResult<A>> => {
       for (;;) {
         signal.throwIfAborted();
@@ -250,14 +260,10 @@ export const manageClient = <
           return stop();
         }
 
-        if (buffered !== undefined) {
-          const item = buffered.next();
+        const item = takeBuffered();
 
-          if (!item.done) {
-            return item;
-          }
-
-          buffered = undefined;
+        if (item) {
+          return item;
         }
 
         try {
@@ -281,15 +287,32 @@ export const manageClient = <
       }
     };
 
+    let queued = 0;
+
+    const settled = () => {
+      queued -= 1;
+
+      return true;
+    };
+
     const next = () => {
+      // The public async iterator already wraps this result in a Promise.
+      // Skip the pull queue only when no earlier call can own this row.
+      if (queued === 0 && buffered !== undefined && stopped === undefined) {
+        signal.throwIfAborted();
+        const item = takeBuffered();
+
+        if (item) {
+          return item;
+        }
+      }
+
+      queued += 1;
       // Queue each pull behind one predecessor. Only its successor wakes up.
       // oxlint-disable-next-line promise/prefer-await-to-then -- Save the next queue tail synchronously.
       const result = pulled.then(readNext);
       // oxlint-disable-next-line promise/prefer-await-to-then -- The queue tail resolves even when this reader rejects.
-      pulled = result.then(
-        () => true,
-        () => true
-      );
+      pulled = result.then(settled, settled);
 
       return result;
     };
@@ -313,6 +336,7 @@ export const manageClient = <
       let returnedBeforePull = false;
 
       return {
+        // oxlint-disable-next-line require-await -- Wrap buffered rows and synchronous aborts in the async iterator contract.
         async next() {
           if (returnedBeforePull) {
             return { done: true, value: undefined };
@@ -320,7 +344,7 @@ export const manageClient = <
 
           reader ??= startReader(operation, iteratorFor, request);
 
-          return await reader.next();
+          return reader.next();
         },
         async return() {
           if (reader !== undefined) {

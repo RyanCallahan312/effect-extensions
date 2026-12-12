@@ -70,3 +70,34 @@ test("concurrent next calls deliver rows in order across empty batches", async (
     { done: true, value: undefined },
   ]);
 });
+
+test("buffered rows cannot overtake queued pulls or survive caller cancellation", async (context) => {
+  const managed = manageClient(ManagedRuntime.make(Layer.empty), () => null);
+  context.after(managed.close);
+  const controller = new AbortController();
+
+  const source = managed.asAsyncIterable(
+    () => Stream.fromArray([[1, 2, 3], [], [4, 5, 6]]),
+    rowsInBatch,
+    { signal: controller.signal }
+  );
+
+  const reader = source[Symbol.asyncIterator]();
+  assert.deepEqual(await reader.next(), { done: false, value: 1 });
+
+  const results = await Promise.all([
+    reader.next(),
+    reader.next(),
+    reader.next(),
+    reader.next(),
+  ]);
+
+  assert.deepEqual(
+    results.map((item) => item.value),
+    [2, 3, 4, 5]
+  );
+  const reason = new Error("cancel buffered rows");
+  controller.abort(reason);
+  await assert.rejects(reader.next(), (error) => error === reason);
+  await reader.return?.();
+});

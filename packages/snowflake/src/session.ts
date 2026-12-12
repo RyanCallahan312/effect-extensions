@@ -405,10 +405,15 @@ const openJsonRows = Effect.fnUntraced(function* openJsonRows<
     Effect.mapError((error) => resultValueError(queryId, error))
   );
 
-  const first = yield* decodeRows(rows).pipe(
-    traceResultStage("decode.json", queryId),
-    Effect.mapError((error) => resultValueError(queryId, error, 0))
-  );
+  const inline = (start = 0, end = rows.length) =>
+    decodeRows(
+      start === 0 && end === rows.length ? rows : rows.slice(start, end)
+    ).pipe(
+      traceResultStage("decode.json", queryId),
+      Effect.mapError((failure) =>
+        resultValueError(queryId, failure, 0, undefined, start)
+      )
+    );
 
   const tail = (concurrency: number) =>
     chunkTail(
@@ -424,7 +429,13 @@ const openJsonRows = Effect.fnUntraced(function* openJsonRows<
       concurrency
     );
 
-  return { first, hasChunks: chunks.length > 0, numRows, tail };
+  return {
+    hasChunks: chunks.length > 0,
+    inline,
+    inlineCount: rows.length,
+    numRows,
+    tail,
+  };
 });
 
 const openJsonParts = Effect.fnUntraced(function* openJsonParts(
@@ -468,8 +479,9 @@ const openJsonParts = Effect.fnUntraced(function* openJsonParts(
   };
 
   return {
-    ...plan,
-    first: jsonPart(plan.first),
+    first: jsonPart(yield* plan.inline()),
+    hasChunks: plan.hasChunks,
+    numRows: plan.numRows,
     tail: (concurrency: number) => Stream.map(plan.tail(concurrency), jsonPart),
   };
 });
@@ -489,13 +501,48 @@ const orderedParts = <A>(
   return hasChunks ? Stream.concat(inline, tail(limit)) : inline;
 };
 
-const streamJsonRows = <A>(plan: ResultParts<readonly A[]>, limit: number) =>
-  Stream.flatMap(orderedParts(plan, limit), Stream.fromArray);
+interface JsonPlan<A> extends Omit<ResultParts<readonly A[]>, "first"> {
+  readonly inlineCount: number;
+  readonly inline: (
+    start?: number,
+    end?: number
+  ) => Effect.Effect<readonly A[], SessionError>;
+}
+
+// The wire envelope is already validated. Only convert the requested page,
+// including user codecs, before yielding control to the consumer.
+const streamJsonRows = <A>(
+  { inline, inlineCount, hasChunks, tail }: JsonPlan<A>,
+  limit: number
+) => {
+  const first =
+    inlineCount <= 256
+      ? Stream.fromArrayEffect(inline())
+      : Stream.paginate(0, (start) => {
+          const end = Math.min(start + 256, inlineCount);
+
+          return inline(start, end).pipe(
+            Effect.map(
+              (page) =>
+                [
+                  page,
+                  end < inlineCount ? Option.some(end) : Option.none<number>(),
+                ] as const
+            )
+          );
+        });
+
+  return hasChunks
+    ? Stream.concat(first, Stream.flatMap(tail(limit), Stream.fromArray))
+    : first;
+};
 
 const collectJsonRows = Effect.fnUntraced(function* collectJsonRows<A>(
-  { first, hasChunks, tail }: ResultParts<readonly A[]>,
+  { inline, hasChunks, tail }: JsonPlan<A>,
   limit: number
 ) {
+  const first = yield* inline();
+
   if (!hasChunks) {
     return first;
   }

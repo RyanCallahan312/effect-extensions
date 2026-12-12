@@ -20,7 +20,7 @@
       "target": "./dist/js.js"
     },
     "./diagnostics": {
-      "declarationSha256": "a2a5330730c973d4cc78ec5dd9204c176169cad9060d9b74e9ad8ec7c9153cbf",
+      "declarationSha256": "4046ade3d7a6fa5c0707b62203701113ffd7b663e188a00245ca9b5c6ec3460e",
       "symbols": ["TraceQueryTag", "getSnowflakeDiagnostics"],
       "target": "./dist/diagnostics.js"
     },
@@ -45,12 +45,12 @@
       "target": "./dist/sql.js"
     },
     "./stage": {
-      "declarationSha256": "4e2ed0a3184d1dd343fd1b56ac2a87001282cc4b1ad3b82d8811d86d46757ed1",
+      "declarationSha256": "347636b141a5b3c5f1a1fa2e260f2758558985a96d013f6170f9c3c2cfb31275",
       "symbols": ["exportCsv", "exportCsvResult", "loadCsv", "loadCsvResult"],
       "target": "./dist/stage.js"
     },
     "./session": {
-      "declarationSha256": "dbbb9616629eb446309ab5547b0071a08da2e75242a8ce11e831cbf6de055f67",
+      "declarationSha256": "9452a993da4d8a3df3336619e506f25060370d65bbe9f0b3b603759e7693f7f7",
       "symbols": [
         "ConnectorSession",
         "CurrentQueryTag",
@@ -75,12 +75,12 @@
       "target": "./dist/session.js"
     },
     "./session-js": {
-      "declarationSha256": "b972cccab8daed98460838125393cadee12710d9db94b3f6ee1c0630411913a0",
+      "declarationSha256": "a94d04cd4a332456f1c037bc253055775c3dac2a5492033844aee8b0d6aeaded",
       "symbols": ["SessionError", "openPool", "openSession", "readArrowColumn"],
       "target": "./dist/session-js.js"
     },
     "./session-pool": {
-      "declarationSha256": "6d38f7ea0623dcce193eb4a0e21c464bff32a225bba4cbd10dca87a1aae1cb59",
+      "declarationSha256": "2280dadf6cf5043cd69348a19dee19308ed0eb1d3746f850964eb85805e05d8b",
       "symbols": [
         "layer",
         "layerConfig",
@@ -92,7 +92,7 @@
       "target": "./dist/session-pool.js"
     },
     "./session-sql": {
-      "declarationSha256": "ca14031c5129965606650fb9955ffc5ae773c088b13bfe12affa86f41c0a27b7",
+      "declarationSha256": "9317900f130ceb900e1e3ca93623955d74ea016ba6983326466e1e69d2836086",
       "symbols": [
         "layer",
         "layerConfig",

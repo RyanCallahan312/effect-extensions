@@ -1,5 +1,25 @@
 # Connector resource replay
 
+## After releasing the pools
+
+Use the fourth argument to switch storage transports without changing pool count. Run the two modes separately. Each command below measures 4,800 rounds across six pools.
+
+```sh
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 8 6 loopback
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 8 6 in-memory
+```
+
+The harness used to keep its last pool reachable in the setup loop. Setup now runs in a separate function. After checking close, the harness drops its references, samples memory, waits one second and samples again after GC. The report records these samples as `memoryBytes.released` and `memoryBytes.idle`. The weak reference count is diagnostic because collection timing varies. Use the session, lease, stream, request and socket assertions to detect cleanup failures.
+
+The loopback runs on Node 24.11.0 each completed 9,600 measured streams. Including warmup, each recorded 9,972 logins and matching logouts. Both finished with zero reachable pools, open sessions, outstanding requests, streams or sockets. The server allows 3.5 seconds of keep-alive between requests. The total socket count includes warmup and shows the connection churn from frequent early stream exits.
+
+| Host | Sockets opened / peak concurrent | Heap used, warm / idle (MiB) | ArrayBuffers, warm / idle (MiB) | RSS, warm / idle (MiB) |
+| --- | --: | --: | --: | --: |
+| Windows x64 | 10,170 / 36 | 32.14 / 30.56 | 0.56 / 0.54 | 243.6 / 265.3 |
+| Ubuntu under WSL2 | 10,176 / 24 | 32.12 / 30.61 | 0.56 / 0.54 | 287.4 / 338.3 |
+
+RSS stayed 21.8 MiB above baseline on Windows and 50.8 MiB above baseline on Linux. Linux reported about 51 MiB more anonymous memory and zero `LazyFree` bytes in `/proc/self/smaps_rollup`. A separate Linux control using in-memory storage (`80 10 6 in-memory`) also showed elevated RSS (+96.6 MiB). Socket use alone cannot explain this pattern. A process-local trial with `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` also left RSS elevated. These runs do not establish the cause or a reliable allocator setting. The driver leaves process settings unchanged.
+
 ## Multiple clients and loopback sockets
 
 Run `node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 5 6` after building. The third argument selects six independent pools. Each issues both streams and four other operations per round. Each pool uses a private Fetch override. Multi-client runs send the storage GETs to a loopback HTTP server and retain the deterministic control fixture. The runner counts open sockets at the server, waits for natural idle expiry and checks every cycle before starting the next one. A cycle fails on undrained requests, streams, borrowed leases, waiters or sockets. Final close also checks the retirement count, zero open sessions and one logout per successful login.
