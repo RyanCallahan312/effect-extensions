@@ -2,7 +2,7 @@
 
 ## Why RSS stays high after close
 
-The results point to V8 and the native allocator retaining reusable memory. We found no evidence of a growing set of live driver objects in this workload. The original one-second sample was too early to observe Node releasing memory on its own.
+**RSS finding closed.** The results point to V8 and the native allocator retaining reusable memory. We found no evidence of a growing set of live driver objects in this workload. The original one-second sample was too early to observe Node releasing memory on its own.
 
 ### Reproduce on Node 24.11.0
 
@@ -44,7 +44,7 @@ The additional collection released 173–281 MiB of RSS while used heap changed 
 - **Repeated shutdown.** Eight successive sets of six pools in one process each ran 1,200 measured rounds. Ordinary GC ran between cycles. The first seven sets had no allocator trim or last-resort GC. Across all eight closures, ArrayBuffers stayed at 515,916 bytes and zero pools remained reachable. Windows idle RSS ranged from 294.8 to 297.1 MiB after the first set. Linux varied from 309.9 to 330.7 MiB. On the eighth close Linux RSS fell from 329.4 to 282.7 MiB after trimming and to 97.1 MiB after V8 reclamation.
 - **Heap snapshots.** In a separate Windows process, snapshots after closing sets 2, 8 and 24 showed identical counts for promises, ArrayBuffers, readable streams, responses, abort signals, weak references and sockets. Between sets 2 and 24, ordinary object shallow size rose by 1,616 bytes. V8 code and internal weak array lists accounted for about 258 KiB of growth. Snapshot collection perturbs memory, so these samples only inform object retention.
 
-Use normal idle and peak RSS to plan capacity. The driver leaves GC and allocator policy to the host. Investigate if the post-collection live heap, backing buffers, open resources or settled RSS keep rising across equivalent cycles. These bounded local fixtures cannot rule out slower leaks or establish a steady-state limit for a continuously busy service or live warehouse.
+Use normal idle and peak RSS to plan capacity. The driver leaves GC and allocator policy to the host. Reopen this finding if the post-collection live heap, backing buffers, open resources or settled RSS keep rising across equivalent cycles. These bounded local fixtures cannot rule out slower leaks or establish a steady-state limit for a continuously busy service or live warehouse.
 
 ## Earlier measurements after releasing the pools
 
@@ -122,7 +122,7 @@ A second Windows x64 run on Node 24.11.0 kept the pool open for five cycles of 2
 | Cycle 5 | 304,820,224 | 32,483,264 | 174,084,096 | 540,312 |
 | Pool closed | 303,788,032 | 31,610,984 | 174,084,096 | 523,928 |
 
-The initial RSS rise was the largest, and the increments shrank across the five cycle boundaries. RSS and used heap continued to rise after cycle one. The allocated V8 heap stayed at 174,084,096 bytes through the final cycle and close. External memory was 4,190,770 bytes at all five cycle boundaries, and ArrayBuffer bytes were constant while the pool stayed open. These measurements establish that leases, storage buffers, and pending fixture requests drained at the sampled boundaries. They leave the cause of the remaining process memory growth and its long-duration behavior open.
+The initial RSS rise was the largest, and the increments shrank across the five cycle boundaries. RSS and used heap continued to rise after cycle one. The allocated V8 heap stayed at 174,084,096 bytes through the final cycle and close. External memory was 4,190,770 bytes at all five cycle boundaries, and ArrayBuffer bytes were constant while the pool stayed open. These measurements establish that leases, storage buffers, and pending fixture requests drained at the sampled boundaries. The [later idle measurements](#why-rss-stays-high-after-close) followed the process beyond this early post-close sample.
 
 ### Cancellation bookkeeping and follow-up
 
@@ -146,7 +146,7 @@ A fresh five-cycle, 10,000-round run with this update completed in 42.31 s. At e
 | Cycle 5 | 328,355,840 | 30,754,744 | 171,462,656 | 540,488 |
 | Pool closed | 298,643,456 | 29,858,320 | 171,724,800 | 524,104 |
 
-An additional pre-update diagnostic ran four 500-round cycles in each of two fresh processes. In the ordinary Node process, post-GC RSS rose from 239,513,600 bytes after cycle one to 262,856,704 after cycle four. With `--jitless`, it went from 188,174,336 to 190,861,312 bytes over the same boundaries. Closed RSS remained above the respective warm samples in both runs. Physical heap rose by about 68 MiB in ordinary Node and 65 MiB with `--jitless`, and ArrayBuffer bytes stayed flat at open-pool boundaries. The JIT-disabled process had different timing and working set behavior. This comparison shows a runtime-dependent component and leaves the remaining RSS retention unattributed.
+An additional pre-update diagnostic ran four 500-round cycles in each of two fresh processes. In the ordinary Node process, post-GC RSS rose from 239,513,600 bytes after cycle one to 262,856,704 after cycle four. With `--jitless`, it went from 188,174,336 to 190,861,312 bytes over the same boundaries. Closed RSS remained above the respective warm samples in both runs. Physical heap rose by about 68 MiB in ordinary Node and 65 MiB with `--jitless`, and ArrayBuffer bytes stayed flat at open-pool boundaries. The JIT-disabled process had different timing and working set behavior. This early comparison showed a runtime-dependent component. The [follow-up experiments](#separate-diagnostic-runs) also isolated memory held by the native allocator.
 
 ## Backpressure and ownership
 

@@ -71,7 +71,7 @@ A reviewer can install the packed driver, run the account-free example, and sele
 - [x] Make SQL API and connector failures actionable in Effect and JavaScript. Preserve safe Snowflake code, SQLSTATE, operation, HTTP status, query ID, and request ID where available. Document how to log, classify, and reconcile representative failures. [Diagnostic fixtures](./test/diagnostics.test.ts)
 - [x] Add Effect tracing for acquire, login, submit, poll, download, decode, and close. Correlate spans with query IDs and opt-in query tags. Verify the driver spans omit credentials, bound values, and signed chunk URLs. [Trace correlation](./test/query-tag.test.ts) · [Signed-chunk trace test](./test/diagnostics.test.ts)
 - [x] Cover redirect policy, credential destination, signed storage fetches, credential redaction, and per-client host and Fetch overrides. [Transport tests](./test/session-transport.test.ts) · [Fetch overrides](./test/fetch-overrides.test.ts)
-- [x] Run concurrent read/write/stream soaks with injected failures. Verify request and lease counters drain, diagnose retained abort bookkeeping, and confirm the fix using repeated workload cycles and heap snapshots. Record the remaining RSS behavior separately from retained objects and buffers. [Resource replay](./bench/RESOURCE-SOAK.md)
+- [x] Run concurrent read/write/stream soaks with injected failures. Verify request and lease counters drain, diagnose retained abort bookkeeping, and confirm the fix using repeated workload cycles and heap snapshots. [Closed the RSS investigation](./bench/RESOURCE-SOAK.md#why-rss-stays-high-after-close) after verifying idle memory reclamation on Windows and Linux.
 
 ### Type and result contracts
 
