@@ -201,10 +201,11 @@ const resolveLockTtl = (input: Duration.Input | undefined) => {
 
 /**
  * The highest recorded migration. Both values are read as text, so neither the
- * client's `typeMapping` nor the session time zone changes them.
+ * client's `typeMapping` nor the session time zone changes them. Qualify the
+ * numeric column in ORDER BY so the text alias cannot put 9 ahead of 10.
  */
 const readLatest = (sql: SqlClient.SqlClient, table: string) =>
-  sql`SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR(DATE_PART(EPOCH_MILLISECOND, "CREATED_AT")) AS "CREATED_AT" FROM ${sql(table)} ORDER BY "MIGRATION_ID" DESC LIMIT 1`.pipe(
+  sql`SELECT TO_VARCHAR("MIGRATION_ID") AS "MIGRATION_ID", "NAME", TO_VARCHAR(DATE_PART(EPOCH_MILLISECOND, "CREATED_AT")) AS "CREATED_AT" FROM ${sql(table)} AS "LEDGER" ORDER BY "LEDGER"."MIGRATION_ID" DESC LIMIT 1`.pipe(
     Effect.flatMap(([row]) =>
       row === undefined
         ? Effect.succeedNone

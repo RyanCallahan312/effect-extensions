@@ -12,7 +12,7 @@ Run the commands in this file from the workspace root. See the [package README](
 
 ## Migration compatibility
 
-To check an ADBC upgrade, build both packages with `bun run --cwd packages/effect-snowflake build` and `bun run --cwd packages/snowflake build`. Then run `uv run --script packages/snowflake/e2e/migrator-adbc.py`. This optional check loads native Snowflake ADBC 1.11.0 from its Python wheel. It covers lock contention in both directions, expired leases, numeric ordering, idempotent upgrade and owner replacement after partial DDL. The fixture supplies `CURRENT_SESSION()` for the predecessor's single connection. A live warehouse is still needed to establish concurrent UPDATE behavior. See [migration history](MIGRATION.md#preserve-migration-history) for the downgrade caveat.
+To check an ADBC upgrade, build both packages with `bun run --cwd packages/effect-snowflake build` and `bun run --cwd packages/snowflake build`. Then run `uv run --script packages/snowflake/e2e/migrator-adbc.py`. This optional check loads native Snowflake ADBC 1.11.0 from its Python wheel. It covers lock contention in both directions, expired leases, numeric ordering, idempotent upgrade and switch-back, and owner replacement after partial DDL. The fixture supplies `CURRENT_SESSION()` for the predecessor's single connection. A live warehouse is still needed to establish concurrent UPDATE behavior. See [migration history](MIGRATION.md#preserve-migration-history) for the downgrade caveat.
 
 ## Account-free end-to-end tests
 

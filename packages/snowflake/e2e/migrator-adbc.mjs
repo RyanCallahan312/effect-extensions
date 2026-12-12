@@ -110,8 +110,15 @@ test("the ADBC and connector migrators contend on one Fakesnow ledger", async ()
       );
 
       assert.equal(Option.getOrThrow(yield* latest).id, 10);
-      // The legacy 0.5.0 latestMigration orders a VARCHAR alias. Verify
-      // persisted numeric IDs independently through its SQL connection.
+      // Both runners must use the numeric watermark, including on a switch back.
+      assert.equal(Option.getOrThrow(yield* legacyLatest).id, 10);
+      assert.deepEqual(
+        yield* oldRun({
+          "10_upgrade": Effect.die("replayed upgrade"),
+          "9_baseline": Effect.die("replayed baseline"),
+        }),
+        []
+      );
       assert.deepEqual(
         yield* legacySql`SELECT TO_VARCHAR("MIGRATION_ID") AS "ID_TEXT", "NAME" FROM MIGRATIONS.PUBLIC.HISTORY ORDER BY "MIGRATION_ID"`
           .values,
