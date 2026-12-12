@@ -1,0 +1,30 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "namespaceImportPackages": ["effect", "@effect/*"],
+        "allowedUnstableApis": [
+          "effect/Pool",
+          "effect/crypto/SecureRandom",
+          "effect/http/FetchHttpClient",
+          "effect/http/HttpClient",
+          "effect/http/HttpClientRequest",
+          "effect/http/HttpClientResponse",
+          "effect/reactivity/Reactivity",
+          "effect/sql/Migrator",
+          "effect/sql/MigratorFileSystem",
+          "effect/sql/SqlClient",
+          "effect/sql/SqlConnection",
+          "effect/sql/SqlError",
+          "effect/sql/SqlSchema",
+          "effect/sql/Statement"
+        ]
+      }
+    ],
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"]
+  },
+  "include": ["src"]
+}

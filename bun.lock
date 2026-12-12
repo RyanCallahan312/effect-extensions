@@ -65,6 +65,13 @@
         "@apache-arrow/adbc-driver-manager",
       ],
     },
+    "packages/snowflake": {
+      "name": "@rc312/snowflake",
+      "version": "0.1.0",
+      "peerDependencies": {
+        "effect": "^4.1.7",
+      },
+    },
     "packages/tss-effect-serverfn": {
       "name": "@rc312/tss-effect-serverfn",
       "version": "0.3.0",
@@ -377,6 +384,8 @@
     "@rc312/effect-aws-imds": ["@rc312/effect-aws-imds@workspace:packages/effect-aws-imds"],
 
     "@rc312/effect-snowflake": ["@rc312/effect-snowflake@workspace:packages/effect-snowflake"],
+
+    "@rc312/snowflake": ["@rc312/snowflake@workspace:packages/snowflake"],
 
     "@rc312/tss-effect-serverfn": ["@rc312/tss-effect-serverfn@workspace:packages/tss-effect-serverfn"],
 

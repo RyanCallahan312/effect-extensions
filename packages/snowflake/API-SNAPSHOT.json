@@ -1,0 +1,137 @@
+{
+  "baselinePackageVersion": "0.1.0",
+  "entries": {
+    ".": {
+      "declarationSha256": "836e76563272c6f7927c709844270c3d97e790e1c0f652538db2f54c92e8e382",
+      "symbols": [
+        "CurrentQueryTag",
+        "DialectNotSupportedError",
+        "SnowflakeClient",
+        "layer",
+        "layerConfig",
+        "layerWithHttpClient",
+        "make"
+      ],
+      "target": "./dist/client.js"
+    },
+    "./js": {
+      "declarationSha256": "4af8055ec2269a24301d6919e907704bdf9b31203228f9d916a2d20992d7aa31",
+      "symbols": ["SnowflakeError", "createClient"],
+      "target": "./dist/js.js"
+    },
+    "./diagnostics": {
+      "declarationSha256": "5de34501b8428e55dfe24680390aeba51e1442b137a87c0ab1293efd4f4a1568",
+      "symbols": ["TraceQueryTag", "getSnowflakeDiagnostics"],
+      "target": "./dist/diagnostics.js"
+    },
+    "./migrator": {
+      "declarationSha256": "eb58b8590d75c7060725a8a3d48f975c9b316e21c5727cd882df5c8e981ea167",
+      "symbols": [
+        "MigrationError",
+        "audit",
+        "fromBabelGlob",
+        "fromFileSystem",
+        "fromGlob",
+        "fromRecord",
+        "latestMigration",
+        "layer",
+        "run"
+      ],
+      "target": "./dist/migrator.js"
+    },
+    "./sql": {
+      "declarationSha256": "2a9da4445af65dddb410a6231f570fb1625df87677074abbb25d549c8d325904",
+      "symbols": ["identifierPath", "parseJson", "quoteIdentifierPath"],
+      "target": "./dist/sql.js"
+    },
+    "./stage": {
+      "declarationSha256": "7e1be81bf7fd0848ecb81eff283d6f5c69c675a2f167f76ac21fa59b1be1ff06",
+      "symbols": ["exportCsv", "exportCsvResult", "loadCsv", "loadCsvResult"],
+      "target": "./dist/stage.js"
+    },
+    "./session": {
+      "declarationSha256": "e6137dc40e0ba92d89bbb83e32cea32cb209257633c8e738dec973b2f17c9bea",
+      "symbols": [
+        "ConnectorSession",
+        "CurrentQueryTag",
+        "SessionError",
+        "cancelQuery",
+        "connectorInsertMode",
+        "describe",
+        "getQueryStatus",
+        "getResultsFromQueryId",
+        "insertRows",
+        "layer",
+        "layerConfig",
+        "layerWithHttpClient",
+        "make",
+        "readArrowColumn",
+        "streamArrowIpc",
+        "submitAsync",
+        "validateConnectorSessionConfig",
+        "withSession",
+        "withTransaction"
+      ],
+      "target": "./dist/session.js"
+    },
+    "./session-js": {
+      "declarationSha256": "61dddd49fd8b67ffcd8e719771193b038c85654bf02fecc1b274c8e3aaa2ebc9",
+      "symbols": ["SessionError", "openPool", "openSession", "readArrowColumn"],
+      "target": "./dist/session-js.js"
+    },
+    "./session-pool": {
+      "declarationSha256": "759a8699adf1d86a03423640189d9c03c982b0722bb83066493a7a5771d10514",
+      "symbols": [
+        "layer",
+        "layerConfig",
+        "layerWithHttpClient",
+        "make",
+        "ready",
+        "stats"
+      ],
+      "target": "./dist/session-pool.js"
+    },
+    "./session-sql": {
+      "declarationSha256": "78531301e331a82d0083aebb84e1151eadada5c5d38dc8027eba5779ad189cf8",
+      "symbols": [
+        "layer",
+        "layerConfig",
+        "layerWithHttpClient",
+        "poolLayer",
+        "poolLayerConfig",
+        "poolLayerWithHttpClient",
+        "sqlLayer"
+      ],
+      "target": "./dist/session-sql.js"
+    },
+    "./key-pair": {
+      "declarationSha256": "ab9b39dafc652d0c77de26cc3ea6fa257ce8b74243fa2e5712debb60f577d491",
+      "symbols": ["KeyPairError", "makeKeyPairToken"],
+      "target": "./dist/key-pair.js"
+    },
+    "./key-pair-node": {
+      "declarationSha256": "172b51cdb4f53cf3d4c5ba6cf70c82869ef532be891c7fe128933fe9a964b1f3",
+      "symbols": ["loadEncryptedKeyPair"],
+      "target": "./dist/key-pair-node.js"
+    },
+    "./values": {
+      "declarationSha256": "47e77d4b247f46197d5b4b6babd6aaef6d40ee164aa9ea10976911d75487e972",
+      "symbols": [
+        "SnowflakeValueError",
+        "decodeSnowflakeRows",
+        "encodeSnowflakeBindings",
+        "prepareSnowflakeRowDecoder"
+      ],
+      "target": "./dist/values.js"
+    },
+    "./transport": {
+      "declarationSha256": "f9543ec46751b35cdfa5af8307d3c1dcf4d9ca5609e1ecc110f7c20e35151137",
+      "symbols": ["SnowflakeTransportError", "makeTransport"],
+      "target": "./dist/transport.js"
+    },
+    "./package.json": {
+      "target": "./package.json"
+    }
+  },
+  "formatVersion": 2
+}

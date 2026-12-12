@@ -1,0 +1,43 @@
+{
+  "sql": "SELECT OBJECT_VALUE, MAP_VALUE, UNDECLARED, NO_CHILDREN, NULL_FIELDS FROM FIXTURE_STRUCTURED",
+  "rowtype": [
+    {
+      "name": "OBJECT_VALUE",
+      "type": "object",
+      "nullable": true,
+      "fields": [
+        {
+          "name": "Quoted \"Label\"",
+          "type": "array",
+          "nullable": false,
+          "fields": [
+            { "type": "fixed", "precision": 20, "scale": 4, "nullable": true }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "MAP_VALUE",
+      "type": "map",
+      "nullable": true,
+      "fields": [
+        { "type": "text", "nullable": false, "length": 64, "byteLength": 256 },
+        {
+          "type": "fixed",
+          "precision": 20,
+          "scale": 4,
+          "nullable": true,
+          "name": null
+        }
+      ]
+    },
+    { "name": "UNDECLARED", "type": "object", "nullable": true },
+    { "name": "NO_CHILDREN", "type": "object", "nullable": true, "fields": [] },
+    {
+      "name": "NULL_FIELDS",
+      "type": "object",
+      "nullable": true,
+      "fields": null
+    }
+  ]
+}

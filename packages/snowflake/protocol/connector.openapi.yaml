@@ -1,0 +1,572 @@
+openapi: 3.1.0
+info:
+  title: Unofficial Snowflake connector session protocol
+  version: 0.1.0
+  description: |
+    An observed subset for token-authenticated sessions and single statements.
+    Source pins are gosnowflake v1.17.0 and snowflake-sdk v2.3.1. Required
+    properties describe the exchanges in this profile. Upstream structs with
+    optional fields do not establish warehouse-wide guarantees. Objects allow
+    additional fields, including server metadata added in later releases.
+    Snowflake publishes a separate SQL API for /api/v2/statements.
+security:
+  - sessionToken: []
+paths:
+  /session/v1/login-request:
+    post:
+      operationId: login
+      summary: Exchange a login credential for a session
+      description: |
+        Our client places its OAuth token, PAT or signed JWT in data.TOKEN
+        and sends client_app_id and client_app_version headers alongside the
+        JSON client identity. Login needs no session Authorization header.
+        The Python PAT reference sends a placeholder Snowflake token header.
+      security: []
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/auth.go#L193-L258
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/auth.go#L267-L290
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/auth.go#L483-L516
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L1052-L1100
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L1253-L1306
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/authentication/auth_oauth_pat.js#L17-L23
+      parameters:
+        - { $ref: "#/components/parameters/OptionalRequestId" }
+        - { in: header, name: client_app_id, schema: { type: string } }
+        - { in: header, name: client_app_version, schema: { type: string } }
+        - { in: query, name: warehouse, schema: { type: string } }
+        - { in: query, name: databaseName, schema: { type: string } }
+        - { in: query, name: schemaName, schema: { type: string } }
+        - { in: query, name: roleName, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [data]
+              properties:
+                data:
+                  type: object
+                  required:
+                    [
+                      ACCOUNT_NAME,
+                      CLIENT_APP_ID,
+                      CLIENT_APP_VERSION,
+                      AUTHENTICATOR,
+                      TOKEN,
+                    ]
+                  properties:
+                    ACCOUNT_NAME: { $ref: "#/components/schemas/Text" }
+                    LOGIN_NAME:
+                      {
+                        type: string,
+                        description: Go marks login name omittable.,
+                      }
+                    CLIENT_APP_ID: { $ref: "#/components/schemas/Text" }
+                    CLIENT_APP_VERSION: { $ref: "#/components/schemas/Text" }
+                    AUTHENTICATOR:
+                      {
+                        enum: [OAUTH, PROGRAMMATIC_ACCESS_TOKEN, SNOWFLAKE_JWT],
+                      }
+                    TOKEN: { $ref: "#/components/schemas/Text" }
+                    SESSION_PARAMETERS: { type: object }
+      responses:
+        "200":
+          description: Session credentials or a rejected login
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Error" }
+                  - allOf:
+                      - { $ref: "#/components/schemas/Success" }
+                      - properties:
+                          data:
+                            allOf:
+                              - { $ref: "#/components/schemas/Credentials" }
+                              - required: [token]
+                                properties:
+                                  token: { $ref: "#/components/schemas/Text" }
+                                  sessionInfo: { type: object }
+                                  parameters:
+                                    {
+                                      type: array,
+                                      items:
+                                        {
+                                          type: object,
+                                          required: [name, value],
+                                          properties:
+                                            { name: { type: string } },
+                                        },
+                                    }
+  /queries/v1/query-request:
+    post:
+      operationId: submitQuery
+      summary: Submit a statement using the session token
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L225-L258
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L15-L33
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/bind_uploader.go#L235-L284
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/connection.go#L108-L120
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/statement.js#L1293-L1356
+      parameters:
+        - { $ref: "#/components/parameters/RequestId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sqlText]
+              properties:
+                sqlText: { type: string }
+                sequenceId:
+                  {
+                    type: integer,
+                    minimum: 0,
+                    description: Go and our client send this. Node can omit it.,
+                  }
+                asyncExec:
+                  type: boolean
+                  description: Request asynchronous submission and acknowledgement by query ID.
+                describeOnly:
+                  {
+                    type: boolean,
+                    description: Request result metadata without executing the statement.,
+                  }
+                querySubmissionTime:
+                  {
+                    type: integer,
+                    description: Milliseconds since epoch in our client.,
+                  }
+                disableOfflineChunks:
+                  { type: boolean, description: Sent by Node. }
+                parameters:
+                  type: object
+                  properties:
+                    QUERY_TAG:
+                      type: string
+                      description: Override the session query tag for this submission.
+                bindings:
+                  type: object
+                  additionalProperties:
+                    type: object
+                    required: [type, value]
+                    properties:
+                      type: { $ref: "#/components/schemas/Text" }
+                      value:
+                        description: A scalar bind carries its encoded value. For a bulk INSERT, each placeholder can instead carry a column of encoded values in row order.
+                        type: [string, array, "null"]
+                        items: { type: [string, "null"] }
+      responses:
+        "200": { $ref: "#/components/responses/Query" }
+        "202": { $ref: "#/components/responses/Accepted" }
+  /monitoring/queries/{queryId}:
+    get:
+      operationId: getQueryStatus
+      summary: Read the current execution status of a query
+      description: |
+        A session-authenticated snapshot can return an empty list when no query
+        data is visible. The Node driver returns the first status when available.
+      x-sources:
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/connection.js#L647-L725
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/monitoring.go#L75-L98
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/monitoring.go#L127-L161
+      parameters:
+        - in: path
+          name: queryId
+          required: true
+          schema:
+            type: string
+            pattern: "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        - {
+            in: query,
+            name: request_guid,
+            schema: { type: string, format: uuid },
+          }
+      responses:
+        "200":
+          description: A status snapshot or a connector error
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Error" }
+                  - type: object
+                    required: [success]
+                    properties:
+                      success: { const: true }
+                      data:
+                        type: [object, "null"]
+                        properties:
+                          queries:
+                            type: [array, "null"]
+                            items:
+                              type: object
+                              required: [status]
+                              properties:
+                                status: { $ref: "#/components/schemas/Text" }
+  /queries/{queryId}/result:
+    parameters:
+      - { $ref: "#/components/parameters/QueryId" }
+    get:
+      operationId: pollResult
+      summary: Read a pending or completed statement
+      description: Read existing results by query ID or follow a matching getResultUrl.
+      parameters:
+        - {
+            in: query,
+            name: request_guid,
+            schema: { type: string, format: uuid },
+          }
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/monitoring.go#L200-L246
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/statement.js#L1493-L1510
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/statement.js#L1602-L1632
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L269-L286
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L292-L305
+      responses:
+        "200": { $ref: "#/components/responses/Query" }
+        "202": { $ref: "#/components/responses/Accepted" }
+        "429":
+          {
+            description: Client supports throttled polls and optional Retry-After.,
+          }
+        "503":
+          {
+            description: Client supports temporarily unavailable polls and optional Retry-After.,
+          }
+  /queries/{queryId}/abort-request:
+    parameters:
+      - { $ref: "#/components/parameters/QueryId" }
+    post:
+      operationId: cancelByQueryId
+      summary: Cancel using the known server query ID
+      description: Node and our client send a bodyless POST.
+      x-sources:
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/statement.js#L1255-L1277
+      responses:
+        "200": { $ref: "#/components/responses/Acknowledgement" }
+  /queries/v1/abort-request:
+    post:
+      operationId: cancelByRequestId
+      summary: Cancel using the original submission UUID
+      description: The connector and the Node driver send the original submission UUID in the body before learning the query ID. Go also supplies separate requestId and request_guid URL parameters.
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L24-L31
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L456-L477
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/statement.js#L1255-L1277
+      parameters:
+        - { $ref: "#/components/parameters/OptionalRequestId" }
+        - {
+            in: query,
+            name: request_guid,
+            schema: { type: string, format: uuid },
+          }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requestId]
+              properties:
+                requestId: { type: string, format: uuid }
+      responses:
+        "200": { $ref: "#/components/responses/Acknowledgement" }
+  /session/token-request:
+    post:
+      operationId: renewSession
+      summary: Renew an expired session using its master token
+      security:
+        - masterToken: []
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L378-L400
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L121-L135
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L864-L870
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L1451-L1472
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L1618-L1630
+      parameters:
+        - { $ref: "#/components/parameters/OptionalRequestId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [oldSessionToken]
+              oneOf:
+                - required: [requestType]
+                - required: [REQUEST_TYPE]
+              properties:
+                oldSessionToken: { $ref: "#/components/schemas/Text" }
+                requestType: { const: RENEW, description: Go and our client. }
+                REQUEST_TYPE: { const: RENEW, description: Node. }
+      responses:
+        "200":
+          description: Replacement credentials or a renewal failure
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Error" }
+                  - allOf:
+                      - { $ref: "#/components/schemas/Success" }
+                      - properties:
+                          data:
+                            allOf:
+                              - { $ref: "#/components/schemas/Credentials" }
+                              - required: [sessionToken]
+                                properties:
+                                  sessionToken:
+                                    { $ref: "#/components/schemas/Text" }
+                                  validityInSecondsST: { type: integer }
+                                  validityInSecondsMT: { type: integer }
+  /session:
+    post:
+      operationId: logout
+      summary: Delete the session using the current session token
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/restful.go#L323-L350
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L1413-L1434
+      parameters:
+        - {
+            in: query,
+            name: delete,
+            required: true,
+            schema: { type: string, const: "true" },
+          }
+        - { $ref: "#/components/parameters/RequestId" }
+      requestBody:
+        description: Go, Node and our client omit the body. The Python reference sends an empty JSON object.
+        content:
+          application/json:
+            schema: { type: object, maxProperties: 0 }
+      responses:
+        "200": { $ref: "#/components/responses/Acknowledgement" }
+components:
+  securitySchemes:
+    sessionToken:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'Snowflake Token="<current session token>".'
+      x-sources:
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/sf.js#L830-L839
+      x-value-pattern: '^Snowflake Token="[^"\r\n]+"$'
+    masterToken:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: 'Snowflake Token="<master token>". Used only for renewal.'
+      x-value-pattern: '^Snowflake Token="[^"\r\n]+"$'
+  parameters:
+    QueryId:
+      {
+        in: path,
+        name: queryId,
+        required: true,
+        schema: { $ref: "#/components/schemas/Text" },
+      }
+    RequestId:
+      {
+        in: query,
+        name: requestId,
+        required: true,
+        schema: { type: string, format: uuid },
+      }
+    OptionalRequestId:
+      { in: query, name: requestId, schema: { type: string, format: uuid } }
+  responses:
+    Acknowledgement:
+      description: Success or a connector error
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - { $ref: "#/components/schemas/Error" }
+              - type: object
+                required: [success]
+                properties:
+                  success: { const: true }
+                  data: { type: [object, "null"] }
+                  code: { type: [string, "null"] }
+                  message: { type: [string, "null"] }
+    Accepted:
+      description: HTTP 202 with pending metadata is exercised by the strict fixture. Warehouse use of 202 is unconfirmed.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data]
+            properties:
+              data: { $ref: "#/components/schemas/PendingData" }
+              success: { type: boolean }
+    Query:
+      description: Connector statement result, pending status, or failure (including expired session code 390112).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - { $ref: "#/components/schemas/Error" }
+              - allOf:
+                  - { $ref: "#/components/schemas/Success" }
+                  - required: [code]
+                    properties:
+                      code: { $ref: "#/components/schemas/PendingCode" }
+                      data: { $ref: "#/components/schemas/PendingData" }
+              - allOf:
+                  - { $ref: "#/components/schemas/Success" }
+                  - properties:
+                      code:
+                        { not: { $ref: "#/components/schemas/PendingCode" } }
+                      data: { $ref: "#/components/schemas/Result" }
+  schemas:
+    Text: { type: string, minLength: 1 }
+    Success:
+      type: object
+      required: [success, data]
+      properties:
+        success: { const: true }
+        data: { type: object }
+        code: { type: [string, "null"] }
+        message: { type: [string, "null"] }
+    Error:
+      type: object
+      required: [success, code]
+      properties:
+        success: { const: false }
+        code: { $ref: "#/components/schemas/Text" }
+        message: { type: [string, "null"] }
+        data:
+          type: [object, "null"]
+          properties:
+            queryId: { type: [string, "null"] }
+            sqlState: { type: string }
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L115-L126
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L170-L175
+    Credentials:
+      type: object
+      properties:
+        masterToken: { $ref: "#/components/schemas/Text" }
+        validityInSeconds: { type: integer }
+        masterValidityInSeconds: { type: integer }
+        sessionId: { type: integer }
+      description: Only sessions returning a master token can be renewed by this client.
+    PendingCode:
+      description: "333333 reports query progress. 333334 acknowledges a detached asynchronous query."
+      enum: ["333333", "333334"]
+      description: In progress or asynchronous/detached.
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/errors.go#L99-L101
+    PendingData:
+      type: object
+      description: Drivers can follow the supplied result URL. The package can also construct the poll path from a query ID. The fixture exercises both forms.
+      anyOf:
+        - required: [queryId]
+        - required: [getResultUrl]
+      properties:
+        queryId: { $ref: "#/components/schemas/Text" }
+        getResultUrl: { $ref: "#/components/schemas/Text" }
+    Result:
+      type: object
+      required: [queryId]
+      description: |
+        JSON rows may precede remote fragments. Arrow IPC may be entirely
+        inline, mixed, or entirely remote with empty or omitted rowsetBase64.
+        Node decodes a remote JSON object by surrounding its comma-separated
+        rows with array brackets. Storage objects can be gzip encoded.
+        Go uses the lowercase rowsetbase64 struct tag with case-insensitive
+        JSON decoding. Fakesnow emits rowsetBase64. Row counts and optional
+        metadata depend on the statement type. Empty command results occur.
+      x-sources:
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L49-L59
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L82-L87
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/query.go#L114-L144
+        - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/chunk_downloader.go#L80-L122
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/result/result.js#L42-L63
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/result/result.js#L250-L290
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/result/chunk.js#L123-L140
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/connection/result/chunk.js#L228-L245
+        - https://github.com/snowflakedb/snowflake-connector-nodejs/blob/37c3a69c824f79566d42faa6b00eca01a768dd5a/lib/services/large_result_set.js#L129-L139
+      allOf:
+        - if:
+            required: [queryResultFormat]
+            properties: { queryResultFormat: { const: json } }
+          then:
+            properties: { rowsetBase64: { const: "" } }
+        - if:
+            required: [queryResultFormat]
+            properties: { queryResultFormat: { const: arrow } }
+          then:
+            properties: { rowset: { maxItems: 0 } }
+      anyOf:
+        - required: [rowset]
+        - required: [rowsetBase64]
+        - required: [chunks]
+        - required: [statementTypeId]
+      properties:
+        queryId: { $ref: "#/components/schemas/Text" }
+        statementTypeId: { type: integer }
+        numberOfBinds: { type: integer, minimum: 0 }
+        arrayBindSupported: { type: boolean }
+        queryResultFormat: { type: string, enum: [arrow, json] }
+        rowtype:
+          type: array
+          items:
+            allOf:
+              - { $ref: "#/components/schemas/ResultField" }
+              - type: object
+                required: [name]
+                properties:
+                  name: { type: string }
+        rowset:
+          type: array
+          items: { type: array, items: { type: [string, "null"] } }
+        rowsetBase64:
+          type: string
+          contentEncoding: base64
+          pattern: "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+        returned: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0 }
+        chunks:
+          type: array
+          items: { $ref: "#/components/schemas/Chunk" }
+        chunkHeaders: { type: object, additionalProperties: { type: string } }
+        qrmk:
+          {
+            type: string,
+            description: Optional legacy result master key for storage encryption headers.,
+          }
+    ResultField:
+      type: object
+      required: [type]
+      properties:
+        name: { type: [string, "null"] }
+        type: { $ref: "#/components/schemas/Text" }
+        extTypeName: { type: [string, "null"] }
+        byteLength: { type: [integer, "null"] }
+        length: { type: [integer, "null"] }
+        scale: { type: [integer, "null"] }
+        precision: { type: [integer, "null"] }
+        nullable: { type: boolean }
+        vectorDimension: { type: [integer, "null"] }
+        fields:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/ResultField" }
+          description: >
+            Child metadata in ordinal order. Structured OBJECT children can name attributes, ARRAY and VECTOR supply an element descriptor, and MAP provides the key then value descriptors. A child name can be absent or null.
+    Chunk:
+      type: object
+      required: [url, rowCount]
+      properties:
+        url:
+          {
+            type: string,
+            format: uri,
+            description: Signed external storage URL. Download with GET and storage-specific headers.,
+          }
+        rowCount: { type: integer, minimum: 0 }
+        compressedSize: { type: integer, minimum: 0 }
+        uncompressedSize: { type: integer, minimum: 0 }

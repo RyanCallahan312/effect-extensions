@@ -1,0 +1,48 @@
+# Authentication, deployment and SDK coverage
+
+The package's checked behavior comes from deterministic protocol fixtures, the packed runtime matrix, and Fakesnow. Login policy, identity-provider behavior, account networking, and cloud-stage transfers require separate account evidence. The Fakesnow query benchmark has a production `snowflake-sdk@3.4.1` comparison and retains the earlier 2.3.1 baseline. Pin the release and record the version when repeating a comparison. Evaluate the 4.x Universal Core preview separately, including its different file-transfer behavior. [Node.js driver](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver) · [2026 release notes](https://docs.snowflake.com/en/release-notes/clients-drivers/nodejs-2026)
+
+## Deployment priorities
+
+| Priority and demand | Scope and evidence needed |
+| --- | --- |
+| Service deployments using OAuth | Use an application-owned token provider first. It owns the IdP client secret or refresh token, expiry skew, concurrency, rotation, and credential-store policy. Supply an OAuth access token to the SQL API per request or to the connector at physical login, including newly opened pool sessions. Connector master-token renewal is a separate session protocol. For built-in flow parity, authorization code needs a user callback and secure token storage. Client credentials needs an external IdP that supports the grant. Add those flows only for a named deployment with verified expiry, revocation, and SSO requirements. [Node.js authentication](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver-authenticate) · [SQL API authentication](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating) |
+| Service deployments holding an encrypted RSA key | The optional Node helper decrypts an encrypted PKCS#8 PEM locally into the redacted input for the existing JWT signer. The portable signer generates short-lived key-pair JWTs. A pre-signed JWT or rotating token provider remains useful when an external signing service owns the key. Validate account identity, clock skew, old and new registered keys during rotation, and service policy acceptance in a disposable account. [Node.js authentication](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver-authenticate) |
+| Workloads that need to avoid long-lived credentials | Start with a caller-supplied attestation and one deployed identity platform, such as OIDC. Snowflake exposes a SQL API workload identity token type and a connector `WORKLOAD_IDENTITY` login. Neither should be inferred from OAuth support. Prove the issuer, subject and allowed audience at the service user, actual account acceptance, rejected mismatches and expired attestations, concurrent refresh and cancellation, key rotation/JWKS refresh, identity disablement, and reconnect after session expiry. Add cloud-provider discovery only when a deployment requires it. [Workload identity federation](https://docs.snowflake.com/en/user-guide/workload-identity-federation) · [SQL API authentication](https://docs.snowflake.com/en/developer-guide/sql-api/authenticating) |
+| Private hosts and enterprise proxies | Pass a trusted HTTPS `host` separately from the Snowflake account identity. Supply a per-client JavaScript `fetch` or an Effect `HttpClient` to implement runtime-specific proxy routing and trust. Exercise proxy authentication, bypass, DNS, TLS identity validation, custom trust, redirects, and aborts for account and storage endpoints independently. Record the account's private allowlist and whether each stage host is reachable from the deployment. Runtime Fetch policy and the official SDK's explicit proxy and OCSP options are different contracts. [Node.js connectivity](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver-connect) · [Private endpoint allowlist](https://docs.snowflake.com/en/sql-reference/functions/system_allowlist_privatelink) |
+| Interactive SSO or administrator-mandated MFA | Treat interaction as an opt-in runtime adapter. A desktop or CLI flow needs a system browser, a bounded single-use loopback callback with origin and correlation checks, cancellation, and a secure credential store if caching is enabled. A browser/worker deployment needs its own login and server-side gateway or compatible IdP flow. Validate the actual IdP, account MFA policy, callback rejection/timeout and cache expiry before claiming support. An unattended service should use a service credential allowed by account policy. [Node.js SSO and MFA](https://docs.snowflake.com/en/developer-guide/node-js/nodejs-driver-authenticate) · [Gateway recipes](./RECIPES.md) |
+
+The test harness can prove request shape, redaction, locally controlled expiry and injected failures. Record the pinned package revisions, runtime, IdP and cloud family, account scope, outcome and skipped cases when a real deployment is available. Keep tokens, passphrases and private networking details out of published evidence.
+
+### Loading encrypted PKCS#8 on Node
+
+`loadEncryptedKeyPair` accepts encrypted PEM text and a passphrase as redacted values. The caller reads the file or secret from its own source. Node's crypto implementation decrypts an RSA key with a modulus of at least 2048 bits. The helper returns the redacted unencrypted PKCS#8 PEM expected by the existing signer. Normalize the key at startup. Decryption uses synchronous Node crypto and redaction controls display of secrets rather than their lifetime in process memory. Errors include a safe configuration message and omit the underlying OpenSSL failure.
+
+```ts
+import { layer } from "@rc312/snowflake";
+import { loadEncryptedKeyPair } from "@rc312/snowflake/key-pair-node";
+import { Effect, Redacted } from "effect";
+
+const privateKey = await Effect.runPromise(
+  loadEncryptedKeyPair({
+    pem: Redacted.make(encryptedPem),
+    passphrase: Redacted.make(passphrase),
+  })
+);
+const Snowflake = layer({ account, username, privateKey });
+```
+
+The offline test creates its own encrypted key, decrypts it, and verifies the resulting JWT signature with the generated public key. See the [runtime matrix](./SUPPORT.md) for the portable entry points.
+
+## Stage transfers and feature demand
+
+The staged CSV helpers run `COPY INTO` for named stages. They start from files already present on a stage or export table data to stage files and report the server's per-file results. The SQL API excludes client `PUT` and `GET`. The official SDK uses a separate transfer path for internal stages. Use a cloud-provider's tools for external-stage file IO. A client-stage slice needs a named stage and grants, real Snowflake transfer metadata with encryption and credential lifetimes, and one staged load/export workflow with known contents to compare through the pinned SDK. [Stage routines](./src/stage.ts) · [SQL API limits](https://docs.snowflake.com/en/developer-guide/sql-api/intro) · [PUT](https://docs.snowflake.com/en/sql-reference/sql/put) · [GET](https://docs.snowflake.com/en/sql-reference/sql/get)
+
+Start with one provider, one file and bounded streaming bytes, then add a Node filesystem adapter over that transfer contract. Verify byte counts and integrity against trusted expected digests, compression/encryption handling, credential expiry without reusing stale signing material, and exact file contents after an independent `COPY INTO` or fetch. In a multipart follow-up, cover bounded part concurrency and memory, retrying only the failed part where supported, rejection of corrupt/truncated parts, cancellation of active I/O, safe temporary file publication, cleanup of abandoned uploads and partial local files, and observable ambiguous completion. Cloud signing and multipart behavior vary by provider and SDK version. [Universal Core file-transfer behavior](https://docs.snowflake.com/en/developer-guide/universal-core/universal-core) · [SDK transfer release notes](https://docs.snowflake.com/en/release-notes/clients-drivers/nodejs-2026)
+
+| Workflow | Present demand and next proof |
+| --- | --- |
+| Query history | The live harness already uses query history to correlate cancellation. A small bounded helper is plausible after P0 account tests establish visibility and permissions. Distinguish status polling from history and keep identifiers, caller authorization, time bounds and role-dependent visibility explicit. [Query history functions](https://docs.snowflake.com/en/sql-reference/functions/query_history) |
+| Stored procedures | Start with a real application that needs scalar or single tabular `CALL` results. Verify metadata and exact values on both transports before adding a helper. Snowflake procedure returns and multi-statement batches are separate work. The SQL API has stored procedure limitations, particularly for some Arrow-returning procedures. [RESULTSET support](https://docs.snowflake.com/en/developer-guide/snowflake-scripting/resultsets) · [SQL API limits](https://docs.snowflake.com/en/developer-guide/sql-api/intro) |
+| Change capture | No repository workflow currently uses a change feed. Evaluate native Snowflake streams or `CHANGES` if a consumer needs incremental ingestion. Prove offset advancement on committed DML, rollback, staleness and replay/deduplication at the destination before proposing a driver abstraction. [Snowflake streams](https://docs.snowflake.com/en/user-guide/streams-intro) |
+| Compatibility wrapper | No callback-based `snowflake-sdk` consumer in this package needs an adapter. Use a pinned SDK reference and the generic Promise fixture to identify actual differences in transaction scope, result shape or cleanup before adding another API. [Adapter result contracts](./API.md#adapter-results) |

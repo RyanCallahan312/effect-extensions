@@ -1,0 +1,399 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import process from "node:process";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { getHeapStatistics } from "node:v8";
+
+import { openPool } from "@rc312/snowflake/session-js";
+
+const warmupRounds = 30;
+const roundsPerCycle = Number(process.argv[2] ?? 4000);
+const cycleCount = Number(process.argv[3] ?? 1);
+const rounds = roundsPerCycle * cycleCount;
+const sampleEvery = 50;
+const maxConnections = 4;
+
+assert.ok(
+  Number.isSafeInteger(roundsPerCycle) &&
+    roundsPerCycle > 0 &&
+    Number.isSafeInteger(cycleCount) &&
+    cycleCount > 0 &&
+    rounds <= 20_000,
+  "Rounds per cycle and cycle count must be positive integers with at most 20000 total rounds"
+);
+
+assert.ok(globalThis.gc, "Run Node with --expose-gc");
+
+const queryId = "41f63b2e-b99d-4eab-be23-86e7769874a0";
+const source = new TextEncoder();
+const largeText = "雪".repeat(32_768);
+
+const json = [2, 3, 4, 5].map((id) =>
+  source.encode(JSON.stringify([String(id), largeText]))
+);
+
+const ipc = await readFile(
+  new URL("../scripts/fixtures/connector-result.arrow", import.meta.url)
+);
+
+const arrowColumns = [
+  { name: "ID", precision: 38, scale: 0, type: "fixed" },
+  { name: "AMOUNT", precision: 30, scale: 4, type: "fixed" },
+  { name: "B", type: "boolean" },
+  { name: "OCTETS", type: "binary" },
+  { name: "TXT", type: "text" },
+];
+
+const jsonColumns = [
+  { name: "ID", scale: 0, type: "fixed" },
+  { name: "PAYLOAD", type: "text" },
+];
+
+const storage = "https://storage.example.test";
+
+const descriptors = (prefix, count) =>
+  Array.from({ length: count }, (_, index) => ({
+    rowCount: 1,
+    url: `${storage}/${prefix}/${index}`,
+  }));
+
+const pointData = {
+  queryId,
+  queryResultFormat: "json",
+  rowset: [["1", "inline"]],
+  rowtype: jsonColumns,
+  statementTypeId: 4096,
+  total: 1,
+};
+
+const jsonData = {
+  ...pointData,
+  chunks: descriptors("json", json.length),
+  total: json.length + 1,
+};
+
+const arrowData = {
+  chunks: descriptors("arrow", 2),
+  queryId,
+  queryResultFormat: "arrow",
+  rowsetBase64: ipc.toString("base64"),
+  rowtype: arrowColumns,
+  statementTypeId: 4096,
+  total: 3,
+};
+
+const insertData = {
+  ...pointData,
+  rowset: [["1"]],
+  rowtype: [{ name: "number of rows inserted", scale: 0, type: "fixed" }],
+  statementTypeId: 0x31_00,
+};
+
+const success = (data) => Response.json({ data, success: true });
+const abortResponse = () => Response.json({ success: true });
+const nativeFetch = globalThis.fetch;
+
+let enteredSubmission;
+let outstanding = 0;
+let peakOutstanding = 0;
+let externalBytes = 0;
+let logins = 0;
+let logouts = 0;
+const loggedIn = new Set();
+
+const nextSubmission = (signal) => {
+  const reply = Promise.withResolvers();
+  signal.addEventListener("abort", () => reply.reject(signal.reason), {
+    once: true,
+  });
+  enteredSubmission.resolve();
+
+  return reply.promise;
+};
+
+const statement = (init) => {
+  const { sqlText } = JSON.parse(new TextDecoder().decode(init.body));
+
+  switch (sqlText) {
+    case "SELECT interrupted": {
+      return nextSubmission(init.signal);
+    }
+
+    case "SELECT expired": {
+      return Response.json({ code: "390112", success: false });
+    }
+
+    case "SELECT json stream": {
+      return success(jsonData);
+    }
+
+    case "SELECT arrow stream": {
+      return success(arrowData);
+    }
+
+    case "INSERT INTO soak VALUES (?)": {
+      return success(insertData);
+    }
+
+    default: {
+      assert.equal(sqlText, "SELECT point");
+
+      return success(pointData);
+    }
+  }
+};
+
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input);
+  outstanding += 1;
+  peakOutstanding = Math.max(peakOutstanding, outstanding);
+
+  try {
+    await nextTurn();
+    init.signal?.throwIfAborted();
+
+    if (url.origin === storage) {
+      const [, kind, index] = url.pathname.split("/");
+      const bytes = kind === "json" ? json[Number(index)] : ipc;
+      assert.ok(bytes);
+      externalBytes += bytes.length;
+
+      return new Response(Uint8Array.from(bytes));
+    }
+
+    assert.equal(url.origin, "https://soak.snowflakecomputing.com");
+
+    switch (url.pathname) {
+      case "/session/v1/login-request": {
+        logins += 1;
+        const token = `physical-${logins}`;
+        loggedIn.add(token);
+        assert.ok(loggedIn.size <= maxConnections);
+
+        return success({ token });
+      }
+
+      case "/queries/v1/query-request": {
+        return await statement(init);
+      }
+
+      case "/queries/v1/abort-request": {
+        return abortResponse();
+      }
+
+      case "/session": {
+        const authorization = new Headers(init.headers).get("authorization");
+
+        const token = /^Snowflake Token="(?<token>[^"]+)"$/u.exec(
+          authorization ?? ""
+        )?.groups?.token;
+
+        assert.ok(loggedIn.delete(token));
+        logouts += 1;
+
+        return abortResponse();
+      }
+
+      default: {
+        return assert.fail("Unexpected fixture request");
+      }
+    }
+  } finally {
+    outstanding -= 1;
+  }
+};
+
+const consumeJson = async (pool) => {
+  let rows = 0;
+
+  for await (const [id, text] of pool.streamValues("SELECT json stream")) {
+    rows += 1;
+    assert.equal(id, BigInt(rows));
+
+    if (rows === 2) {
+      assert.equal(text, largeText);
+      break;
+    }
+  }
+
+  assert.equal(rows, 2);
+};
+
+const consumeArrow = async (pool) => {
+  let chunks = 0;
+
+  for await (const chunk of pool.streamArrowIpc("SELECT arrow stream")) {
+    chunks += 1;
+    assert.equal(chunk.rowCount, 1);
+    assert.equal(chunk.bytes.length, ipc.length);
+
+    if (chunks === 2) {
+      break;
+    }
+  }
+
+  assert.equal(chunks, 2);
+};
+
+const workload = async (pool, round) => {
+  enteredSubmission = Promise.withResolvers();
+  const controller = new AbortController();
+  const reason = new Error("Fixture caller interrupted");
+
+  const cancelled = assert.rejects(
+    pool.queryValues("SELECT interrupted", [], { signal: controller.signal }),
+    { message: reason.message }
+  );
+
+  await enteredSubmission.promise;
+
+  const concurrent = Promise.all([
+    pool.queryValues("SELECT point"),
+    pool.execute("INSERT INTO soak VALUES (?)", [round]),
+    consumeJson(pool),
+    consumeArrow(pool),
+    assert.rejects(pool.query("SELECT expired"), { code: "390112" }),
+  ]);
+
+  controller.abort(reason);
+  const [[rows, result]] = await Promise.all([concurrent, cancelled]);
+  assert.deepEqual(rows, [[1n, "inline"]]);
+  assert.equal(result.rowsAffected, 1n);
+  const snapshot = await pool.stats();
+  assert.equal(snapshot.borrowed, 0);
+  assert.equal(snapshot.waiting, 0);
+};
+
+const memory = () => {
+  const { arrayBuffers, external, heapTotal, heapUsed, rss } =
+    process.memoryUsage();
+
+  const { total_physical_size: physicalHeap } = getHeapStatistics();
+
+  return { arrayBuffers, external, heapTotal, heapUsed, physicalHeap, rss };
+};
+
+const baselineMemory = async () => {
+  await nextTurn();
+  globalThis.gc();
+  await nextTurn();
+  globalThis.gc();
+
+  return memory();
+};
+
+const measureCycle = async (pool, completedRounds, sampledHigh) => {
+  const start = performance.now();
+
+  for (let round = 1; round <= roundsPerCycle; round += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
+    await workload(pool, completedRounds + round);
+
+    if (round % sampleEvery === 0 || round === roundsPerCycle) {
+      const sample = memory();
+
+      for (const metric of Object.keys(sampledHigh)) {
+        sampledHigh[metric] = Math.max(sampledHigh[metric], sample[metric]);
+      }
+    }
+  }
+
+  const elapsedMs = performance.now() - start;
+  const afterGc = await baselineMemory();
+  const snapshot = await pool.stats();
+  assert.equal(snapshot.borrowed, 0);
+  assert.equal(snapshot.waiting, 0);
+  assert.equal(outstanding, 0);
+  assert.equal(snapshot.open, loggedIn.size);
+
+  return { afterGc, elapsedMs, outstanding, pool: snapshot };
+};
+
+const pool = await openPool(
+  {
+    account: "soak",
+    parameters: { AUTOCOMMIT: true },
+    streamChunkConcurrency: 2,
+    token: "fixture",
+    username: "fixture",
+  },
+  { maxConnections, maxWaiting: 8, minConnections: 1 }
+).catch((error) => {
+  globalThis.fetch = nativeFetch;
+  throw error;
+});
+
+try {
+  for (let round = 0; round < warmupRounds; round += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Each round drains before the next one.
+    await workload(pool, round);
+  }
+
+  const baseline = await baselineMemory();
+  const baselinePool = await pool.stats();
+  const beforeBytes = externalBytes;
+  peakOutstanding = outstanding;
+  const sampledHigh = { ...baseline };
+  const cycles = [];
+
+  for (let cycle = 0; cycle < cycleCount; cycle += 1) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- GC-drain each cycle before starting the next.
+    cycles.push(await measureCycle(pool, cycle * roundsPerCycle, sampledHigh));
+  }
+
+  const elapsedMs = cycles.reduce((total, cycle) => total + cycle.elapsedMs, 0);
+  const lastCycle = cycles.at(-1);
+
+  const {
+    afterGc: drainedMemory,
+    outstanding: outstandingBeforeClose,
+    pool: drained,
+  } = lastCycle;
+
+  const shutdown = performance.now();
+  await pool.close();
+  const shutdownMs = performance.now() - shutdown;
+  const closed = await pool.stats();
+  const recoveredMemory = await baselineMemory();
+  assert.equal(outstanding, 0);
+  assert.equal(loggedIn.size, 0);
+  assert.equal(logins, logouts);
+  assert.equal(closed.open, 0);
+  assert.equal(closed.waiting, 0);
+  assert.equal(closed.borrowed, 0);
+  assert.equal(closed.retired - baselinePool.retired, rounds * 2);
+
+  process.stdout.write(
+    `${JSON.stringify(
+      {
+        closed,
+        cycles,
+        drained,
+        elapsedMs,
+        externalBytes: externalBytes - beforeBytes,
+        memoryBytes: {
+          baseline,
+          drained: drainedMemory,
+          recovered: recoveredMemory,
+          sampledHigh,
+        },
+        node: process.version,
+        outstandingBeforeClose,
+        peakOutstanding,
+        platform: `${process.platform}/${process.arch}`,
+        rounds,
+        roundsPerCycle,
+        shutdownMs,
+        warmupRounds,
+      },
+      null,
+      2
+    )}\n`
+  );
+} finally {
+  try {
+    await pool.close();
+  } finally {
+    globalThis.fetch = nativeFetch;
+  }
+}

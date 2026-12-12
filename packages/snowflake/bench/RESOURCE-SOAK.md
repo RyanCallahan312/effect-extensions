@@ -1,0 +1,78 @@
+# Connector resource replay
+
+## Reproduce
+
+Run from the repository root on Node with explicit garbage collection enabled.
+
+```sh
+bun run --cwd packages/snowflake build
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 4000
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 2000 5
+bun test packages/snowflake/test/session-chunk-window.test.ts packages/snowflake/test/session-json-chunk.test.ts
+```
+
+The soak uses an in-process Fetch fixture and the public Promise pool API. It warms up for 30 rounds, then measures 4,000 rounds. Each round runs six operations against a pool with one minimum connection, four maximum connections, eight queue slots, and stream chunk concurrency two. The operations are a read, a bound insert, a short JSON stream, a short raw Arrow stream, an expired-session failure, and a submitted read interrupted by the caller. Both streams exit after their first external chunk. The fixture yields a scheduler turn before responding and serves a roughly 96 KiB JSON row and a 1,624-byte independent Arrow IPC object. Assertions check data, retirement after expiry and interruption, the physical connection cap, balanced login/logout, and idle, borrowed and waiting state.
+
+An outstanding request is a pending invocation of the synthetic Fetch handler. The counter includes login, logout, abort, and external storage GETs. The handler uses prebuilt, in-memory responses, so the counter measures fixture request overlap. Samples of heap, RSS and ArrayBuffer memory are taken every 50 rounds and at the final round. Baseline, drained and closed measurements use two explicit GC calls separated by an event-loop turn. Shutdown timing measures the pool close call separately from GC. The runner leaves timing and memory figures as observations and asserts cleanup invariants.
+
+The optional second argument repeats the requested rounds in one process with the same pool. Each cycle drains, takes a post-GC memory sample, and checks that no requests, leases, or waiters remain before the next cycle. Workload time excludes GC between cycles. Reports also retain V8's allocated heap and external memory figures alongside RSS, used heap, and ArrayBuffer bytes.
+
+## Recorded run
+
+One Windows x64 run on Node 24.11.0 completed the measured rounds in 18.05 s and served 399,744,000 bytes of external fixture payload. Five fixture requests were outstanding at the peak, including storage and control requests that can overlap work on the four physical connections. After the workload there were three open, idle sessions and zero borrowed sessions, waiters, and outstanding requests. Close completed in 2.47 ms with zero sessions and outstanding requests. The 8,000 measured retirements and 60 warmup retirements matched the two injected failures per round.
+
+| Memory in bytes | Warm baseline after GC | Highest sampled during replay | Drained after GC | Closed after GC |
+| --- | --: | --: | --: | --: |
+| V8 heap used | 29,000,376 | 91,150,784 | 30,622,936 | 29,891,864 |
+| ArrayBuffers | 540,312 | 8,040,590 | 540,312 | 523,928 |
+| Process RSS | 144,048,128 | 227,516,416 | 227,135,488 | 226,488,320 |
+
+ArrayBuffer memory returned to its warmed scale and post-close heap finished about 0.85 MiB above baseline. RSS remained about 79 MiB above the warmed sample after close. RSS tracks process memory, including space managed by the runtime and allocator. This single bounded run measures fixture behavior and cannot establish long-duration memory stability or warehouse performance.
+
+## Repeated cycles in one process
+
+A second Windows x64 run on Node 24.11.0 kept the pool open for five cycles of 2,000 rounds each after warmup. The measured workload took 42.37 seconds, excluding GC between cycles, and served 999,360,000 bytes of external fixture payload. At each boundary three physical sessions remained idle with zero borrowed sessions, waiters, and outstanding fixture requests. Close took 2.70 ms and drained the remaining three sessions. Every successful login matched a logout. The maximum outstanding fixture request count was five.
+
+| Post-GC boundary | RSS bytes | Used heap bytes | Allocated V8 heap bytes | ArrayBuffer bytes |
+| --- | --: | --: | --: | --: |
+| Warm baseline | 144,199,680 | 29,004,088 | 99,065,856 | 540,312 |
+| Cycle 1 | 269,135,872 | 30,485,912 | 172,601,344 | 540,312 |
+| Cycle 2 | 288,280,576 | 31,128,312 | 173,035,520 | 540,312 |
+| Cycle 3 | 297,558,016 | 31,689,448 | 173,297,664 | 540,312 |
+| Cycle 4 | 304,115,712 | 32,059,800 | 174,084,096 | 540,312 |
+| Cycle 5 | 304,820,224 | 32,483,264 | 174,084,096 | 540,312 |
+| Pool closed | 303,788,032 | 31,610,984 | 174,084,096 | 523,928 |
+
+The initial RSS rise was the largest, and the increments shrank across the five cycle boundaries. RSS and used heap continued to rise after cycle one. The allocated V8 heap stayed at 174,084,096 bytes through the final cycle and close. External memory was 4,190,770 bytes at all five cycle boundaries, and ArrayBuffer bytes were constant while the pool stayed open. These measurements establish that leases, storage buffers, and pending fixture requests drained at the sampled boundaries. They leave the cause of the remaining process memory growth and its long-duration behavior open.
+
+### Cancellation bookkeeping and follow-up
+
+A separate diagnostic took V8 heap snapshots after warmup, after three 1,000-round cycles, and after close. Live `AbortSignal`, `ReadableStream`, `Response`, and `ArrayBuffer` counts stayed flat or fell. Node's abort composition registry uses records with weak references to the source and composed signals. The Promise runtime had been creating one composite per call from the caller signal and the long-lived client scope. The updated runtime creates a private native mirror keyed weakly by each caller signal, detaches its listener when the last observer leaves, and broadcasts close to active operations. [Cancellation tests](../test/client.test.ts)
+
+| Heap snapshot count                     | Warm | Drained | Closed |
+| --------------------------------------- | ---: | ------: | -----: |
+| Abort composition records before update |   57 |   3,046 |  3,031 |
+| Abort composition records after update  |    1 |      14 |      1 |
+| ArrayBuffer objects in both runs        |  114 |     114 |    109 |
+
+A fresh five-cycle, 10,000-round run with this update completed in 42.31 s. At each boundary three sessions were idle and there were zero waiters, borrowed sessions, and outstanding fixture requests. Close took 2.65 ms and released all sessions. On this Windows run V8 reported identical allocated and physical heap bytes at every boundary.
+
+| Post-GC boundary after update | RSS bytes | Used heap bytes | V8 physical heap bytes | ArrayBuffer bytes |
+| --- | --: | --: | --: | --: |
+| Warm baseline | 144,756,736 | 29,067,528 | 98,803,712 | 540,488 |
+| Cycle 1 | 262,623,232 | 30,129,192 | 171,155,456 | 540,488 |
+| Cycle 2 | 270,589,952 | 30,345,080 | 171,941,888 | 540,488 |
+| Cycle 3 | 271,749,120 | 30,474,632 | 171,679,744 | 540,488 |
+| Cycle 4 | 319,672,320 | 30,690,376 | 172,249,088 | 540,488 |
+| Cycle 5 | 328,355,840 | 30,754,744 | 171,462,656 | 540,488 |
+| Pool closed | 298,643,456 | 29,858,320 | 171,724,800 | 524,104 |
+
+An additional pre-update diagnostic ran four 500-round cycles in each of two fresh processes. In the ordinary Node process, post-GC RSS rose from 239,513,600 bytes after cycle one to 262,856,704 after cycle four. With `--jitless`, it went from 188,174,336 to 190,861,312 bytes over the same boundaries. Closed RSS remained above the respective warm samples in both runs. Physical heap rose by about 68 MiB in ordinary Node and 65 MiB with `--jitless`, and ArrayBuffer bytes stayed flat at open-pool boundaries. The JIT-disabled process had different timing and working set behavior. This comparison shows a runtime-dependent component and leaves the remaining RSS retention unattributed.
+
+## Backpressure and ownership
+
+The [narrow Arrow fixture](../test/session-chunk-window.test.ts) holds the head of the ordered download window while later objects complete. With concurrency three, its two completed successors total 3,248 bytes. After the head is delivered, at most one new request starts while the consumer is parked. Returning the stream releases the pending window. Retained typed batches and their binary views remain readable after close, and a retained binary view keeps its full IPC backing buffer.
+
+The [wide JSON fixture](../test/session-json-chunk.test.ts) uses heterogeneous rows of about 96 KiB each. While the head is held at concurrency three, two completed successors account for 196,661 bytes. After delivering the head and parking the reader, up to 294,996 bytes of completed external payload belong to the next three chunks. Iteration exit leaves the remaining four storage objects unread. Binary values from delivered JSON rows have independent storage and remain readable after close.
+
+The buffered payload budget follows the sum of object sizes in the active window. For similarly sized objects, estimate it as the concurrent chunk count times the object size. Process memory also includes the inline result, decoded rows, transient download or decompression buffers, and anything retained by the consumer. Account for each active stream separately when planning pool capacity. Keeping an Arrow batch or binary view retains its underlying chunk. Copy a small binary value when it must outlive a large chunk.

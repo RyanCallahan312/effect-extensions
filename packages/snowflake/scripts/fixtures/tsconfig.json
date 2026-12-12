@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "exactOptionalPropertyTypes": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": true,
+    "skipLibCheck": false,
+    "strict": true,
+    "target": "ES2022",
+    "types": []
+  },
+  "files": [
+    "types.mts",
+    "exports.mts",
+    "node_modules/@rc312/snowflake/examples/first-query.mjs",
+    "node_modules/@rc312/snowflake/examples/pooled-transaction.mjs"
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "name": "@rc312/snowflake",
+  "version": "0.1.0",
+  "description": "Snowflake driver for Effect SQL and JavaScript with SQL API and Arrow connector support",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RyanCallahan312/effect-extensions.git",
+    "directory": "packages/snowflake"
+  },
+  "files": [
+    "dist",
+    "src",
+    "examples/first-query.mjs",
+    "examples/pooled-transaction.mjs",
+    "examples/account-free.mjs",
+    "examples/order-export.mjs",
+    "README.md",
+    "SUPPORT.md",
+    "API.md",
+    "MIGRATION.md",
+    "RECIPES.md",
+    "SDK-COVERAGE.md",
+    "bench/stage-copy.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./dist/client.js",
+    "./js": "./dist/js.js",
+    "./diagnostics": "./dist/diagnostics.js",
+    "./migrator": "./dist/migrator.js",
+    "./sql": "./dist/sql.js",
+    "./stage": "./dist/stage.js",
+    "./session": "./dist/session.js",
+    "./session-js": "./dist/session-js.js",
+    "./session-pool": "./dist/session-pool.js",
+    "./session-sql": "./dist/session-sql.js",
+    "./key-pair": "./dist/key-pair.js",
+    "./key-pair-node": "./dist/key-pair-node.js",
+    "./values": "./dist/values.js",
+    "./transport": "./dist/transport.js",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "example:account-free": "bun run build && node examples/account-free.mjs",
+    "example:local": "bun run build && uv run --script e2e/run-fakesnow.py --example",
+    "typecheck": "tsc -b && tsc -p tsconfig.test.json",
+    "test": "bun run build && bun test ./test && node --test bench/measure.test.mjs bench/typed.test.mjs bench/ndjson.test.mjs bench/names.test.mjs bench/connector-arrow.test.mjs bench/ipc-text.test.mjs bench/arrow.test.mjs",
+    "test:e2e": "bun run build && node --test e2e/live.test.mjs",
+    "test:emulator": "bun run build && uv run --script e2e/run-fakesnow.py",
+    "test:emulator:api": "bun run build && uv run --script e2e/run-fakesnow.py --api",
+    "test:api": "bun run build && node scripts/check-api.mjs",
+    "test:packed": "bun run test:api && node scripts/check-packed.mjs",
+    "prepack": "bun run build",
+    "bench": "bun run build && bun run --cwd ../effect-snowflake build && node --expose-gc bench/compare.mjs",
+    "bench:emulator": "bun run build && bun run --cwd ../effect-snowflake build && uv run --script bench/run-fakesnow.py",
+    "bench:chunks": "bun run build && bun run --cwd ../effect-snowflake build && uv run --script bench/run-connector-chunks.py --connector-chunks",
+    "bench:typed": "bun run build && bun run --cwd ../effect-snowflake build && uv run --script bench/run-typed-decode-live.py"
+  },
+  "peerDependencies": {
+    "effect": "^4.1.7"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
