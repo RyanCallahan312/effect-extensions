@@ -42,7 +42,7 @@ assert.ok(
   "Rounds per cycle and cycle count must be positive integers with at most 20000 total rounds"
 );
 
-assert.ok(globalThis.gc, "Run Node with --expose-gc");
+const cycleSample = globalThis.gc ? "afterGc" : "afterDrain";
 
 const queryId = "41f63b2e-b99d-4eab-be23-86e7769874a0";
 const source = new TextEncoder();
@@ -412,13 +412,18 @@ const linuxPages = async () => {
   };
 };
 
+const settledMemory = async () => ({
+  ...memory(),
+  linuxPages: await linuxPages(),
+});
+
 const baselineMemory = async () => {
   await nextTurn();
-  globalThis.gc();
+  globalThis.gc?.();
   await nextTurn();
-  globalThis.gc();
+  globalThis.gc?.();
 
-  return { ...memory(), linuxPages: await linuxPages() };
+  return settledMemory();
 };
 
 const all = [];
@@ -431,9 +436,38 @@ const afterRelease = async () => {
   const released = await baselineMemory();
   await delay(1000);
   const idle = await baselineMemory();
-  const reachablePools = refs.filter((ref) => ref.deref() !== undefined).length;
 
-  return { idle, reachablePools, released };
+  const reachable = () =>
+    refs.filter((ref) => ref.deref() !== undefined).length;
+
+  if (!globalThis.gc) {
+    // Let Node schedule its own collections. A single second can miss the
+    // runtime returning pages to the OS after activity stops.
+    await delay(4000);
+    const idle5s = await settledMemory();
+    await delay(10_000);
+    const idle15s = await settledMemory();
+    await delay(15_000);
+    const idle30s = await settledMemory();
+
+    return {
+      idle,
+      idle15s,
+      idle30s,
+      idle5s,
+      reachablePools: reachable(),
+      released,
+    };
+  }
+
+  // Leave the ordinary samples above intact. Let WeakRef targets unpin
+  // before asking V8 how much more memory it can release under pressure.
+  const reachablePools = reachable();
+  await nextTurn();
+  globalThis.gc({ flavor: "last-resort", type: "major" });
+  const afterPressure = await settledMemory();
+
+  return { afterPressure, idle, reachablePools, released };
 };
 
 const runRound = (round) =>
@@ -470,14 +504,20 @@ const measureCycle = async (completedRounds, sampledHigh) => {
 
   const elapsedMs = performance.now() - start;
   const resources = await drain();
-  const afterGc = await baselineMemory();
+  const sample = await baselineMemory();
   const snapshot = await stats();
   assert.equal(snapshot.borrowed, 0);
   assert.equal(snapshot.waiting, 0);
   assert.equal(outstanding, 0);
   assert.equal(snapshot.open, loggedIn.size);
 
-  return { afterGc, elapsedMs, outstanding, pool: snapshot, resources };
+  return {
+    [cycleSample]: sample,
+    elapsedMs,
+    outstanding,
+    pool: snapshot,
+    resources,
+  };
 };
 
 const openClients = async () => {
@@ -518,7 +558,7 @@ try {
   const cycles = [];
 
   for (let cycle = 0; cycle < cycleCount; cycle += 1) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- GC-drain each cycle before starting the next.
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Drain each cycle before starting the next.
     cycles.push(await measureCycle(cycle * roundsPerCycle, sampledHigh));
   }
 
@@ -526,7 +566,7 @@ try {
   const lastCycle = cycles.at(-1);
 
   const {
-    afterGc: drainedMemory,
+    [cycleSample]: drainedMemory,
     outstanding: outstandingBeforeClose,
     pool: drained,
   } = lastCycle;

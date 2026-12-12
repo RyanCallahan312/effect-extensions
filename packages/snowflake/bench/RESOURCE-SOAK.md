@@ -1,6 +1,52 @@
 # Connector resource replay
 
-## After releasing the pools
+## Why RSS stays high after close
+
+The results point to V8 and the native allocator retaining reusable memory. We found no evidence of a growing set of live driver objects in this workload. The original one-second sample was too early to observe Node releasing memory on its own.
+
+### Reproduce on Node 24.11.0
+
+Build the driver first. Run each command in a fresh process. The first leaves collection to Node and observes the process for 30 seconds after dropping the pools. The others request GC at the workload boundaries and test additional reclamation at the end.
+
+```sh
+bun run --cwd packages/snowflake build
+node packages/snowflake/bench/pool-soak.mjs 100 8 6 in-memory
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 8 6 in-memory
+node --expose-gc packages/snowflake/bench/pool-soak.mjs 100 8 6 loopback
+```
+
+Each run used six pools and 4,800 measured rounds. Both hosts ran the same driver. Windows and Ubuntu under WSL2 share one physical machine. Each run closed 9,972 sessions including warmup. Requests, streams and storage sockets drained. No pool was reachable through the harness's weak references at the last check.
+
+**With Node scheduling GC**, the same process released over 220 MiB on each OS between the 5- and 15-second samples. RSS then stayed level through 30 seconds. A second run on each system showed the same timing. Actual collection times depend on the workload and runtime.
+
+| In-memory storage | RSS at 1 s | RSS at 5 s | RSS at 15 s | RSS at 30 s | Used heap at 30 s |
+| --- | --: | --: | --: | --: | --: |
+| Windows x64 | 318.0 MiB | 318.0 MiB | 89.3 MiB | 89.3 MiB | 28.6 MiB |
+| Ubuntu under WSL2 | 376.7 MiB | 376.7 MiB | 151.0 MiB | 151.0 MiB | 28.6 MiB |
+
+Without `--expose-gc`, cycle samples appear under `afterDrain`. The report stores the four post-release samples in `memoryBytes.idle`, `idle5s`, `idle15s` and `idle30s`. Check `manifest.explicitGc` before comparing reports.
+
+**With explicit GC**, ordinary collections still left substantial RSS. The runner preserves the original `afterGc` and `idle` measurements, then records `memoryBytes.afterPressure` after a [V8 last-resort collection](https://github.com/nodejs/node/blob/v24.11.0/deps/v8/src/extensions/gc-extension.cc#L184-L195). This diagnostic runs after all timings and cleanup checks. It does not simulate an OS memory limit.
+
+| Host and storage | RSS idle / after pressure (MiB) | Used heap idle / after pressure (MiB) |
+| --- | --: | --: |
+| Windows, in-memory | 366.10 / 85.18 | 29.06 / 29.00 |
+| Windows, loopback | 263.72 / 90.91 | 30.53 / 30.46 |
+| Ubuntu, in-memory | 357.53 / 140.64 | 28.55 / 28.51 |
+| Ubuntu, loopback | 372.27 / 164.86 | 30.82 / 30.78 |
+
+The additional collection released 173–281 MiB of RSS while used heap changed by less than 0.1 MiB. These are paired measurements within each process. The warm baseline itself can include reusable memory, so subtracting it from the idle measurement cannot quantify a leak.
+
+### Separate diagnostic runs
+
+- **Long-lived pools.** Over 19,200 in-memory rounds per OS (`160 20 6 in-memory`), each process recorded 38,772 balanced logins and logouts. Warm to idle used heap went from 30.0 to 28.6 MiB on Windows and 29.9 to 28.7 MiB on Linux. ArrayBuffers stayed near 0.5 MiB.
+- **Native memory.** In the long Linux run, glibc reported 60.4 MiB free inside its arenas at idle. A temporary process-local [malloc_trim](https://man7.org/linux/man-pages/man3/malloc_trim.3.html) probe reduced RSS from 343.3 to 287.7 MiB. The result demonstrates a reclaimable allocator component. A separate Node-only control reading the same volume of response bytes as the 4,800-round in-memory run, without Effect or the driver, also held free pages. The [Node memory usage guide](https://nodejs.org/api/process.html#processmemoryusage) describes this behavior on glibc systems.
+- **Repeated shutdown.** Eight successive sets of six pools in one process each ran 1,200 measured rounds. Ordinary GC ran between cycles. The first seven sets had no allocator trim or last-resort GC. Across all eight closures, ArrayBuffers stayed at 515,916 bytes and zero pools remained reachable. Windows idle RSS ranged from 294.8 to 297.1 MiB after the first set. Linux varied from 309.9 to 330.7 MiB. On the eighth close Linux RSS fell from 329.4 to 282.7 MiB after trimming and to 97.1 MiB after V8 reclamation.
+- **Heap snapshots.** In a separate Windows process, snapshots after closing sets 2, 8 and 24 showed identical counts for promises, ArrayBuffers, readable streams, responses, abort signals, weak references and sockets. Between sets 2 and 24, ordinary object shallow size rose by 1,616 bytes. V8 code and internal weak array lists accounted for about 258 KiB of growth. Snapshot collection perturbs memory, so these samples only inform object retention.
+
+Use normal idle and peak RSS to plan capacity. The driver leaves GC and allocator policy to the host. Investigate if the post-collection live heap, backing buffers, open resources or settled RSS keep rising across equivalent cycles. These bounded local fixtures cannot rule out slower leaks or establish a steady-state limit for a continuously busy service or live warehouse.
+
+## Earlier measurements after releasing the pools
 
 Use the fourth argument to switch storage transports without changing pool count. Run the two modes separately. Each command below measures 4,800 rounds across six pools.
 
@@ -18,7 +64,7 @@ The loopback runs on Node 24.11.0 each completed 9,600 measured streams. Includi
 | Windows x64 | 10,170 / 36 | 32.14 / 30.56 | 0.56 / 0.54 | 243.6 / 265.3 |
 | Ubuntu under WSL2 | 10,176 / 24 | 32.12 / 30.61 | 0.56 / 0.54 | 287.4 / 338.3 |
 
-RSS stayed 21.8 MiB above baseline on Windows and 50.8 MiB above baseline on Linux. Linux reported about 51 MiB more anonymous memory and zero `LazyFree` bytes in `/proc/self/smaps_rollup`. A separate Linux control using in-memory storage (`80 10 6 in-memory`) also showed elevated RSS (+96.6 MiB). Socket use alone cannot explain this pattern. A process-local trial with `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` also left RSS elevated. These runs do not establish the cause or a reliable allocator setting. The driver leaves process settings unchanged.
+RSS stayed 21.8 MiB above baseline on Windows and 50.8 MiB above baseline on Linux. Linux reported about 51 MiB more anonymous memory and zero `LazyFree` bytes in `/proc/self/smaps_rollup`. A separate Linux control using in-memory storage (`80 10 6 in-memory`) also showed elevated RSS (+96.6 MiB). Socket use alone cannot explain this pattern. A process-local trial with `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072` also left RSS elevated. These earlier runs did not isolate the cause or establish a reliable allocator setting. The driver leaves process settings unchanged.
 
 ## Multiple clients and loopback sockets
 
