@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Context, Deferred, Effect, Exit, Fiber, Scope, Stream } from "effect";
+import { TestClock } from "effect/testing";
 
 import { makeSessionReservation } from "../src/internal/session-reservation.ts";
 import { SessionError } from "../src/session.ts";
@@ -132,6 +133,57 @@ test("guarded reservations require the inherited transaction key and escaped han
     }).pipe(Effect.timeout("2 seconds"))
   );
 });
+
+test(
+  "sealing a transaction bounds permit drain and invalidates a stuck physical session",
+  { timeout: 5000 },
+  async () => {
+    await Effect.runPromise(
+      Effect.gen(function* verifyBoundedDrain() {
+        const retired = yield* Deferred.make<boolean>();
+        const blocked = yield* Deferred.make<boolean>();
+        const release = yield* Deferred.make<boolean>();
+
+        const gate = yield* makeSessionReservation(
+          unavailable,
+          Deferred.succeed(retired, true).pipe(Effect.asVoid)
+        );
+
+        const scope = yield* Scope.make();
+        const lease = yield* Scope.provide(gate.reservation, scope);
+        assert.ok(lease.beginTransaction);
+        yield* lease.beginTransaction;
+
+        const worker = yield* Effect.forkChild(
+          lease.provide(
+            gate.run(
+              Deferred.succeed(blocked, true).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.uninterruptible
+              )
+            )
+          )
+        );
+
+        yield* Deferred.await(blocked);
+
+        const closing = yield* Effect.forkChild(
+          lease.seal.pipe(Effect.uninterruptible)
+        );
+
+        yield* TestClock.adjust("9999 millis");
+        assert.equal(yield* Deferred.isDone(retired), false);
+        yield* TestClock.adjust("1 millis");
+        assert.equal(yield* Deferred.isDone(retired), true);
+        yield* Fiber.join(closing);
+        yield* Scope.close(scope, Exit.void);
+        assert.ok(Exit.isFailure(yield* Effect.exit(gate.run(Effect.void))));
+        yield* Deferred.succeed(release, true);
+        yield* Fiber.await(worker);
+      }).pipe(Effect.provide(TestClock.layer()))
+    );
+  }
+);
 
 test("invalidating an owned session prevents both reserved and future access", async () => {
   await Effect.runPromise(

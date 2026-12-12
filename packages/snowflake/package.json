@@ -48,7 +48,7 @@
     "example:account-free": "bun run build && node examples/account-free.mjs",
     "example:local": "bun run build && uv run --script e2e/run-fakesnow.py --example",
     "typecheck": "tsc -b && tsc -p tsconfig.test.json",
-    "test": "bun run build && bun test ./test && node --test bench/measure.test.mjs bench/typed.test.mjs bench/ndjson.test.mjs bench/names.test.mjs bench/connector-arrow.test.mjs bench/ipc-text.test.mjs bench/arrow.test.mjs",
+    "test": "bun run build && node scripts/check-api.mjs && bun test ./test && node --test bench/measure.test.mjs bench/typed.test.mjs bench/ndjson.test.mjs bench/names.test.mjs bench/connector-arrow.test.mjs bench/ipc-text.test.mjs bench/arrow.test.mjs",
     "test:e2e": "bun run build && node --test e2e/live.test.mjs",
     "test:emulator": "bun run build && uv run --script e2e/run-fakesnow.py",
     "test:emulator:api": "bun run build && uv run --script e2e/run-fakesnow.py --api",

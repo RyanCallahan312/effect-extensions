@@ -14,6 +14,84 @@ const basic = {
 
 const nonString = (): string => JSON.parse("42");
 
+test("checks all widths and request bounds before encoding an insert", () => {
+  const wide = {
+    ...basic,
+    columns: ["A", "B", "C", "D", "E", "F"],
+    rows: Array.from({ length: 166_667 }, () => [1, 2, 3, 4, 5, 6]),
+  };
+
+  const value = "a".repeat(1024 * 1024);
+  const large = { ...basic, rows: Array.from({ length: 129 }, () => [value]) };
+  const malformed = { ...basic, rows: [[Number.NaN], [1, 2]] };
+
+  for (const input of [wide, large, malformed]) {
+    const errors = Effect.runSync(
+      Effect.all([
+        Effect.flip(prepareInsert(input)),
+        Effect.flip(prepareArrayInsert(input)),
+      ])
+    );
+
+    for (const error of errors) {
+      assert.equal(error.operation, "bind");
+      assert.match(
+        error.message,
+        input === malformed ? /row width/u : /request limit/u
+      );
+    }
+  }
+});
+
+test("INSERT budgeting and encoding observe the same cell once", () => {
+  for (const array of [false, true]) {
+    const row = ["initial"];
+    let reads = 0;
+    Object.defineProperty(row, 0, {
+      get() {
+        reads += 1;
+
+        if (reads > 1) {
+          throw new Error("private cell");
+        }
+
+        return "original";
+      },
+    });
+    const input = { ...basic, rows: [row] };
+
+    const result = array
+      ? Effect.runSync(prepareArrayInsert(input))
+      : Effect.runSync(prepareInsert(input));
+
+    assert.equal(reads, 1);
+    assert.deepEqual(
+      result.bindings["1"]?.value,
+      array ? ["original"] : "original"
+    );
+
+    const error = array
+      ? Effect.runSync(Effect.flip(prepareArrayInsert(input)))
+      : Effect.runSync(Effect.flip(prepareInsert(input)));
+
+    assert.equal(error.operation, "bind");
+    assert.equal(error.rowIndex, 0);
+    assert.equal(error.columnIndex, 0);
+    assert.doesNotMatch(JSON.stringify(error), /private/u);
+  }
+});
+
+test("observes rejected async INSERT name transforms", () => {
+  const error = Effect.runSync(
+    Effect.flip(
+      // @ts-expect-error JavaScript callbacks can return a rejected promise.
+      prepareInsert(basic, () => Promise.reject(new Error("private")))
+    )
+  );
+
+  assert.match(error.message, /transform failed/u);
+});
+
 test("quotes each identifier independently and binds every cell in row order", async () => {
   const privateValue = "'); DELETE FROM TARGET; --";
 

@@ -11,16 +11,21 @@ export const readRetryAfter = Effect.fnUntraced(function* readRetryAfter(
   }
 
   if (/^\d+$/u.test(value)) {
-    return Duration.seconds(Number(value));
+    const millis = Number(value) * 1000;
+
+    return Number.isSafeInteger(millis) ? Duration.millis(millis) : undefined;
   }
 
   const date = Date.parse(value);
 
-  if (!/[a-z]/iu.test(value) || !Number.isFinite(date)) {
+  // Date.parse also accepts partial dates, invalid days and non-HTTP formats.
+  if (!Number.isFinite(date) || new Date(date).toUTCString() !== value) {
     return;
   }
 
   const now = yield* Clock.currentTimeMillis;
 
-  return Duration.millis(Math.max(0, date - now));
+  const delay = Math.max(0, date - now);
+
+  return Number.isSafeInteger(delay) ? Duration.millis(delay) : undefined;
 });

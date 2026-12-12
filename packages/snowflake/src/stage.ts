@@ -1,5 +1,6 @@
-import { Option, Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
 
+import { validObjectPath } from "./internal/identifier.ts";
 import { SessionError } from "./internal/session-error.ts";
 import type { ConnectorResult, openSession } from "./session-js.ts";
 import { quoteIdentifierPath } from "./sql.ts";
@@ -76,9 +77,10 @@ export interface CsvCopyResult<File> {
 const pathSegment = /^[A-Za-z0-9_=-][A-Za-z0-9_.=-]*$/u;
 
 const validatePath = (path: string) => {
-  const parts = path.split("/");
-
-  if (parts.some((part) => !pathSegment.test(part))) {
+  if (
+    !Predicate.isString(path) ||
+    path.split("/").some((part) => !pathSegment.test(part))
+  ) {
     throw new TypeError(
       "Snowflake stage paths require nonempty portable path segments"
     );
@@ -87,8 +89,18 @@ const validatePath = (path: string) => {
   return path;
 };
 
+const objectPath = (parts: IdentifierPath) => {
+  if (!validObjectPath(parts)) {
+    throw new TypeError(
+      "Snowflake COPY requires one to three valid identifier parts"
+    );
+  }
+
+  return quoteIdentifierPath(...parts);
+};
+
 const stagePath = ({ name, prefix }: StageLocation) => {
-  const root = `@${quoteIdentifierPath(...name)}/`;
+  const root = `@${objectPath(name)}/`;
 
   return prefix === undefined || prefix === ""
     ? root
@@ -104,6 +116,7 @@ const loadSql = ({
   table,
 }: LoadCsvOptions) => {
   if (
+    !Array.isArray(files) ||
     files.length < 1 ||
     files.length > 1000 ||
     new Set(files).size !== files.length
@@ -113,15 +126,17 @@ const loadSql = ({
     );
   }
 
-  const names = files.map((file) => `'${validatePath(file)}'`).join(", ");
+  const names = Array.from(files, (file) => `'${validatePath(file)}'`).join(
+    ", "
+  );
 
   const onError = skipInvalidFiles === true ? "SKIP_FILE" : "ABORT_STATEMENT";
 
-  return `COPY INTO ${quoteIdentifierPath(...table)} FROM ${stagePath(source)} FILES = (${names}) ${csv} ON_ERROR = ${onError} FORCE = FALSE PURGE = FALSE`;
+  return `COPY INTO ${objectPath(table)} FROM ${stagePath(source)} FILES = (${names}) ${csv} ON_ERROR = ${onError} FORCE = FALSE PURGE = FALSE`;
 };
 
 const exportSql = ({ destination, table }: ExportCsvOptions) =>
-  `COPY INTO ${stagePath(destination)} FROM ${quoteIdentifierPath(...table)} ${csv} INCLUDE_QUERY_ID = TRUE OVERWRITE = FALSE DETAILED_OUTPUT = TRUE`;
+  `COPY INTO ${stagePath(destination)} FROM ${objectPath(table)} ${csv} INCLUDE_QUERY_ID = TRUE OVERWRITE = FALSE DETAILED_OUTPUT = TRUE`;
 
 const decodeLoaded = Schema.decodeUnknownOption(loadFileSchema);
 const decodeExported = Schema.decodeUnknownOption(exportFileSchema);

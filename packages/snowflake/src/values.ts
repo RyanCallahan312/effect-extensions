@@ -4,8 +4,8 @@ import { encodeBinding, unsupportedBinding } from "./bindings.ts";
 import type { SnowflakeEncodedBinding } from "./bindings.ts";
 import {
   applyColumnCodec,
-  prepareColumnCodecs,
-  prepareSnowflakeResultNames,
+  badCell,
+  prepareProjection,
   resultCodecError,
   SnowflakeValueError,
 } from "./internal/values.ts";
@@ -178,11 +178,39 @@ const decodeBoolean: CellDecoder = (cell) => {
   }
 };
 
-const decodeInteger: CellDecoder = (cell) =>
-  integer.test(cell) ? BigInt(cell) : undefined;
+const fixedDecoder = (
+  precision: SnowflakeColumn["precision"],
+  scale: SnowflakeColumn["scale"]
+): CellDecoder => {
+  const whole = scale === 0;
+  const pattern = whole ? integer : decimal;
+  const digits = precision ?? 38;
 
-const decodeDecimal: CellDecoder = (cell) =>
-  decimal.test(cell) ? cell : undefined;
+  return (cell) => {
+    if (!pattern.test(cell)) {
+      return;
+    }
+
+    const point = whole ? -1 : cell.indexOf(".");
+    const end = point < 0 ? cell.length : point;
+    const fraction = point < 0 ? 0 : cell.length - point - 1;
+    let start = cell[0] === "-" || cell[0] === "+" ? 1 : 0;
+
+    while (start < end && cell[start] === "0") {
+      start += 1;
+    }
+
+    // Fixed precision reserves scale places even when text omits trailing zeros.
+    if (
+      fraction > (scale ?? digits) ||
+      end - start + (scale ?? fraction) > digits
+    ) {
+      return;
+    }
+
+    return whole ? BigInt(cell) : cell;
+  };
+};
 
 const decodeText: CellDecoder = (cell) => cell;
 
@@ -196,12 +224,12 @@ const columnDecoder = (column: SnowflakeColumn): CellDecoder => {
     case "NUMBER":
     case "DECIMAL":
     case "NUMERIC": {
-      return column.scale === 0 ? decodeInteger : decodeDecimal;
+      return fixedDecoder(column.precision, column.scale);
     }
 
     case "INT":
     case "INTEGER": {
-      return decodeInteger;
+      return fixedDecoder(column.precision, 0);
     }
 
     case "REAL":
@@ -242,15 +270,6 @@ const badRowWidth = (rowIndex: number) =>
   new SnowflakeValueError({
     decodeSource: "wire",
     message: "Snowflake row width does not match its column metadata.",
-    operation: "decode",
-    rowIndex,
-  });
-
-const badCell = (rowIndex: number, columnIndex: number) =>
-  new SnowflakeValueError({
-    columnIndex,
-    decodeSource: "wire",
-    message: "Snowflake cell does not match its column type.",
     operation: "decode",
     rowIndex,
   });
@@ -328,15 +347,12 @@ const prepareRowDecoder = (
   resultCodecs?: SnowflakeResultCodecs
 ) =>
   Effect.gen(function* prepareNamesAndDecoders() {
-    const names =
-      format === "object"
-        ? yield* prepareSnowflakeResultNames(
-            columns.map(({ name }) => name),
-            transformResultNames
-          )
-        : undefined;
-
-    const codecs = yield* prepareColumnCodecs(columns, resultCodecs);
+    const { names, codecs } = yield* prepareProjection(
+      columns,
+      format === "object" ? columns.map(({ name }) => name) : undefined,
+      transformResultNames,
+      resultCodecs
+    );
 
     const columnsWithDecoders = columns.map((column, index): PreparedColumn => {
       const read = columnDecoder(column);
@@ -421,13 +437,34 @@ export function decodeSnowflakeRows(
   );
 }
 
+const encodeAt = (bindings: readonly unknown[], index: number) => {
+  try {
+    return Object.hasOwn(bindings, index)
+      ? encodeBinding(bindings[index])
+      : undefined;
+  } catch {
+    // A JavaScript binding accessor can throw before encodeBinding runs.
+  }
+};
+
 /** Encode positional parameters into the API's one-based bindings object. */
 export const encodeSnowflakeBindings = Effect.fnUntraced(
   function* encodeSnowflakeBindings(bindings: readonly unknown[]) {
+    if (!Array.isArray(bindings)) {
+      return yield* new SnowflakeValueError({
+        message: "Snowflake bindings must be a dense array.",
+        operation: "bind",
+      });
+    }
+
     const encoded: Record<string, SnowflakeEncodedBinding> = {};
 
-    for (const [parameterIndex, value] of bindings.entries()) {
-      const binding = encodeBinding(value);
+    for (
+      let parameterIndex = 0;
+      parameterIndex < bindings.length;
+      parameterIndex += 1
+    ) {
+      const binding = encodeAt(bindings, parameterIndex);
 
       if (binding === undefined) {
         return yield* new SnowflakeValueError({

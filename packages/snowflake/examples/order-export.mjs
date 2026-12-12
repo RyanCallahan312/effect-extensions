@@ -10,6 +10,7 @@ ORDER BY ID`;
 const decimalId = /^(?:0|[1-9][0-9]{0,37})$/u;
 const encoder = new TextEncoder();
 
+/** @param {import("@rc312/snowflake/values").SnowflakeValueRow} row Selected order fields in query order. */
 const encodeOrder = ([id, amount, receipt]) => {
   if (
     !Predicate.isBigInt(id) ||
@@ -31,6 +32,7 @@ const encodeOrder = ([id, amount, receipt]) => {
 
 /**
  * @param {Pick<Awaited<ReturnType<typeof import("@rc312/snowflake/session-js").openPool>>, "streamValues">} pool Server-owned Snowflake pool.
+ * @returns {(request: Request) => Promise<Response>} A handler for the tenant-scoped export.
  * @param {(request: Request) => Promise<string | undefined>} authenticate Return the trusted tenant ID for the authenticated caller.
  */
 export const createOrderExport = (pool, authenticate) => async (request) => {
@@ -71,6 +73,7 @@ export const createOrderExport = (pool, authenticate) => async (request) => {
 
   const rows = stream[Symbol.asyncIterator]();
 
+  /** @param {unknown} [reason] The cause of client cancellation. */
   const stop = async (reason) => {
     disconnect.abort(reason);
     await rows.return?.();

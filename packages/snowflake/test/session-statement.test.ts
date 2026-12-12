@@ -120,6 +120,66 @@ test("projects JSON DML through indexed batches, named and positional reads, and
   );
 });
 
+test("prefers populated JSON over an empty inferred Arrow payload", async () => {
+  const http = mockSession({
+    data: {
+      queryId,
+      rowset: [["5"]],
+      rowsetBase64: "",
+      rowtype: [inserted],
+      statementTypeId: 12_544,
+      total: 5,
+    },
+    success: true,
+  });
+
+  const result = await Effect.runPromise(
+    Effect.gen(function* inferJson() {
+      const session = yield* make(options);
+
+      return yield* session.execute("insert into target select * from source");
+    }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
+  );
+
+  assert.equal(result.format, "json");
+  assert.equal(result.rowsAffected, 5n);
+});
+
+for (const [label, extra] of Object.entries({
+  "an explicit Arrow response containing JSON rows": {
+    queryResultFormat: "arrow",
+    rowsetBase64: "",
+    total: 0,
+  },
+  "an inconsistent total for an unknown statement": {
+    statementTypeId: 42,
+    total: 4,
+  },
+  "an unclassified inconsistent total": { total: 4 },
+  "contradictory populated Arrow and JSON rows": {
+    rowsetBase64: "AQI=",
+    total: 1,
+  },
+})) {
+  test(`rejects ${label}`, async () => {
+    const http = mockSession({
+      data: { queryId, rowset: [["1"]], rowtype: [inserted], ...extra },
+      success: true,
+    });
+
+    const error = await Effect.runPromise(
+      Effect.gen(function* rejectAmbiguousResult() {
+        const session = yield* make(options);
+
+        return yield* Effect.flip(session.execute("SELECT 1"));
+      }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
+    );
+
+    assert.equal(error.kind, "protocol");
+    assert.equal(error.queryId, queryId);
+  });
+}
+
 test("accepts legacy untagged JSON status and does not infer DML from SQL or labels", async () => {
   const http = mockSession({
     data: {

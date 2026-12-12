@@ -13,16 +13,16 @@ import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { Connection } from "effect/sql/SqlConnection";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
-import * as Statement from "effect/sql/Statement";
 
 import { isAccountIdentifier, snowflakeOrigin } from "./account.ts";
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- This creates the configured SQL compiler.
 import { makeCompiler } from "./compiler.ts";
-import { applySnowflakeDialect } from "./dialect.ts";
+import { sqlViews, useConfiguredNames } from "./dialect.ts";
 import type { SnowflakeConstructorOverrides } from "./dialect.ts";
 import { prepareInsert } from "./insert.ts";
 import type { SnowflakeInsert } from "./insert.ts";
 import { classifySqlError } from "./internal/sql-error.ts";
+import { snapshotParameters } from "./internal/sql-parameters.ts";
 import { traceResultStage } from "./internal/tracing.ts";
 import { locateSqlApiDecodeError } from "./internal/values.ts";
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- Client construction owns its signing key.
@@ -108,6 +108,15 @@ const unsupported = (operation: string, message: string) =>
   new SqlError({
     reason: new UnknownError({ cause: message, message, operation }),
   });
+
+const invalidConfig = (message: string) =>
+  sqlError(
+    new SnowflakeTransportError({
+      kind: "configuration",
+      message,
+      operation: "configure",
+    })
+  );
 
 export interface SnowflakeService extends SqlClient.Base {
   readonly insert: SnowflakeConstructorOverrides["insert"];
@@ -235,8 +244,7 @@ const connectionSettings = Effect.fnUntraced(function* connectionSettings(
       (transform) => transform !== undefined && !Predicate.isFunction(transform)
     )
   ) {
-    return yield* unsupported(
-      "configure",
+    return yield* invalidConfig(
       "Snowflake name transforms and result codecs must be functions"
     );
   }
@@ -251,8 +259,7 @@ const connectionSettings = Effect.fnUntraced(function* connectionSettings(
       (value) => !Number.isSafeInteger(value) || value < 1 || value > 64
     )
   ) {
-    return yield* unsupported(
-      "configure",
+    return yield* invalidConfig(
       "Invalid Snowflake account identifier, partition concurrency or statement timeout"
     );
   }
@@ -263,8 +270,7 @@ const connectionSettings = Effect.fnUntraced(function* connectionSettings(
   const url = snowflakeOrigin(account, config.host);
 
   if (url === undefined) {
-    return yield* unsupported(
-      "configure",
+    return yield* invalidConfig(
       "Invalid Snowflake host. Expected a hostname with an optional HTTPS port"
     );
   }
@@ -278,8 +284,7 @@ const connectionSettings = Effect.fnUntraced(function* connectionSettings(
       (key.toLowerCase() === "binary_output_format" &&
         value.toUpperCase() !== "HEX")
     ) {
-      return yield* unsupported(
-        "configure",
+      return yield* invalidConfig(
         "Session parameters require string values. The client controls statement counts and requires HEX binary output"
       );
     }
@@ -289,12 +294,25 @@ const connectionSettings = Effect.fnUntraced(function* connectionSettings(
 });
 
 export const make = Effect.fnUntraced(function* make(
-  config: SnowflakeConfig
+  options: SnowflakeConfig
 ): Effect.fn.Return<
   SnowflakeService & SqlClient.SqlClient,
   SqlError,
   HttpClient | Reactivity.Reactivity
 > {
+  const config = yield* Effect.try({
+    catch: () => invalidConfig("Invalid Snowflake configuration"),
+    try: () => {
+      const copy = { ...options };
+
+      if (copy.parameters !== undefined) {
+        copy.parameters = snapshotParameters(copy.parameters);
+      }
+
+      return copy;
+    },
+  });
+
   const { concurrency, settings, streamConcurrency, url } =
     yield* connectionSettings(config);
 
@@ -333,9 +351,9 @@ export const make = Effect.fnUntraced(function* make(
     params?: readonly unknown[]
   ) {
     const bindings =
-      params && params.length > 0
-        ? yield* encodeSnowflakeBindings(params)
-        : undefined;
+      params === undefined || (Array.isArray(params) && params.length === 0)
+        ? undefined
+        : yield* encodeSnowflakeBindings(params);
 
     return { ...settings, bindings, statement: sql };
   });
@@ -447,16 +465,26 @@ export const make = Effect.fnUntraced(function* make(
         return first;
       }
 
-      const rest = yield* Effect.forEach(
-        Array.from({ length: result.partitionCount - 1 }, (_, i) => i + 1),
-        (index) =>
-          Effect.flatMap(result.fetchPartition(index), (rows) =>
-            decodeRows(rows, index)
-          ),
-        { concurrency }
-      );
+      // Ordered finite concurrency releases each partition as it is appended.
+      return yield* Stream.range(1, result.partitionCount - 1).pipe(
+        Stream.mapEffect(
+          (index) =>
+            Effect.flatMap(result.fetchPartition(index), (rows) =>
+              decodeRows(rows, index)
+            ),
+          { concurrency }
+        ),
+        Stream.runFold(
+          () => [...first],
+          (rows, partition) => {
+            for (const row of partition) {
+              rows.push(row);
+            }
 
-      return [first, ...rest].flat();
+            return rows;
+          }
+        )
+      );
     }).pipe(Effect.mapError(sqlError), Effect.scoped);
 
   const values: SnowflakeService["queryValues"] = (sql, params, submission) =>
@@ -511,39 +539,63 @@ export const make = Effect.fnUntraced(function* make(
     };
   };
 
-  const transactionBatch: SnowflakeService["transactionBatch"] = (
-    statements,
-    submission
-  ) => {
-    if (
-      statements.length === 0 ||
-      statements.some((text) => text.trim().length === 0)
+  const transactionBatch: SnowflakeService["transactionBatch"] =
+    Effect.fnUntraced(function* transactionBatch(
+      statements: readonly string[],
+      submission?: SnowflakeSubmission
     ) {
-      return Effect.fail(
-        unsupported(
-          "transaction.batch",
-          "Provide one or more nonempty SQL statements"
-        )
-      );
-    }
+      const batch = yield* Effect.try({
+        catch: () =>
+          sqlError(
+            new SnowflakeTransportError({
+              kind: "configuration",
+              message:
+                "Provide an array of one or more nonempty SQL statements",
+              operation: "submit",
+            })
+          ),
+        try: () => {
+          if (!Array.isArray(statements) || statements.length === 0) {
+            throw new TypeError("Expected a nonempty array of statements");
+          }
 
-    const batch = ["BEGIN TRANSACTION", ...statements, "COMMIT"];
+          const sql = ["BEGIN TRANSACTION"];
 
-    return transport
-      .executeBatchHandles(
-        {
-          ...settings,
-          statement: batch.join("\n;\n"),
+          for (let i = 0; i < statements.length; i += 1) {
+            const text: unknown = statements[i];
+
+            if (
+              !Object.hasOwn(statements, i) ||
+              !Predicate.isString(text) ||
+              text.trim().length === 0
+            ) {
+              throw new TypeError("Expected a nonempty SQL statement");
+            }
+
+            sql.push(text);
+          }
+
+          sql.push("COMMIT");
+
+          return sql;
         },
-        batch.length,
-        submission
-      )
-      .pipe(
-        Effect.map((handles) => handles.slice(1, -1)),
-        Effect.mapError(sqlError),
-        Effect.scoped
-      );
-  };
+      });
+
+      return yield* transport
+        .executeBatchHandles(
+          {
+            ...settings,
+            statement: batch.join("\n;\n"),
+          },
+          batch.length,
+          submission
+        )
+        .pipe(
+          Effect.map((handles) => handles.slice(1, -1)),
+          Effect.mapError(sqlError),
+          Effect.scoped
+        );
+    });
 
   const { transformQueryNames, transformResultNames } = config;
 
@@ -559,9 +611,7 @@ export const make = Effect.fnUntraced(function* make(
           );
 
   const transformRows =
-    transformResultNames === undefined
-      ? undefined
-      : Statement.defaultTransforms(transformResultNames, false).array;
+    transformResultNames === undefined ? undefined : useConfiguredNames;
 
   // Statement.withoutTransform passes undefined. For the configured callback, map
   // schema labels during decoding so each named row is allocated only once.
@@ -648,19 +698,15 @@ export const make = Effect.fnUntraced(function* make(
     transactionBatch,
   };
 
-  const configured = applySnowflakeDialect(
-    Object.assign(client, shared, namedMethods(mappedRows, transformQueryNames))
+  return sqlViews(
+    Object.assign(
+      client,
+      shared,
+      namedMethods(mappedRows, transformQueryNames)
+    ),
+    { transformQueryNames, transformResultNames },
+    () => namedMethods(namedRows)
   );
-
-  if (transformQueryNames === undefined && transformResultNames === undefined) {
-    return Object.assign(configured, { withoutTransforms: () => configured });
-  }
-
-  const plain = applySnowflakeDialect(
-    Object.assign(configured.withoutTransforms(), namedMethods(namedRows))
-  );
-
-  return Object.assign(configured, { withoutTransforms: () => plain });
 });
 
 /** Use this layer to supply your own Effect HttpClient. */

@@ -46,7 +46,7 @@ const outcomeOf = (
     return "commit-unknown";
   }
 
-  if (error instanceof SessionError && error.queryOutcomeUnknown === true) {
+  if (error.queryOutcomeUnknown === true) {
     return "execution-unknown";
   }
 
@@ -65,6 +65,8 @@ const outcomeOf = (
   if (
     error.kind === "statement" ||
     (error.kind === "http" &&
+      error.operation !== "partition" &&
+      error.operation !== "poll" &&
       error.status !== undefined &&
       error.status >= 400 &&
       error.status < 500)
@@ -134,15 +136,6 @@ const errorIndexes = (error: Partial<Record<IndexKey, number | undefined>>) => {
   return indexes;
 };
 
-const sessionFields = (error: SessionError) =>
-  ({
-    ...errorIndexes(error),
-    ...(error.decodeSource !== undefined && {
-      decodeSource: error.decodeSource,
-    }),
-    ...(error.queryOutcomeUnknown === true && { queryOutcomeUnknown: true }),
-  }) satisfies Partial<SnowflakeDiagnostics>;
-
 const valueDiagnostics = (error: SnowflakeValueError): SnowflakeDiagnostics => {
   const statementHandle = safeId(error.statementHandle);
 
@@ -157,6 +150,17 @@ const valueDiagnostics = (error: SnowflakeValueError): SnowflakeDiagnostics => {
     ...(statementHandle !== undefined && { statementHandle }),
   };
 };
+
+const transportFields = (error: SessionError | SnowflakeTransportError) => ({
+  ...connectionIds(error),
+  ...errorIndexes(error),
+  ...(error instanceof SessionError &&
+    error.decodeSource !== undefined && {
+      decodeSource: error.decodeSource,
+    }),
+  ...(error.queryOutcomeUnknown === true &&
+    ({ queryOutcomeUnknown: true } as const)),
+});
 
 /** Extract bounded diagnostic fields without copying error messages, causes, or request data. */
 export const getSnowflakeDiagnostics = (
@@ -184,8 +188,7 @@ export const getSnowflakeDiagnostics = (
     error;
 
   const diagnostics: MutableDiagnostics = {
-    ...connectionIds(error),
-    ...(error instanceof SessionError && sessionFields(error)),
+    ...transportFields(error),
     kind,
     operation,
     outcome: outcomeOf(error, timedOut),

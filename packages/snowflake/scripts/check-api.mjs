@@ -105,6 +105,11 @@ if (process.argv.includes("--write")) {
   const expected = JSON.parse(await readFile(baseline, "utf-8"));
 
   assert.equal(expected.formatVersion, snapshot.formatVersion);
+  assert.equal(
+    snapshot.baselinePackageVersion,
+    expected.baselinePackageVersion,
+    "Review and update the Snowflake API baseline for this version"
+  );
   assert.deepEqual(
     snapshot.entries,
     expected.entries,

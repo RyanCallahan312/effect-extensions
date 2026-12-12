@@ -178,6 +178,16 @@ const noQuery = { execute: () => Promise.reject(new Error("unexpected SQL")) };
 
 test("rejects stage path injection, traversal and duplicate file selections before a request", async () => {
   const invalid: LoadCsvOptions[] = [
+    { ...fixtures, table: ["A", "B", "C", "D"] },
+    { ...fixtures, source: { name: ["🦉".repeat(256)] } },
+    // @ts-expect-error JavaScript callers can supply strings instead of identifier arrays.
+    { ...fixtures, table: "AB" },
+    // @ts-expect-error A string must not spread into single-character parts.
+    { ...fixtures, source: { name: "ABC" } },
+    // @ts-expect-error A non-string can provide methods that mimic String.
+    { ...fixtures, files: [{ split: () => ["x"] }] },
+    // @ts-expect-error Missing file at index zero.
+    { ...fixtures, files: Array.from({ length: 1 }) },
     { ...fixtures, files: ["x'); DROP TABLE T; --"] },
     { ...fixtures, files: ["same.csv", "same.csv"] },
     { ...fixtures, files: ["../outside.csv"] },

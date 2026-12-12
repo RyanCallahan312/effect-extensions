@@ -27,6 +27,11 @@ const typescriptPackage = new URL(
 );
 
 const typescript = JSON.parse(await readFile(typescriptPackage, "utf-8"));
+
+const nodeTypes = path.dirname(
+  path.dirname(fileURLToPath(import.meta.resolve("@types/node/package.json")))
+);
+
 const compiler = fileURLToPath(new URL(typescript.bin.tsc, typescriptPackage));
 
 const tempBase = path.resolve(tmpdir());
@@ -304,7 +309,8 @@ try {
   await run(process.execPath, [npm.cli, ...npmArgs], {
     cwd: consumerDir,
     env: npmEnvironment,
-    timeout: 30_000,
+    // Unpacking local Effect and optional Drizzle archives on Windows can exceed 30s.
+    timeout: 120_000,
   });
   process.stdout.write(
     `Packed Snowflake installed local archives with npm ${npm.version}.\n`
@@ -320,12 +326,77 @@ try {
   );
   await checkPackedLinks(driverDir, files);
 
+  const sourceFiles = await readdir(path.join(packageDir, "src"), {
+    recursive: true,
+  });
+
+  const sources = sourceFiles
+    .filter((file) => file.endsWith(".ts"))
+    .map((file) => file.split(path.sep).join("/"));
+
+  const expectedFiles = sources.flatMap((source) => {
+    const base = `package/dist/${source.slice(0, -3)}`;
+
+    return [
+      `package/src/${source}`,
+      ...[".js", ".js.map", ".d.ts", ".d.ts.map"].map(
+        (suffix) => base + suffix
+      ),
+    ];
+  });
+
+  assert.deepEqual(
+    files.filter((file) => /^package\/(?:dist|src)\//u.test(file)).toSorted(),
+    expectedFiles.toSorted(),
+    "Missing or stale compiled output in Snowflake archive"
+  );
+  await Promise.all(
+    expectedFiles
+      .filter((file) => file.endsWith(".map"))
+      .map(async (file) => {
+        const target = file.slice("package/".length);
+
+        const map = JSON.parse(
+          await readFile(path.join(driverDir, target), "utf-8")
+        );
+
+        assert.equal(map.file, path.basename(target, ".map"));
+
+        const stem = target
+          .slice("dist/".length)
+          .replace(/\.(?:d\.ts|js)\.map$/u, "");
+
+        assert.equal(map.sourceRoot, "");
+        assert.deepEqual(map.sources, [
+          path.posix.relative(path.posix.dirname(target), `src/${stem}.ts`),
+        ]);
+      })
+  );
+
   const manifest = JSON.parse(
     await readFile(path.join(driverDir, "package.json"), "utf-8")
   );
 
   assert.equal(manifest.name, "@rc312/snowflake");
   assert.deepEqual(Object.keys(manifest.peerDependencies), ["effect"]);
+
+  const effect = JSON.parse(
+    await readFile(
+      path.join(installedModules, "effect", "package.json"),
+      "utf-8"
+    )
+  );
+
+  const peerMinimum = manifest.peerDependencies.effect.replace(/^\^/u, "");
+  assert.equal(
+    effect.version,
+    peerMinimum,
+    "Use SNOWFLAKE_PACKED_EFFECT_DIR to test the minimum supported Effect release"
+  );
+  const nodeFloor = manifest.engines.node.replace(/^>=/u, "");
+  process.stdout.write(
+    `Packed Snowflake ${manifest.version}, Effect ${effect.version}, Node ${process.versions.node}.\n`
+  );
   assert.deepEqual(Object.keys(manifest.dependencies ?? {}), []);
   assert.deepEqual(Object.keys(manifest.optionalDependencies ?? {}), []);
   assert.deepEqual(manifest.bundleDependencies ?? [], []);
@@ -384,6 +455,17 @@ try {
   const adapter = path.join(consumerDir, "adapter-replay.mjs");
 
   const checks = [
+    {
+      args: [
+        compiler,
+        "-p",
+        "examples-tsconfig.json",
+        "--typeRoots",
+        nodeTypes,
+      ],
+      executable: process.execPath,
+      label: "Node example types",
+    },
     {
       args: [adapter],
       executable: process.execPath,
@@ -472,11 +554,12 @@ try {
 
   if (nodeMinimum) {
     const { stdout } = await run(nodeMinimum, ["--version"], options);
-    assert.match(
+    assert.equal(
       stdout.trim(),
-      /^v22\./u,
-      "SNOWFLAKE_PACKED_NODE22 must point to Node 22"
+      `v${nodeFloor}`,
+      "SNOWFLAKE_PACKED_NODE22 must point to the minimum Node release"
     );
+    process.stdout.write(`Checking packed Snowflake on Node ${nodeFloor}.\n`);
 
     checks.push(
       {
@@ -495,7 +578,7 @@ try {
         label: "Node 22 Promise adapter consumer",
       }
     );
-  } else if (!process.versions.node.startsWith("22.")) {
+  } else if (process.versions.node !== nodeFloor) {
     skips.push("Node 22 requires SNOWFLAKE_PACKED_NODE22");
   }
 
@@ -536,6 +619,15 @@ try {
   const results = await Promise.allSettled(
     checks.map(async ({ args, executable, label }) => {
       const { stdout } = await run(executable, args, options);
+
+      if (args[0] === esm || args[0] === commonJs) {
+        const format = args[0] === esm ? "ESM" : "CommonJS";
+        assert.ok(
+          stdout.includes(`Packed Snowflake ${format} passed Effect`),
+          `${label} did not run`
+        );
+      }
+
       process.stdout.write(stdout || `Packed Snowflake ${label} passed.\n`);
     })
   );

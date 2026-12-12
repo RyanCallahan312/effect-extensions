@@ -4,10 +4,12 @@ import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { test } from "node:test";
 
 import { Effect, Redacted, Result } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 
 import { jwtAccount } from "../src/account.ts";
 import { KeyPairError, makeKeyPairToken } from "../src/key-pair.ts";
+import { validateConnectorSessionConfig } from "../src/session.ts";
 
 test("normalizes JWT account identity separately from regional and legacy global routing", () => {
   assert.equal(jwtAccount("myorg-my_account.privatelink"), "MYORG-MY_ACCOUNT");
@@ -107,4 +109,71 @@ test("redacts malformed private key material from configuration errors", async (
   assert.ok(result.failure instanceof KeyPairError);
   assert.equal(result.failure.operation, "configure");
   assert.ok(!JSON.stringify(result.failure).includes(secret));
+});
+
+test("cold connector logins share a lazy signer, retry failed key import and follow the Effect clock", async (context) => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { format: "pem", type: "pkcs8" },
+  });
+
+  const sign = context.mock.method(crypto.subtle, "sign");
+  const imports = context.mock.method(crypto.subtle, "importKey");
+  imports.mock.mockImplementationOnce(() =>
+    Promise.reject(new Error("failed key import"))
+  );
+  const tokens: string[] = [];
+
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+
+    if (new URL(request.url).pathname === "/session") {
+      return Response.json({ success: true });
+    }
+
+    const { data } = await request.json();
+    assert.equal(data.AUTHENTICATOR, "SNOWFLAKE_JWT");
+    tokens.push(data.TOKEN);
+
+    return Response.json({
+      data: { token: "physical-session" },
+      success: true,
+    });
+  };
+
+  await Effect.runPromise(
+    Effect.gen(function* coldLogins() {
+      const instant = 1_800_000_000_000;
+      yield* TestClock.setTime(instant);
+
+      const { acquire } = yield* validateConnectorSessionConfig({
+        account: "fixture",
+        privateKey: Redacted.make(privateKey),
+        username: "fixture",
+      });
+
+      assert.equal(imports.mock.callCount(), 0);
+      const failure = yield* Effect.flip(acquire);
+      assert.equal(failure.kind, "configuration");
+      assert.deepEqual(tokens, []);
+      yield* Effect.all([acquire, acquire], { concurrency: 2 });
+      assert.equal(sign.mock.callCount(), 1);
+      assert.equal(tokens.length, 2);
+      assert.equal(tokens[0], tokens[1]);
+      const imported = imports.mock.callCount();
+      yield* TestClock.adjust("20 seconds");
+      yield* acquire;
+      assert.notEqual(tokens[2], tokens[1]);
+      yield* TestClock.setTime(instant - 1000);
+      yield* acquire;
+      assert.notEqual(tokens[3], tokens[2]);
+      assert.equal(imports.mock.callCount(), imported);
+      assert.equal(sign.mock.callCount(), 3);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provide(TestClock.layer())
+    )
+  );
 });

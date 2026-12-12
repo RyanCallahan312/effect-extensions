@@ -12,10 +12,47 @@ const maxFieldDepth = 64;
 const maxSchemaFields = 16_384;
 
 interface RecordLayout {
+  readonly buffers: number | undefined;
   readonly nodes: number;
   readonly roots: readonly number[];
   readonly references: ReadonlyMap<number, bigint>;
 }
+
+// Arrow Schema.fbs physical types. Children contribute their own buffers.
+// Leave unions (version-specific), variadic views and unknown layouts opaque.
+const ownBuffers = (type: number) => {
+  switch (type) {
+    // Null and RunEndEncoded
+    case 1:
+    case 22: {
+      return 0;
+    }
+
+    // Struct and FixedSizeList
+    case 13:
+    case 16: {
+      return 1;
+    }
+
+    // Binary, Utf8, ListView and large variants
+    case 4:
+    case 5:
+    case 19:
+    case 20:
+    case 25:
+    case 26: {
+      return 3;
+    }
+
+    default: {
+      // Other fixed-width scalars and offset-based lists/maps.
+      return type >= 2 && type <= 21 && type !== 14 ? 2 : undefined;
+    }
+  }
+};
+
+const addBuffers = (parent: number | undefined, child: number | undefined) =>
+  parent === undefined || child === undefined ? undefined : parent + child;
 
 const inspectSchema = (
   meta: MetadataReader,
@@ -42,7 +79,7 @@ const inspectSchema = (
     depth: number,
     indexOffset: number,
     parentReferences: Map<number, bigint>
-  ): number => {
+  ): Pick<RecordLayout, "nodes" | "buffers"> => {
     visited += 1;
     check(
       depth <= maxFieldDepth && visited <= maxSchemaFields,
@@ -50,11 +87,9 @@ const inspectSchema = (
     );
 
     const type = meta.reference(field, 3);
+    const typeId = meta.scalar(field, 2, 1);
     const nullable = meta.scalar(field, 1, 1);
-    check(
-      type !== null && meta.scalar(field, 2, 1) !== 0,
-      "missing physical type"
-    );
+    check(type !== null && typeId !== 0, "missing physical type");
     check(nullable === 0 || nullable === 1, "invalid column nullability");
     meta.table(type);
     meta.vector(field, 6, 4);
@@ -67,19 +102,24 @@ const inspectSchema = (
 
     const childOffset = dictionaryOffset === null ? indexOffset : 0;
     let nodes = 1;
+    let buffers = ownBuffers(typeId);
 
     for (let index = 0; index < children.count; index += 1) {
       const child = meta.table(meta.relativeOffset(children.start + index * 4));
-      nodes += inspectField(
+
+      const layout = inspectField(
         child,
         depth + 1,
         childOffset + nodes,
         childReferences
       );
+
+      nodes += layout.nodes;
+      buffers = addBuffers(buffers, layout.buffers);
     }
 
     if (dictionaryOffset === null) {
-      return nodes;
+      return { buffers, nodes };
     }
 
     const dictionary = meta.table(dictionaryOffset);
@@ -88,6 +128,7 @@ const inspectSchema = (
     check(
       previous === undefined ||
         (previous.nodes === nodes &&
+          previous.buffers === buffers &&
           previous.references.size === childReferences.size &&
           [...childReferences].every(
             ([index, childId]) => previous.references.get(index) === childId
@@ -95,14 +136,20 @@ const inspectSchema = (
       "inconsistent dictionary layout"
     );
     parentReferences.set(indexOffset, id);
-    dictionaries.set(id, { nodes, references: childReferences, roots: [0] });
+    dictionaries.set(id, {
+      buffers,
+      nodes,
+      references: childReferences,
+      roots: [0],
+    });
 
     // Record batches carry just the index vector. Dictionary values and
     // their child nodes instead belong to the DictionaryBatch message.
-    return 1;
+    return { buffers: 2, nodes: 1 };
   };
 
   let nodes = 0;
+  let buffers: number | undefined = 0;
 
   for (let index = 0; index < count; index += 1) {
     const field = meta.table(meta.relativeOffset(start + index * 4));
@@ -111,10 +158,12 @@ const inspectSchema = (
       "connector and Arrow column name mismatch"
     );
     roots.push(nodes);
-    nodes += inspectField(field, 1, nodes, references);
+    const layout = inspectField(field, 1, nodes, references);
+    nodes += layout.nodes;
+    buffers = addBuffers(buffers, layout.buffers);
   }
 
-  return { dictionaries, layout: { nodes, references, roots } };
+  return { dictionaries, layout: { buffers, nodes, references, roots } };
 };
 
 const inspectRecord = (
@@ -154,7 +203,19 @@ const inspectRecord = (
   }
 
   const variadic = meta.vector(header, 4, 8);
-  const buffers = visitBuffers(meta, header, body.length);
+  check(
+    layout.buffers === undefined || variadic.count === 0,
+    "unexpected variadic buffers"
+  );
+
+  const buffers = visitBuffers(
+    meta,
+    header,
+    body.length,
+    undefined,
+    layout.buffers
+  );
+
   let variadicBuffers = 0;
 
   for (let index = 0; index < variadic.count; index += 1) {

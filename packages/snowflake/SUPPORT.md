@@ -17,7 +17,7 @@ The packed checker locates an installed npm CLI for its offline installation. If
 
 ## Custom hosts and network policy
 
-Set `host` to a trusted DNS name or a loopback emulator. It changes where requests go while keeping `account` for authentication and JWT identity. In Effect, use `layerWithHttpClient` to install your HTTP client. In JavaScript, pass a Fetch implementation as `fetch` when a particular client needs an application-owned proxy, TLS, or routing policy. The override applies to leases and signed result downloads as well as login and SQL requests.
+Set `host` to a trusted DNS name or a loopback emulator. It changes where requests go while keeping `account` for authentication and JWT identity. In Effect, `layerWithHttpClient` installs an HTTP client for warehouse requests. The connector uses a separate Fetch client for signed storage downloads so warehouse credentials stay isolated. Provide `FetchHttpClient.Fetch` from `effect/http` to the connector layer when storage needs custom routing. In JavaScript, the per-client `fetch` override applies to leases and signed downloads as well as login and SQL requests.
 
 Treat the custom HTTP client as part of the trusted boundary. Preserve abort signals, request headers and body bytes, reject credentialed redirects, and avoid URL rewriting for signed storage requests. The built-in Fetch transport sets credentialed requests to reject redirects and omit ambient cookies. Signed chunk requests use their own destination and headers. Runtime and Snowflake account policy determine which proxy and private endpoint topologies work in deployment.
 

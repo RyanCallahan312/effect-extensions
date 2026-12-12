@@ -1,8 +1,10 @@
 import {
   Context,
+  Deferred,
   Duration,
   Effect,
   Exit,
+  Option,
   Scope,
   Semaphore,
   Stream,
@@ -31,6 +33,8 @@ export const SessionTransactionControl = Symbol.for(
 export const transactionControlTimeout = Duration.seconds(10);
 
 export interface SessionReservation {
+  /** Cleared as soon as physical ownership is revoked. */
+  readonly active: boolean;
   readonly beginTransaction?: Effect.Effect<void, SessionError>;
   readonly invalidate: Effect.Effect<void>;
   readonly seal: Effect.Effect<void>;
@@ -49,7 +53,7 @@ export interface SessionReservation {
 interface Lease {
   finishing: boolean;
   revoked: boolean;
-  transaction: boolean;
+  transaction?: Deferred.Deferred<never>;
   readonly statements: Semaphore.Semaphore;
 }
 
@@ -98,9 +102,19 @@ export const makeSessionReservation = Effect.fnUntraced(
           return Effect.fail(unavailable());
         }
 
-        const validate = Effect.suspend<A, E | SessionError, R>(() =>
-          unavailableTo(access) ? Effect.fail(unavailable()) : effect
-        );
+        const validate = Effect.suspend<A, E | SessionError, R>(() => {
+          if (unavailableTo(access)) {
+            return Effect.fail(unavailable());
+          }
+
+          // A transaction owner may be interrupted while joining a child.
+          // Interrupt only the work holding this transaction's permit.
+          const stop = access?.lease.transaction;
+
+          return stop === undefined || access?.control
+            ? effect
+            : Effect.raceFirst(effect, Deferred.await(stop));
+        });
 
         return (access?.lease.statements ?? gate).withPermit(validate);
       });
@@ -132,8 +146,46 @@ export const makeSessionReservation = Effect.fnUntraced(
           finishing: false,
           revoked: false,
           statements: Semaphore.makeUnsafe(1),
-          transaction: false,
         };
+
+        const invalidate = Effect.suspend(() => {
+          if (invalid) {
+            return Effect.void;
+          }
+
+          invalid = true;
+
+          return retire;
+        });
+
+        const drain = Effect.gen(function* drain() {
+          if (invalid) {
+            return;
+          }
+
+          const wait = lease.statements.withPermit(Effect.void);
+
+          if (lease.transaction === undefined) {
+            return yield* wait;
+          }
+
+          const available = yield* lease.statements.withPermitsIfAvailable(1)(
+            Effect.void
+          );
+
+          if (Option.isSome(available)) {
+            return;
+          }
+
+          yield* Deferred.interrupt(lease.transaction);
+          yield* wait.pipe(
+            Effect.interruptible,
+            Effect.timeoutOrElse({
+              duration: transactionControlTimeout,
+              orElse: () => invalidate,
+            })
+          );
+        });
 
         // A single finalizer keeps revocation, draining and global release
         // sequential even under a parallel parent scope.
@@ -141,7 +193,7 @@ export const makeSessionReservation = Effect.fnUntraced(
           Effect.sync(() => {
             lease.revoked = true;
           }).pipe(
-            Effect.andThen(lease.statements.withPermit(Effect.void)),
+            Effect.andThen(drain),
             Effect.ensuring(Scope.close(permitScope, exit))
           )
         );
@@ -169,6 +221,9 @@ export const makeSessionReservation = Effect.fnUntraced(
         };
 
         const reserved: SessionReservation = {
+          get active() {
+            return !lease.revoked;
+          },
           beginTransaction: lease.statements.withPermit(
             Effect.suspend(() =>
               invalid || lease.revoked || lease.finishing
@@ -176,21 +231,15 @@ export const makeSessionReservation = Effect.fnUntraced(
                 : beforeTransaction.pipe(
                     Effect.tap(() =>
                       Effect.sync(() => {
-                        lease.transaction = true;
+                        lease.transaction = Deferred.makeUnsafe<never>();
                       })
                     )
                   )
             )
           ),
-          invalidate: Effect.suspend(() => {
-            if (lease.revoked) {
-              return Effect.void;
-            }
-
-            invalid = true;
-
-            return retire;
-          }),
+          invalidate: Effect.suspend(() =>
+            lease.revoked ? Effect.void : invalidate
+          ),
           provide: (effect, transactionService) =>
             Effect.provideServiceEffect(
               effect,
@@ -201,8 +250,10 @@ export const makeSessionReservation = Effect.fnUntraced(
             Effect.provideServiceEffect(effect, Reservations, mark(true)),
           provideStream: (stream) =>
             Stream.provideServiceEffect(stream, Reservations, mark(false)),
-          seal: Effect.sync(() => {
+          seal: Effect.suspend(() => {
             lease.finishing = true;
+
+            return lease.transaction === undefined ? Effect.void : drain;
           }),
         };
 

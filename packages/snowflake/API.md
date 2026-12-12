@@ -11,6 +11,8 @@ Use [the client chooser](./README.md#choose-a-client) to select a transport and 
 | A shared connector pool in JavaScript | `await openPool(options, poolOptions)` from `@rc312/snowflake/session-js` | Validates options. Call `await pool.ready()` to wait for one usable session. |
 | An application-scoped Effect client | `layer` from the root package for SQL API or `session-sql` for a connector. Use `poolLayer` from `session-sql` for a connector pool. | The Layer owns acquisition and cleanup. Use `layerConfig` or `poolLayerConfig` for Effect Config and the corresponding `WithHttpClient` constructor for caller-owned transport. |
 
+Both JavaScript entry points snapshot connection settings and validate the credential shape and Fetch override at construction. A token provider is still called per SQL API request or per physical connector login. A pool shares successfully imported key material across logins and refreshes its signed JWT on demand.
+
 Close a JavaScript handle in `finally` or use `await using` on runtimes with explicit resource management. Repeated `close()` calls share cleanup.
 
 ## SQL API
@@ -73,7 +75,9 @@ Use Promise `withSession` or the connector service's Effect `withSession` to sha
 
 In Effect, tagged queries, direct connector operations, and `sql.reserve` inside a connector-backed `SqlClient.withTransaction` use its active reservation. Child fibers can use the inherited reservation while it is open. The reservation is released before `sql.afterCommit` effects run. A nested managed transaction fails because Snowflake has no savepoints. Snowflake DDL can commit a transaction implicitly.
 
-In JavaScript, run transaction work through the callback's lease-bound connection. Pool methods called directly inside that callback borrow independently and a fresh checkout can wait behind the current lease. The callback connection expires when the reservation ends.
+Use `sql.withTransaction` whenever the program registers `sql.afterCommit`. The lower-level `withTransaction` from `@rc312/snowflake/session` manages the connector reservation alone. Without the SQL transaction context, Effect can run `afterCommit` immediately, even if the transaction subsequently rolls back.
+
+In JavaScript, run transaction work through the callback's lease-bound connection. Pool methods called directly inside that callback borrow independently and a fresh checkout can wait behind the current lease. The callback connection expires when the reservation ends. The transaction callback omits `submitAsync` because detached statements cannot participate in a managed transaction. Use `withSession` for a handoff that requires a specific session.
 
 ### Deadlines
 
@@ -118,9 +122,13 @@ For JavaScript, construct the SQL text once with `quoteIdentifierPath("MY_DB", "
 
 The Effect factory creates fresh binds for each call. The Promise client reuses the SQL string with a new bind array. Both submit ordinary parameterized requests, and each execution returns its own results and metadata. The driver exposes no separate prepared-statement handle.
 
+Effect’s `sql.insert` and `sql.updateValues` take their column list from the first record. A later record with extra keys throws. Missing fields bind as SQL NULL. Supply scalar values or single-parameter fragments in record helpers, including `sql.update`. Put expressions directly in the surrounding statement, for example `INSERT INTO EVENTS (BODY) SELECT ${parseJson(text)}`. Unsupported record fragments throw as soon as you construct the helper.
+
 Effect's statement compiler runs before sending SQL. Unsupported builders such as `RETURNING`, or a throwing `transformQueryNames` callback, throw when using `.compile()` directly. During Effect execution these failures are defects, including when a lazy query stream is first pulled. Use Snowflake-compatible builders and keep identifier transforms total. Database rejections and result decoding failures remain typed errors.
 
 ## Bind and result types
+
+Pass binds as dense arrays. For `insertRows`, every row must match the specified column count. Both scalar and array modes reject batches over 200,000 rows, 1,000,000 cells or an estimated 128 MiB before submission. These are driver preparation limits. Split oversized input explicitly and track each statement independently.
 
 Bind strings, booleans, SQL NULL, finite numbers, safe integers, `bigint`, `Uint8Array`, or `Date` through the scalar API. Use explicit `{ type, value }` binds for exact decimal and temporal values. The accepted types are `FIXED`, `REAL`, `DECFLOAT`, `TEXT`, `BINARY`, `BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP_TZ`, `TIMESTAMP_LTZ` and `TIMESTAMP_NTZ`. The server validates explicitly typed strings, and `Date` binds have millisecond precision. For structured data, bind serialized JSON text with a trusted expression such as `PARSE_JSON(?)`.
 
@@ -140,6 +148,8 @@ Bind strings, booleans, SQL NULL, finite numbers, safe integers, `bigint`, `Uint
 Raw SQL API batches always use `string \| null` cells. Raw IPC preserves Snowflake's physical records, extension fields and null bitmaps. Decode with a compatible reader. When using binary views, copy individual cells before mutation, transferring buffers, or retaining a small cell from a large result. A slow consumer pulls on demand at stream concurrency one. Higher concurrency can retain several downloaded chunks at once. Fully collected results retain every decoded row or batch.
 
 ### Arrow limits
+
+Connector reads budget up to 512 MiB of decompressed external chunk data in flight per result stream. The driver reduces prefetch concurrency when advertised sizes are large and checks the bytes actually received. If concurrent chunks exceed this budget, reduce `chunkConcurrency` or `streamChunkConcurrency`. Parser allocations, inline results, and rows retained by your application consume additional memory.
 
 The typed Arrow reader supports up to 256 top-level columns per IPC stream. Use `streamArrowIpc` with a compatible Arrow reader for wider projections up to 1,024 columns, or split the projection. Both paths validate framing, metadata and buffer bounds, with up to 20 million rows, 512 MiB per external IPC stream, 1 MiB of metadata per message and 65,536 record and dictionary messages per stream. The inline Arrow limit is 64 MiB. Supported dictionary layouts preserve replacement and delta semantics. Raw IPC forwards validated physical layouts to the consumer, which owns decoding.
 
@@ -175,7 +185,7 @@ Both Promise APIs and Effect callers can extract safe structured fields with `ge
 - `timeout` identifies an elapsed driver deadline or a statement timeout reported by Snowflake. A timeout can also carry `acknowledgementUnknown`.
 - `rejected` identifies a statement or request rejection. Use the vendor code and SQLSTATE to decide how to handle it.
 - `acknowledgement-unknown` identifies an acknowledgement that the driver could not establish. Reconcile through query history, the returned query ID, or SQL API submission recovery with the original request ID.
-- `execution-unknown` means the connector confirmed a query ID but could not establish a terminal outcome. Check status or retrieve the existing query ID before considering a new submission.
+- `execution-unknown` means the driver received a SQL API statement handle or connector query ID but could not verify the terminal outcome. Check the existing statement or query before considering a new submission. A deadline can also set `timedOut`. A failed partition download after completion concerns result retrieval and carries the partition index when available.
 - `commit-unknown` means the connector sent COMMIT and could not establish its outcome. Read application state from an independent session or reconcile against an idempotency key before considering another write.
 - `overloaded` means the pool declined a checkout because the configured wait queue was full.
 

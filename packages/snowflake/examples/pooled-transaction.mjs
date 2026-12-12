@@ -1,6 +1,7 @@
 import { openPool } from "@rc312/snowflake/session-js";
 import { poolLayer } from "@rc312/snowflake/session-sql";
 import { Effect, Redacted } from "effect";
+import { FetchHttpClient } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 
 /** @param {import("@rc312/snowflake/session-js").SessionOptions & { token: string }} config Driver connection settings.
@@ -27,7 +28,11 @@ export const pooledEffectTransaction = (config, value) =>
         { ...config, token: Redacted.make(config.token) },
         { maxConnections: 2 }
       )
-    )
+    ),
+    (query) =>
+      config.fetch === undefined
+        ? query
+        : Effect.provideService(query, FetchHttpClient.Fetch, config.fetch)
   );
 
 /** @param {import("@rc312/snowflake/session-js").SessionOptions} config Driver connection settings.

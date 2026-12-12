@@ -2,15 +2,14 @@ import {
   Context,
   Data,
   Effect,
-  Layer,
   ManagedRuntime,
-  Predicate,
   Redacted,
   Stream,
 } from "effect";
-import { FetchHttpClient } from "effect/http";
+import type { Layer } from "effect";
 
 import type { SnowflakeInsert } from "./insert.ts";
+import { credential, readOptions } from "./internal/js-options.ts";
 import {
   manageClient,
   rowsInBatch,
@@ -133,24 +132,13 @@ export interface SessionAdapterPool extends SessionAdapterConnection {
   ) => Promise<A>;
 }
 
-const credential = (token: string | SnowflakeTokenProvider) =>
-  Predicate.isString(token)
-    ? Redacted.make(token)
-    : Effect.tryPromise({
-        catch: () =>
-          new SessionError({
-            kind: "configuration",
-            message: "Snowflake session credential provider failed",
-            operation: "login",
-          }),
-        try: (signal) => token(signal),
-      }).pipe(Effect.map(Redacted.make));
-
 const manageSession = (
   runtime: ManagedRuntime.ManagedRuntime<ConnectorSessionService, SessionError>,
-  defaultQueryTag?: string
+  defaultQueryTag?: string,
+  borrowedRuntime = false
 ) =>
   manageClient(runtime, (context) => Context.get(context, ConnectorSession), {
+    borrowedRuntime,
     defaultQueryTag,
   });
 
@@ -173,7 +161,7 @@ const sessionOperations = (
   managed: ReturnType<typeof manageSession>,
   lease?: SessionReservation
 ) => {
-  const owned = <A, E>(effect: Effect.Effect<A, E>) =>
+  const owned = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     lease?.provide(effect) ?? effect;
 
   const ownedStream = <A, E>(stream: Stream.Stream<A, E>) =>
@@ -195,33 +183,12 @@ const sessionOperations = (
   return {
     /** Request cancellation by query ID. Read status to confirm the terminal outcome. */
     cancelQuery: (queryId: string, call?: SessionLifecycleOptions) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              cancelQuery(queryId),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+      managed.run(() => owned(cancelQuery(queryId)), call),
     describe: (
       sql: string,
       binds?: readonly SnowflakeBinding[],
       call?: SessionStatementOptions
-    ) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              describe(sql, binds),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+    ) => managed.run(() => owned(describe(sql, binds)), call),
     execute: (
       sql: string,
       binds?: readonly SnowflakeBinding[],
@@ -229,42 +196,12 @@ const sessionOperations = (
     ) => managed.run((session) => owned(session.execute(sql, binds)), call),
     /** Read one query status snapshot. In an unreserved pool this checks out a session. */
     getQueryStatus: (queryId: string, call?: SessionLifecycleOptions) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              getQueryStatus(queryId),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+      managed.run(() => owned(getQueryStatus(queryId)), call),
     /** Retrieve existing query results without submitting another statement. */
     getResultsFromQueryId: (queryId: string, call?: SessionLifecycleOptions) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              getResultsFromQueryId(queryId),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+      managed.run(() => owned(getResultsFromQueryId(queryId)), call),
     insertRows: (input: SnowflakeInsert, call?: SessionInsertOptions) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              insertRows(input, call),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+      managed.run(() => owned(insertRows(input, call)), call),
     query: (
       sql: string,
       binds?: readonly SnowflakeBinding[],
@@ -309,55 +246,32 @@ const sessionOperations = (
       sql: string,
       binds?: readonly SnowflakeBinding[],
       call?: SessionStatementOptions
-    ) =>
-      managed.run(
-        (session) =>
-          owned(
-            Effect.provideService(
-              submitAsync(sql, binds),
-              ConnectorSession,
-              session
-            )
-          ),
-        call
-      ),
+    ) => managed.run(() => owned(submitAsync(sql, binds)), call),
   };
 };
 
 export type SessionConnection = ReturnType<typeof sessionOperations>;
 
-export type SessionTransaction = SessionConnection;
+export type SessionTransaction = Omit<SessionConnection, "submitAsync">;
 
 class SessionCallbackFailure extends Data.TaggedError(
   "SessionCallbackFailure"
 )<{ readonly reason: unknown }> {}
 
-type SessionUse<A> = (
-  session: SessionConnection,
+type SessionUse<A, Connection = SessionConnection> = (
+  session: Connection,
   signal: AbortSignal
 ) => Promise<A>;
 
 const useConnection = <A>(
-  session: ConnectorSessionService,
+  runtime: ManagedRuntime.ManagedRuntime<ConnectorSessionService, SessionError>,
   lease: SessionReservation,
   use: SessionUse<A>
 ) =>
   Effect.acquireUseRelease(
-    Effect.gen(function* manageReservation() {
-      const tag = yield* CurrentQueryTag;
-
-      const fetch = Context.getOrUndefined(
-        yield* Effect.context(),
-        FetchHttpClient.Fetch
-      );
-
-      const reserved = withFetch(
-        Layer.succeed(ConnectorSession, session),
-        fetch
-      );
-
-      return manageSession(ManagedRuntime.make(reserved), tag);
-    }),
+    CurrentQueryTag.pipe(
+      Effect.map((tag) => manageSession(runtime, tag, true))
+    ),
     (child) =>
       Effect.tryPromise({
         catch: (reason) => new SessionCallbackFailure({ reason }),
@@ -368,18 +282,46 @@ const useConnection = <A>(
 
 const sessionConfig = (options: SessionOptions): ConnectorSessionConfig =>
   "token" in options
-    ? { ...options, token: credential(options.token) }
+    ? {
+        ...options,
+        token: credential(
+          options.token,
+          () =>
+            new SessionError({
+              kind: "configuration",
+              message: "Snowflake session credential provider failed",
+              operation: "login",
+            })
+        ),
+      }
     : { ...options, privateKey: Redacted.make(options.privateKey) };
 
 const openManagedSession = async <Extras extends object>(
-  sessionLayer: () => Layer.Layer<ConnectorSessionService, SessionError>,
+  input: SessionOptions,
+  sessionLayer: (
+    options: SessionOptions
+  ) => Layer.Layer<ConnectorSessionService, SessionError>,
   extras: (
     session: ConnectorSessionService,
     managed: ReturnType<typeof manageSession>
   ) => Extras,
   request?: SessionLifecycleOptions
 ) => {
-  const managed = manageSession(ManagedRuntime.make(sessionLayer()));
+  const options = readOptions(
+    input,
+    (message) =>
+      new SessionError({
+        kind: "configuration",
+        message,
+        operation: "configure",
+      })
+  );
+
+  const runtime = ManagedRuntime.make(
+    withFetch(sessionLayer(options), options.fetch)
+  );
+
+  const managed = manageSession(runtime);
 
   const properties = await managed
     .run((session) => Effect.sync(() => extras(session, managed)), request)
@@ -400,7 +342,7 @@ const openManagedSession = async <Extras extends object>(
         (session) =>
           reserve(
             session,
-            (lease) => useConnection(session, lease, use),
+            (lease) => useConnection(runtime, lease, use),
             () => {
               commitStarted = true;
             }
@@ -418,8 +360,10 @@ const openManagedSession = async <Extras extends object>(
     ...properties,
     [Symbol.asyncDispose]: managed.close,
     close: managed.close,
-    transaction: <A>(use: SessionUse<A>, call?: SessionStatementOptions) =>
-      runWith(withSessionTransaction, use, call),
+    transaction: <A>(
+      use: SessionUse<A, SessionTransaction>,
+      call?: SessionStatementOptions
+    ) => runWith(withSessionTransaction, use, call),
     withSession: <A>(use: SessionUse<A>, call?: SessionStatementOptions) =>
       runWith(withReservedSession, use, call),
   };
@@ -431,7 +375,8 @@ export const openSession = (
   request?: SessionLifecycleOptions
 ) =>
   openManagedSession(
-    () => withFetch(layer(sessionConfig(options)), options.fetch),
+    options,
+    (checked) => layer(sessionConfig(checked)),
     () => ({}),
     request
   );
@@ -443,8 +388,8 @@ export const openPool = (
   request?: SessionLifecycleOptions
 ) =>
   openManagedSession(
-    () =>
-      withFetch(poolLayer(sessionConfig(options), poolOptions), options.fetch),
+    options,
+    (checked) => poolLayer(sessionConfig(checked), poolOptions),
     (session, managed) => {
       const snapshot = poolStats(session);
 

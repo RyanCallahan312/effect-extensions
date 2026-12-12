@@ -1175,7 +1175,7 @@ test("continues polling a matching 429 QueryStatus beyond the transient retry li
   assert.deepEqual(result.rows, [["done"]]);
 });
 
-test("bounds generic or mismatched 429 status retries", async () => {
+test("bounds generic 429 status retries", async () => {
   let reads = 0;
   let cancels = 0;
 
@@ -1193,16 +1193,7 @@ test("bounds generic or mismatched 429 status retries", async () => {
 
       reads += 1;
 
-      return json(
-        request,
-        reads % 2 === 1
-          ? { code: "390505" }
-          : {
-              code: "333334",
-              statementHandle: "different",
-            },
-        429
-      );
+      return json(request, { code: "390505" }, 429);
     })
   );
 

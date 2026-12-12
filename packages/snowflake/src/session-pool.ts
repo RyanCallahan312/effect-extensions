@@ -17,7 +17,7 @@ import { FetchHttpClient } from "effect/http";
 
 import type { SnowflakeInsert } from "./insert.ts";
 import { sessionArrowIpc } from "./internal/session-ipc.ts";
-import { validateQueryUuid } from "./internal/session-query-status.ts";
+import { queryMethod, withCheckedId } from "./internal/session-query-status.ts";
 import { SessionRenewalObserver } from "./internal/session-renewal-observer.ts";
 import {
   CloseSession,
@@ -29,16 +29,9 @@ import {
 import type { SessionReservation } from "./internal/session-reservation.ts";
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- Each Pool item owns its physical session's scope.
 import {
-  cancelQuery,
   connectorInsertMode,
   ConnectorSession,
-  describe,
-  getQueryStatus,
-  getResultsFromQueryId,
-  insertRows,
-  make as makeSession,
   SessionError,
-  submitAsync,
   validateConnectorSessionConfig,
 } from "./session.ts";
 import type {
@@ -94,9 +87,15 @@ export interface SessionPoolReadyOptions {
   readonly timeout?: Duration.Input;
 }
 
+interface PoolItem {
+  readonly session: Required<ConnectorSessionService>;
+  readonly expiresAt: bigint | undefined;
+  retired: boolean;
+}
+
 interface Pin {
-  readonly session: ConnectorSessionService;
-  readonly lifetime: { active: boolean };
+  readonly session: PoolItem["session"];
+  readonly lease: SessionReservation;
   readonly transaction?: Context.Service<unknown, unknown> | undefined;
 }
 
@@ -210,16 +209,19 @@ export const make = Effect.fnUntraced(function* makePool(
     min,
     timeout,
     ttl,
-  } = yield* poolSettings(options);
+  } = yield* Effect.try({
+    catch: invalidPoolSettings,
+    try: () => poolSettings(options),
+  }).pipe(Effect.flatten);
 
-  yield* validateConnectorSessionConfig(config);
+  const { acquire: openSession, naming } =
+    yield* validateConnectorSessionConfig(config);
 
   let renewalFailures = 0;
   let renewals = 0;
   const clock = yield* Clock.Clock;
-  const expiry = new WeakMap<ConnectorSessionService, bigint>();
 
-  const login = makeSession(config).pipe(
+  const login = openSession.pipe(
     Effect.provideService(SessionRenewalObserver, (outcome) => {
       if (outcome === "success") {
         renewals += 1;
@@ -233,19 +235,16 @@ export const make = Effect.fnUntraced(function* makePool(
     maxAge === undefined ? undefined : Duration.toNanosUnsafe(maxAge);
 
   const pool = yield* Pool.makeWithTTL({
-    acquire:
-      lifetimeNanos === undefined
-        ? login
-        : login.pipe(
-            Effect.tap((session) =>
-              Effect.sync(() => {
-                expiry.set(
-                  session,
-                  clock.monotonicTimeNanosUnsafe() + lifetimeNanos
-                );
-              })
-            )
-          ),
+    acquire: login.pipe(
+      Effect.map((session): PoolItem => ({
+        expiresAt:
+          lifetimeNanos === undefined
+            ? undefined
+            : clock.monotonicTimeNanosUnsafe() + lifetimeNanos,
+        retired: false,
+        session,
+      }))
+    ),
     concurrency: 1,
     max,
     min,
@@ -288,27 +287,22 @@ export const make = Effect.fnUntraced(function* makePool(
     }).pipe(Effect.ensuring(Scope.close(retirements, Exit.void)))
   );
 
-  const retire = (session: ConnectorSessionService) =>
+  const retire = (item: PoolItem) =>
     Effect.suspend(() => {
+      item.retired = true;
       retired += 1;
 
-      return (session[CloseSession] ?? Effect.void).pipe(
-        Effect.ensuring(Pool.invalidate(pool, session))
-      );
+      return item.session[CloseSession];
     });
 
-  const expired = (session: ConnectorSessionService) => {
-    const deadline = expiry.get(session);
+  const expired = (item: PoolItem) =>
+    item.expiresAt !== undefined &&
+    clock.monotonicTimeNanosUnsafe() >= item.expiresAt;
 
-    return (
-      deadline !== undefined && clock.monotonicTimeNanosUnsafe() >= deadline
-    );
-  };
-
-  const returnSession = (session: ConnectorSessionService) =>
-    (session[SessionReusable] ?? Effect.succeed(true)).pipe(
+  const returnSession = (item: PoolItem) =>
+    item.session[SessionReusable].pipe(
       Effect.flatMap((reusable) =>
-        reusable && !expired(session) ? Effect.void : retire(session)
+        reusable && !expired(item) ? Effect.void : retire(item)
       )
     );
 
@@ -321,7 +315,7 @@ export const make = Effect.fnUntraced(function* makePool(
       Effect.gen(function* leaseOne() {
         const leaseScope = yield* Scope.make("sequential");
 
-        const session = yield* restore(
+        const item = yield* restore(
           Scope.provide(Pool.get(pool), leaseScope)
         ).pipe(
           Effect.onExit((exit) =>
@@ -329,13 +323,24 @@ export const make = Effect.fnUntraced(function* makePool(
           )
         );
 
-        if (expired(session)) {
+        // A waiter can win the release/invalidation race. A retired item
+        // can never escape checkout, even while its pool slot is visible.
+        if (item.retired) {
+          yield* Pool.invalidate(pool, item).pipe(
+            Effect.ensuring(Scope.close(leaseScope, Exit.void))
+          );
+
+          return;
+        }
+
+        if (expired(item)) {
           // Hold the native lease until logout finishes, but leave retirement
           // with the pool so this waiter can time out while it runs.
           const retirement = yield* Scope.fork(retirements, "sequential");
           yield* Scope.addFinalizer(
             retirement,
-            retire(session).pipe(
+            retire(item).pipe(
+              Effect.ensuring(Pool.invalidate(pool, item)),
               Effect.ensuring(Scope.close(leaseScope, Exit.void))
             )
           );
@@ -351,15 +356,23 @@ export const make = Effect.fnUntraced(function* makePool(
         }
 
         if (mayChangeSession) {
-          // Retire before Pool.get's release finalizer makes the item reusable.
-          yield* Scope.addFinalizer(leaseScope, returnSession(session));
+          yield* Scope.addFinalizer(leaseScope, returnSession(item));
         }
 
+        // Invalidation while still borrowed makes Effect provision a replacement
+        // even with min=0 and no demand. Mark and close before release, then
+        // invalidate once the lease no longer contributes to the pool target.
         yield* Scope.addFinalizerExit(owner, (exit) =>
-          Scope.close(leaseScope, exit)
+          Scope.close(leaseScope, exit).pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                item.retired ? Pool.invalidate(pool, item) : Effect.void
+              )
+            )
+          )
         );
 
-        return session;
+        return item.session;
       })
     );
 
@@ -475,7 +488,7 @@ export const make = Effect.fnUntraced(function* makePool(
       return Effect.undefined;
     }
 
-    return pin.lifetime.active
+    return pin.lease.active
       ? Effect.succeed(pin)
       : Effect.fail(
           poolError("Snowflake pooled session reservation is closed")
@@ -489,11 +502,11 @@ export const make = Effect.fnUntraced(function* makePool(
   );
 
   const use = <A>(
-    f: (session: ConnectorSessionService) => Effect.Effect<A, SessionError>
+    f: (session: PoolItem["session"]) => Effect.Effect<A, SessionError>
   ) => select.pipe(Effect.flatMap(f), Effect.scoped, Effect.raceFirst(stop));
 
   const stream = <A>(
-    f: (session: ConnectorSessionService) => Stream.Stream<A, SessionError>
+    f: (session: PoolItem["session"]) => Stream.Stream<A, SessionError>
   ) =>
     Stream.unwrap(select.pipe(Effect.map(f))).pipe(Stream.interruptWhen(stop));
 
@@ -507,7 +520,6 @@ export const make = Effect.fnUntraced(function* makePool(
 
       const owner = yield* Effect.scope;
       const scope = yield* Scope.fork(owner, "sequential");
-      const lifetime = { active: true };
 
       if (closed) {
         yield* Scope.close(scope, Exit.interrupt());
@@ -519,7 +531,6 @@ export const make = Effect.fnUntraced(function* makePool(
       yield* Scope.addFinalizer(
         scope,
         Effect.sync(() => {
-          lifetime.active = false;
           reservations.delete(scope);
         })
       );
@@ -528,15 +539,8 @@ export const make = Effect.fnUntraced(function* makePool(
         Scope.provide(
           Effect.gen(function* reservePhysicalSession() {
             const session = yield* checkout;
-            const reservePhysical = session[ReserveSession];
 
-            if (reservePhysical === undefined) {
-              return yield* poolError(
-                "Snowflake physical session cannot be reserved"
-              );
-            }
-
-            return { lease: yield* reservePhysical, session };
+            return { lease: yield* session[ReserveSession], session };
           }),
           scope
         ).pipe(Effect.raceFirst(stop))
@@ -546,14 +550,7 @@ export const make = Effect.fnUntraced(function* makePool(
         )
       );
 
-      yield* Scope.addFinalizer(
-        scope,
-        Effect.sync(() => {
-          lifetime.active = false;
-        })
-      );
-
-      if (!lifetime.active || closed) {
+      if (!pinned.lease.active || closed) {
         return yield* closedError();
       }
 
@@ -568,7 +565,7 @@ export const make = Effect.fnUntraced(function* makePool(
           const inherited = current?.get(pool);
 
           const inheritedTransaction =
-            !control && inherited?.lifetime === lifetime
+            !control && inherited?.lease === lease
               ? inherited.transaction
               : undefined;
 
@@ -580,12 +577,15 @@ export const make = Effect.fnUntraced(function* makePool(
           return Effect.succeed(
             new Map([
               ...(current ?? []),
-              [pool, { lifetime, session, transaction }],
+              [pool, { lease, session, transaction }],
             ])
           );
         });
 
       const reservation: SessionReservation = {
+        get active() {
+          return lease.active;
+        },
         beginTransaction: lease.beginTransaction ?? Effect.void,
         invalidate: lease.invalidate,
         provide: (effect, transactionService) =>
@@ -614,52 +614,24 @@ export const make = Effect.fnUntraced(function* makePool(
   );
 
   const service = ConnectorSession.of({
-    cancelQuery: (queryId) =>
-      validateQueryUuid(queryId, "cancel").pipe(
-        Effect.flatMap((id) =>
-          use((session) =>
-            Effect.provideService(cancelQuery(id), ConnectorSession, session)
-          )
-        )
-      ),
-    describe: (sql, binds) =>
-      use((session) =>
-        Effect.provideService(describe(sql, binds), ConnectorSession, session)
-      ),
+    cancelQuery: queryMethod("cancel", (id) =>
+      use((session) => withCheckedId(session.cancelQuery, id))
+    ),
+    describe: (sql, binds) => use((session) => session.describe(sql, binds)),
     execute: (sql, binds) => use((session) => session.execute(sql, binds)),
-    getQueryStatus: (queryId) =>
-      validateQueryUuid(queryId).pipe(
-        Effect.flatMap((id) =>
-          use((session) =>
-            Effect.provideService(getQueryStatus(id), ConnectorSession, session)
-          )
-        )
-      ),
-    getResultsFromQueryId: (queryId) =>
-      validateQueryUuid(queryId, "result").pipe(
-        Effect.flatMap((id) =>
-          use((session) =>
-            Effect.provideService(
-              getResultsFromQueryId(id),
-              ConnectorSession,
-              session
-            )
-          )
-        )
-      ),
+    getQueryStatus: queryMethod("status", (id) =>
+      use((session) => withCheckedId(session.getQueryStatus, id))
+    ),
+    getResultsFromQueryId: queryMethod("result", (id) =>
+      use((session) => withCheckedId(session.getResultsFromQueryId, id))
+    ),
     insertRows: (
       input: SnowflakeInsert,
       queryOptions?: ConnectorInsertOptions
     ) =>
       connectorInsertMode(queryOptions).pipe(
         Effect.andThen(
-          use((session) =>
-            Effect.provideService(
-              insertRows(input, queryOptions),
-              ConnectorSession,
-              session
-            )
-          )
+          use((session) => session.insertRows(input, queryOptions))
         )
       ),
     query: (sql, binds, queryOptions) =>
@@ -667,10 +639,7 @@ export const make = Effect.fnUntraced(function* makePool(
     queryValues: (sql, binds) =>
       use((session) => session.queryValues(sql, binds)),
     [ReserveSession]: reserve,
-    [SessionNaming]: {
-      transformQueryNames: config.transformQueryNames,
-      transformResultNames: config.transformResultNames,
-    },
+    [SessionNaming]: naming,
     [SessionTransactionControl]: (sql) =>
       currentPin.pipe(
         Effect.flatMap((pin) => {
@@ -692,13 +661,7 @@ export const make = Effect.fnUntraced(function* makePool(
     streamValues: (sql, binds) =>
       stream((session) => session.streamValues(sql, binds)),
     submitAsync: (sql, binds) =>
-      use((session) =>
-        Effect.provideService(
-          submitAsync(sql, binds),
-          ConnectorSession,
-          session
-        )
-      ),
+      use((session) => session.submitAsync(sql, binds)),
   });
 
   operations.set(service, { ready: awaitReady, stats: getStats });

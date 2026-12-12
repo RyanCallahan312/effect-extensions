@@ -5,13 +5,14 @@ Run the commands in this file from the workspace root. See the [package README](
 ## Packed release checks
 
 - Build and test from a fresh checkout with Bun and the lockfile.
-- Run `bun run --cwd packages/snowflake test:packed` to verify the exported modules, transitive declarations, shipped docs and examples from an offline archive installed outside the workspace. It checks Node import and require, Bun, and TypeScript with NodeNext and Bundler resolution.
+- Run `bun run --cwd packages/snowflake test:packed` to verify the exported modules, transitive declarations, shipped docs and examples from an offline archive installed outside the workspace. It checks Node import and require, Bun, TypeScript with NodeNext and Bundler resolution, all shipped examples, and the source targets of every emitted map. It verifies the minimum Effect version declared by the driver. If the workspace uses another version, point `SNOWFLAKE_PACKED_EFFECT_DIR` at an installed copy of that exact peer. Specify the exact minimum Node executable with `SNOWFLAKE_PACKED_NODE22`. The runner reports when this check is skipped.
 - Set `SNOWFLAKE_PACKED_NODE22`, `SNOWFLAKE_PACKED_DENO`, `SNOWFLAKE_PACKED_BROWSERS`, or `SNOWFLAKE_PACKED_DRIZZLE` to add those checks. Use `SNOWFLAKE_PACKED_HTTP=1` for loopback HTTP. The runner prints skipped optional checks. If npm is installed separately, set `SNOWFLAKE_PACKED_NPM_CLI` to the absolute path to the installed `npm-cli.js`.
+- The package test checks both the version and the declaration and export snapshot. For an intentional API or version change, build the package first, run `node packages/snowflake/scripts/check-api.mjs --write`, and review the snapshot diff before release.
 - Verify the emulator workflows with `bun run test:e2e:snowflake:emulator`. Check the version, package scope and archive intended for review against the release plan.
 
 ## Account-free end-to-end tests
 
-Run `bun run test:e2e:snowflake:api` for the public API workflows. One loopback Fakesnow server checks actual login and lease reuse, a read-only migration ledger audit, exact materialized values, and a CSV load seeded by the Python connector. Each client uses synthetic credentials. The full suite runs these workflows as well.
+Run `bun run test:e2e:snowflake:api` for the public API workflows. One loopback Fakesnow server checks actual login and lease reuse, a read-only migration ledger audit, preflight rejection of malformed migration metadata, a real migration and idempotent rerun, exact materialized values, and a CSV load seeded by the Python connector. Each client uses synthetic credentials. The full suite runs these workflows as well.
 
 | Evidence | What it verifies |
 | --- | --- |

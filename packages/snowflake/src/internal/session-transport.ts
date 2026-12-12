@@ -1,5 +1,4 @@
 import {
-  Cause,
   Clock,
   Context,
   Duration,
@@ -36,17 +35,19 @@ import type { SessionArrowChunk, SessionChunk } from "./session-chunks.ts";
 import { SessionError } from "./session-error.ts";
 import {
   parsePending,
+  pendingCode,
   pollDelay,
   sessionTimeout,
   SessionQueryId,
 } from "./session-polling.ts";
-import type { PendingQuery, QueryProgress } from "./session-polling.ts";
+import type { PendingQuery } from "./session-polling.ts";
 import {
   decodeQueryStatus,
   isQueryUuid,
   sameQueryId,
-  validateQueryUuid,
+  queryMethod,
 } from "./session-query-status.ts";
+import type { ConnectorQueryId } from "./session-query-status.ts";
 import { SessionRenewalObserver } from "./session-renewal-observer.ts";
 import {
   // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- A gate is private to each physical session.
@@ -61,18 +62,14 @@ import {
   transactionStatement,
 } from "./session-state.ts";
 import {
-  isCommandStatus,
-  isDmlStatement,
-  SelectStatement,
-} from "./statement-result.ts";
+  correlateQueryFailure,
+  failedSubmission,
+  Submission,
+} from "./session-submission.ts";
+import type { SubmissionProgress } from "./session-submission.ts";
+import { isCommandStatus, isDmlStatement } from "./statement-result.ts";
 import { traceQueryId, traceSubmission } from "./tracing.ts";
-
-interface SubmissionProgress extends QueryProgress {
-  requestId?: string;
-  responseQueryId?: string;
-  awaitingRenewal?: boolean;
-  timedOut?: boolean;
-}
+import { driverVersion as ClientVersion } from "./version.ts";
 
 interface QuerySubmission {
   readonly requestId: string;
@@ -90,70 +87,6 @@ const connectionTimedOut = (
       timedOut: true,
     })
   );
-
-const failedQueryExchange = (error: SessionError) =>
-  error.operation === "query" &&
-  (error.kind === "transport" ||
-    error.kind === "protocol" ||
-    error.kind === "http");
-
-const unknownQueryStage = (
-  error: SessionError,
-  progress: SubmissionProgress
-) => {
-  if (
-    progress.terminal ||
-    progress.awaitingRenewal ||
-    progress.responseQueryId !== undefined ||
-    !failedQueryExchange(error)
-  ) {
-    return;
-  }
-
-  if (progress.acknowledged) {
-    return "execution";
-  }
-
-  if (
-    progress.requestId !== undefined &&
-    (error.kind !== "http" || (error.status ?? 0) >= 500)
-  ) {
-    return "acknowledgement";
-  }
-};
-
-const correlateQueryFailure = (
-  error: SessionError,
-  progress: SubmissionProgress,
-  mode: "query" | "describe" | "submit" | "transaction"
-) => {
-  const requestId = error.requestId ?? progress.requestId;
-  const queryId = error.queryId ?? progress.queryId ?? progress.responseQueryId;
-
-  const operation = error.operation === "query" ? mode : error.operation;
-  const unknownStage = unknownQueryStage(error, progress);
-
-  if (
-    requestId === error.requestId &&
-    queryId === error.queryId &&
-    operation === error.operation &&
-    unknownStage === undefined
-  ) {
-    return error;
-  }
-
-  return new SessionError({
-    ...error,
-    acknowledgementUnknown:
-      unknownStage === "acknowledgement" || error.acknowledgementUnknown,
-    message: error.message,
-    operation,
-    queryId,
-    queryOutcomeUnknown:
-      unknownStage === "execution" || error.queryOutcomeUnknown,
-    requestId,
-  });
-};
 
 export type { SessionArrowChunk, SessionChunk } from "./session-chunks.ts";
 
@@ -189,6 +122,7 @@ export interface SessionArrowResult {
   /** Inline IPC, which may be empty for zero-row or wholly remote results. */
   readonly bytes: Uint8Array;
   readonly chunks?: readonly SessionArrowChunk[] | undefined;
+  readonly remoteRows?: number;
   readonly columns: readonly SnowflakeColumn[];
   readonly total?: number | undefined;
   readonly statementTypeId?: number | undefined;
@@ -257,7 +191,6 @@ const terminalAsyncStatuses = new Set([
 ]);
 
 const ClientId = "effect-snowflake";
-const ClientVersion = "0.1.0";
 const controlBodyBytes = 1024 * 1024;
 const resultBodyBytes = 128 * 1024 * 1024;
 const inlineArrowBytes = 64 * 1024 * 1024;
@@ -361,7 +294,12 @@ const Envelope = Schema.Struct({
   code: Schema.optionalKey(Schema.NullOr(Schema.String)),
   data: Schema.optionalKey(Schema.Unknown),
   success: Schema.Boolean,
-});
+}).check(
+  Schema.makeFilter((payload) => payload.success || Boolean(payload.code))
+);
+
+const sessionExpired = (payload: typeof Envelope.Type) =>
+  !payload.success && payload.code === "390112";
 
 const ReportedQuery = Schema.Struct({
   queryId: Schema.optionalKey(Schema.Unknown),
@@ -413,15 +351,17 @@ const ChunkFields = {
   qrmk: Schema.optionalKey(Schema.NullOr(Schema.String)),
 };
 
+const EmptyRows = Schema.optionalKey(Schema.NullOr(Schema.Tuple([])));
+
 const ArrowData = Schema.Struct({
   ...ChunkFields,
   queryId: QueryId,
+  rowset: EmptyRows,
   rowsetBase64: Schema.optionalKey(Schema.NullOr(Schema.String)),
   rowtype: Schema.optionalKey(Schema.NullOr(Schema.Array(ResultColumn))),
   total: Schema.optionalKey(Schema.Unknown),
 });
 
-const EmptyRows = Schema.optionalKey(Schema.NullOr(Schema.Tuple([])));
 const EmptyResultText = Schema.optionalKey(Schema.NullOr(Schema.Literal("")));
 const EmptyRowCount = Schema.optionalKey(Schema.NullOr(Schema.Literal(0)));
 
@@ -485,26 +425,20 @@ const readConnectorJson = (
 const queryBodyTimeout = <A>(
   read: Effect.Effect<A, SessionError>,
   duration: Duration.Input,
-  message: string,
-  submission?: QuerySubmission
+  message: string
 ) =>
   read.pipe(
     Effect.timeoutOrElse({
       duration,
-      orElse: () => {
-        if (submission !== undefined) {
-          submission.progress.timedOut = true;
-        }
-
-        return Effect.fail(
+      orElse: () =>
+        Effect.fail(
           new SessionError({
             kind: "transport",
             message,
             operation: "query",
             timedOut: true,
           })
-        );
-      },
+        ),
     })
   );
 
@@ -515,31 +449,6 @@ const unsupportedResult = (queryId?: string) =>
     operation: "query",
     queryId,
   });
-
-const pendingCode = (code: string | null | undefined) =>
-  code === "333333" || code === "333334";
-
-const keepsSession = (cause: Cause.Cause<SessionError>) => {
-  if (Cause.hasInterrupts(cause) || Cause.hasDies(cause)) {
-    return false;
-  }
-
-  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-
-  if (error?.operation !== "query") {
-    return false;
-  }
-
-  return (
-    // A completed response may be unusable to this client without leaving work active.
-    (error?.kind === "unsupported" && error.queryId !== undefined) ||
-    // Connector auth/session errors use 39xxxx. Keep only confirmed statement failures.
-    (error?.kind === "statement" &&
-      error.code !== undefined &&
-      !error.code.startsWith("39") &&
-      /^(?:2[23]|42|57014$)/u.test(error.sqlState ?? ""))
-  );
-};
 
 const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
   schema: S,
@@ -576,7 +485,14 @@ const formatOf = (data: typeof ResultFormat.Type) => {
     return data.queryResultFormat.toLowerCase();
   }
 
-  if (Predicate.isString(data.rowsetBase64)) {
+  if (
+    Predicate.isString(data.rowsetBase64) &&
+    !(
+      data.rowsetBase64 === "" &&
+      Array.isArray(data.rowset) &&
+      data.rowset.length > 0
+    )
+  ) {
     return "arrow";
   }
 
@@ -594,14 +510,10 @@ const formatOf = (data: typeof ResultFormat.Type) => {
 const validArrowRowCounts = (
   arrow: typeof ArrowData.Type,
   total: number | undefined,
+  remoteRows: number,
   allowEmpty: boolean
 ) => {
   const descriptors = arrow.chunks ?? [];
-
-  const remoteRows = descriptors.reduce(
-    (rows, chunk) => rows + chunk.rowCount,
-    0
-  );
 
   const hasInline = Boolean(arrow.rowsetBase64);
 
@@ -640,6 +552,12 @@ const arrowResult = Effect.fnUntraced(function* arrowResult(
 
   const encoded = arrow.rowsetBase64 ?? "";
   const descriptors = arrow.chunks ?? [];
+
+  const remoteRows = descriptors.reduce(
+    (rows, chunk) => rows + chunk.rowCount,
+    0
+  );
+
   // DML total may count affected rows rather than rows of output.
   const countsRows = !isDmlStatement(statementTypeId);
   const allowEmpty = !countsRows || isCommandStatus(statementTypeId);
@@ -649,7 +567,7 @@ const arrowResult = Effect.fnUntraced(function* arrowResult(
 
   if (
     (countsRows && !Predicate.isNullish(arrow.total) && total === undefined) ||
-    !validArrowRowCounts(arrow, total, allowEmpty)
+    !validArrowRowCounts(arrow, total, remoteRows, allowEmpty)
   ) {
     return yield* protocolError(
       "query",
@@ -703,7 +621,7 @@ const arrowResult = Effect.fnUntraced(function* arrowResult(
     arrow.qrmk ?? undefined
   );
 
-  return { ...result, chunks };
+  return { ...result, chunks, remoteRows };
 });
 
 const jsonCountsRows = (statementTypeId: number | undefined) =>
@@ -712,13 +630,11 @@ const jsonCountsRows = (statementTypeId: number | undefined) =>
 const validJsonTotal = (
   reported: (typeof JsonData.Type)["total"],
   total: number,
-  statementTypeId: number | undefined,
-  hasChunks: boolean
+  statementTypeId: number | undefined
 ) =>
   Number.isSafeInteger(total) &&
   (Predicate.isNullish(reported) ||
-    (statementTypeId !== SelectStatement &&
-      (!hasChunks || !jsonCountsRows(statementTypeId))) ||
+    !jsonCountsRows(statementTypeId) ||
     reported === total);
 
 const jsonResult = Effect.fnUntraced(function* jsonResult(
@@ -760,7 +676,7 @@ const jsonResult = Effect.fnUntraced(function* jsonResult(
       jsonCountsRows(statementTypeId)) ||
     rows.some((row) => row.length !== columns.length) ||
     (hasChunks && columns.length === 0) ||
-    !validJsonTotal(result.total, total, statementTypeId, hasChunks)
+    !validJsonTotal(result.total, total, statementTypeId)
   ) {
     return yield* invalid("Snowflake returned inconsistent JSON result rows");
   }
@@ -799,13 +715,12 @@ const verifyStatementId = Effect.fnUntraced(function* verifyStatementId(
 
   const queryId = diagnostic?.queryId;
   const verifiedId = Schema.is(QueryId)(queryId) ? queryId : undefined;
+  const known = progress.state.queryId;
 
   if (
-    (payload.success && verifiedId === undefined) ||
-    (!Predicate.isNullish(queryId) &&
-      (verifiedId === undefined ||
-        (progress.queryId !== undefined &&
-          !sameQueryId(verifiedId, progress.queryId))))
+    !Predicate.isNullish(queryId) &&
+    (verifiedId === undefined ||
+      (known !== undefined && !sameQueryId(verifiedId, known)))
   ) {
     return yield* protocolError(
       "query",
@@ -813,12 +728,44 @@ const verifyStatementId = Effect.fnUntraced(function* verifyStatementId(
     );
   }
 
-  yield* ensureSuccess(payload, "query");
+  if (!payload.success) {
+    if (!Schema.is(Code)(payload.code)) {
+      return yield* protocolError(
+        "query",
+        "Snowflake returned an invalid statement rejection"
+      );
+    }
 
-  if (verifiedId !== undefined) {
-    progress.responseQueryId = verifiedId;
-    yield* traceQueryId(verifiedId);
+    // An authentication failure while polling says nothing about the
+    // execution outcome. Only a correlated statement rejection resolves it.
+    if (payload.code.startsWith("39")) {
+      if (known === undefined) {
+        progress.state =
+          verifiedId === undefined
+            ? Submission.Refused({})
+            : Submission.Unconfirmed({ queryId: verifiedId });
+      }
+    } else if (known === undefined || verifiedId !== undefined) {
+      progress.state = Submission.Rejected({ queryId: known ?? verifiedId });
+    } else {
+      return yield* protocolError(
+        "query",
+        "Snowflake returned an uncorrelated statement rejection"
+      );
+    }
+
+    yield* ensureSuccess(payload, "query");
   }
+
+  if (verifiedId === undefined) {
+    return yield* protocolError(
+      "query",
+      "Snowflake did not acknowledge a query ID"
+    );
+  }
+
+  progress.state = Submission.Received({ queryId: known ?? verifiedId });
+  yield* traceQueryId(verifiedId);
 
   return verifiedId;
 });
@@ -836,7 +783,7 @@ const describeResult = Effect.fnUntraced(function* describeResult(
     "Snowflake returned invalid connector description metadata"
   );
 
-  progress.terminal = true;
+  progress.state = Submission.Completed({ queryId });
 
   const columns = Object.freeze(
     rowtype.map((column) => Object.freeze(resultColumn(column)))
@@ -873,9 +820,9 @@ const statementResult = Effect.fnUntraced(function* statementResult(
   const format = formatOf(wire);
 
   if (format === "arrow" || format === "json") {
-    progress.terminal = true;
+    progress.state = Submission.Completed({ queryId: verifiedId });
 
-    if (!wire.resultIds && verifiedId !== undefined) {
+    if (!wire.resultIds) {
       return format === "arrow"
         ? yield* arrowResult(payload.data, statementTypeId, origin, fetch)
         : yield* jsonResult(
@@ -958,11 +905,14 @@ export const validateSessionSettings = Effect.fnUntraced(
 );
 
 export const makeSessionTransport = Effect.fnUntraced(
-  function* makeSessionTransport(options: SessionTransportOptions) {
+  function* makeSessionTransport(
+    options: SessionTransportOptions,
+    prepared?: Effect.Success<ReturnType<typeof validateSessionSettings>>
+  ) {
     const { account, auth, username } = options;
 
     const { connectTimeout, origin, parameters, pollingOrigin, timeout } =
-      yield* validateSessionSettings(options);
+      prepared ?? (yield* validateSessionSettings(options));
 
     if (
       !Predicate.isObject(auth) ||
@@ -1013,7 +963,7 @@ export const makeSessionTransport = Effect.fnUntraced(
       ) {
         if (submission !== undefined) {
           submission.progress.requestId = submission.requestId;
-          submission.progress.awaitingRenewal = false;
+          submission.progress.state = Submission.Dispatched({});
         }
 
         const response = yield* request.pipe(
@@ -1166,7 +1116,7 @@ export const makeSessionTransport = Effect.fnUntraced(
     const loginDeadline =
       connectTimeout === undefined
         ? undefined
-        : (yield* Clock.currentTimeNanos) +
+        : (yield* Clock.monotonicTimeNanos) +
           Duration.toNanosUnsafe(connectTimeout);
 
     const beforeLoginDeadline = <A, R>(
@@ -1184,7 +1134,7 @@ export const makeSessionTransport = Effect.fnUntraced(
             );
       }
 
-      return Clock.currentTimeNanos.pipe(
+      return Clock.monotonicTimeNanos.pipe(
         Effect.flatMap((now) => {
           const remaining = loginDeadline - now;
 
@@ -1413,6 +1363,12 @@ export const makeSessionTransport = Effect.fnUntraced(
           ),
       }),
       Effect.tap(() => Effect.sync(() => observeRenewal("success"))),
+      Effect.onError(() =>
+        Effect.sync(() => {
+          // The credential that required renewal is already expired.
+          usable = false;
+        })
+      ),
       Effect.tapError(() => Effect.sync(() => observeRenewal("failure")))
     );
 
@@ -1473,8 +1429,7 @@ export const makeSessionTransport = Effect.fnUntraced(
         const body = yield* queryBodyTimeout(
           readConnectorJson(response, "query", controlBodyBytes),
           "5 seconds",
-          "Snowflake connector pending response body timed out",
-          submission
+          "Snowflake connector pending response body timed out"
         );
 
         return {
@@ -1488,8 +1443,7 @@ export const makeSessionTransport = Effect.fnUntraced(
       const payload = yield* queryBodyTimeout(
         read(response, "query"),
         "60 seconds",
-        "Snowflake connector result response body timed out",
-        submission
+        "Snowflake connector result response body timed out"
       );
 
       return {
@@ -1507,32 +1461,33 @@ export const makeSessionTransport = Effect.fnUntraced(
     ) {
       yield* access;
       const token = getSessionToken();
-      const exchange = yield* sendQueryRequest(request, token, submission);
+      let exchange = yield* sendQueryRequest(request, token, submission);
 
       if (
         exchange.kind === "result" &&
-        !exchange.payload.success &&
-        exchange.payload.code === "390112" &&
-        (credentials.masterToken !== undefined ||
-          token !== getSessionToken()) &&
+        sessionExpired(exchange.payload) &&
         (request.method === "GET" ||
           rejectedBeforeExecution(exchange.payload.data))
       ) {
         // Only an explicit session-expired rejection can replay a submission.
         // The immutable request preserves its original UUID, sequence and body.
         if (submission !== undefined) {
-          submission.progress.awaitingRenewal = true;
+          submission.progress.state = Submission.Refused({});
         }
 
         if (yield* renewExpired(token, access)) {
           yield* access;
 
-          return yield* sendQueryRequest(
+          exchange = yield* sendQueryRequest(
             request,
             getSessionToken(),
             submission
           );
         }
+      }
+
+      if (exchange.kind === "result" && sessionExpired(exchange.payload)) {
+        usable = false;
       }
 
       return exchange;
@@ -1554,7 +1509,17 @@ export const makeSessionTransport = Effect.fnUntraced(
 
       const response = yield* send(authorize(request, token), operation);
 
-      return yield* read(response, operation);
+      return yield* read(response, operation).pipe(
+        Effect.mapError((error) =>
+          operation === "cancel"
+            ? new SessionError({
+                ...error,
+                acknowledgementUnknown: true,
+                message: error.message,
+              })
+            : error
+        )
+      );
     }, Effect.scoped);
 
     const queryControl = Effect.fnUntraced(function* queryControl(
@@ -1565,11 +1530,14 @@ export const makeSessionTransport = Effect.fnUntraced(
       let payload = yield* controlExchange(request, token, operation);
 
       if (
-        !payload.success &&
-        payload.code === "390112" &&
+        sessionExpired(payload) &&
         (yield* renewExpired(token, gate.checkAccess))
       ) {
         payload = yield* controlExchange(request, getSessionToken(), operation);
+      }
+
+      if (sessionExpired(payload)) {
+        usable = false;
       }
 
       yield* ensureSuccess(payload, operation);
@@ -1578,35 +1546,31 @@ export const makeSessionTransport = Effect.fnUntraced(
     });
 
     // Acknowledgement alone does not prove the query is terminal.
-    const cancelQuery: SessionTransport["cancelQuery"] = (value) =>
-      validateQueryUuid(value, "cancel").pipe(
-        Effect.flatMap((queryId) =>
-          queryControl(abortByQueryId(queryId), "cancel").pipe(
-            Effect.asVoid,
-            Effect.timeoutOrElse({
-              duration: "5 seconds",
-              orElse: () =>
-                Effect.fail(
-                  new SessionError({
-                    acknowledgementUnknown: true,
-                    kind: "transport",
-                    message: "Snowflake connector cancellation timed out",
-                    operation: "cancel",
-                    timedOut: true,
-                  })
-                ),
-            }),
-            Effect.mapError(
-              // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps the typed Effect failure channel.
-              (error) =>
-                new SessionError({
-                  ...error,
-                  message: error.message,
-                  operation: "cancel",
-                  queryId,
-                })
-            )
-          )
+    const cancelQuery = (queryId: ConnectorQueryId) =>
+      queryControl(abortByQueryId(queryId), "cancel").pipe(
+        Effect.asVoid,
+        Effect.timeoutOrElse({
+          duration: "5 seconds",
+          orElse: () =>
+            Effect.fail(
+              new SessionError({
+                acknowledgementUnknown: true,
+                kind: "transport",
+                message: "Snowflake connector cancellation timed out",
+                operation: "cancel",
+                timedOut: true,
+              })
+            ),
+        }),
+        Effect.mapError(
+          // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps the typed Effect failure channel.
+          (error) =>
+            new SessionError({
+              ...error,
+              message: error.message,
+              operation: "cancel",
+              queryId,
+            })
         )
       );
 
@@ -1631,52 +1595,68 @@ export const makeSessionTransport = Effect.fnUntraced(
       return status;
     });
 
-    const getQueryStatus: SessionTransport["getQueryStatus"] = (value) =>
-      validateQueryUuid(value).pipe(
-        Effect.flatMap((queryId) => {
-          const lookup = readStatus(queryId).pipe(
-            Effect.mapError(
-              // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps the typed Effect failure channel.
-              (error) =>
-                new SessionError({
-                  ...error,
-                  message: error.message,
-                  operation: "status",
-                  queryId,
-                })
-            )
-          );
-
-          return timeout === undefined
-            ? lookup
-            : lookup.pipe(
-                Effect.timeoutOrElse({
-                  duration: timeout,
-                  orElse: () =>
-                    Effect.fail(
-                      new SessionError({
-                        kind: "transport",
-                        message: "Snowflake connector query status timed out",
-                        operation: "status",
-                        queryId,
-                        timedOut: true,
-                      })
-                    ),
-                })
-              );
-        })
+    const getQueryStatus = (queryId: ConnectorQueryId) => {
+      const lookup = readStatus(queryId).pipe(
+        Effect.mapError(
+          // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps the typed Effect failure channel.
+          (error) =>
+            new SessionError({
+              ...error,
+              message: error.message,
+              operation: "status",
+              queryId,
+            })
+        )
       );
+
+      return timeout === undefined
+        ? lookup
+        : lookup.pipe(
+            Effect.timeoutOrElse({
+              duration: timeout,
+              orElse: () =>
+                Effect.fail(
+                  new SessionError({
+                    kind: "transport",
+                    message: "Snowflake connector query status timed out",
+                    operation: "status",
+                    queryId,
+                    timedOut: true,
+                  })
+                ),
+            })
+          );
+    };
 
     type QueryExchange = Effect.Success<ReturnType<typeof queryExchange>>;
 
-    const acceptsPendingAck = Schema.is(
-      Schema.Struct({
-        code: Schema.optionalKey(
-          Schema.NullOr(Schema.Literals(["333333", "333334"]))
-        ),
-        success: Schema.optionalKey(Schema.Boolean),
-      })
-    );
+    const classifySession = Effect.fnUntraced(function* classifySession(
+      payload: typeof Envelope.Type,
+      describeOnly: boolean
+    ) {
+      if (!poolable) {
+        return;
+      }
+
+      const { data } = payload;
+
+      if (
+        !isQuerySessionState(data) ||
+        !originalSessionContext(credentials.sessionInfo, data)
+      ) {
+        poolable = false;
+
+        return;
+      }
+
+      if (!describeOnly) {
+        poolable = reusableStatement(
+          data,
+          transactionStatement(data) && (yield* gate.isControl),
+          payload.success && credentials.autocommit
+        );
+      }
+    });
 
     const acceptAsyncSubmission = Effect.fnUntraced(
       function* acceptAsyncSubmission(
@@ -1694,46 +1674,23 @@ export const makeSessionTransport = Effect.fnUntraced(
         }
 
         if (exchange.kind === "result" && !pendingCode(exchange.payload.code)) {
-          if (
-            !exchange.payload.success &&
-            exchange.payload.code === "390112" &&
-            rejectedBeforeExecution(exchange.payload.data)
-          ) {
-            progress.awaitingRenewal = true;
-          }
-
+          yield* classifySession(exchange.payload, false);
           const queryId = yield* verifyStatementId(exchange.payload, progress);
 
           if (isQueryUuid(queryId)) {
-            progress.terminal = true;
+            progress.state = Submission.Completed({ queryId });
 
             return queryId.toLowerCase();
           }
+
+          progress.state = Submission.Unconfirmed({ queryId });
         } else {
-          if (
-            exchange.kind === "pending" &&
-            (!acceptsPendingAck(exchange.payload) ||
-              (exchange.payload.success === false &&
-                !pendingCode(exchange.payload.code)))
-          ) {
-            return yield* protocolError(
-              "query",
-              "Snowflake returned an invalid async acknowledgement"
-            );
-          }
-
-          const pending = yield* parsePending(
-            exchange.payload,
-            pollingOrigin,
-            {}
-          );
-
-          yield* traceQueryId(pending.queryId);
+          const pending = yield* parsePending(exchange.payload, pollingOrigin);
 
           if (isQueryUuid(pending.queryId)) {
             const queryId = pending.queryId.toLowerCase();
-            progress.queryId = queryId;
-            progress.acknowledged = true;
+            progress.state = Submission.Detached({ queryId });
+            yield* traceQueryId(queryId);
 
             return queryId;
           }
@@ -1774,26 +1731,8 @@ export const makeSessionTransport = Effect.fnUntraced(
 
       while (true) {
         if (exchange.kind === "result" && !pendingCode(exchange.payload.code)) {
-          const { data } = exchange.payload;
-
-          if (describeOnly !== undefined && poolable) {
-            if (isQuerySessionState(data)) {
-              const managedControl =
-                !describeOnly &&
-                transactionStatement(data) &&
-                (yield* gate.isControl);
-
-              poolable =
-                originalSessionContext(credentials.sessionInfo, data) &&
-                (describeOnly ||
-                  reusableStatement(
-                    data,
-                    managedControl,
-                    exchange.payload.success && credentials.autocommit
-                  ));
-            } else {
-              poolable = false;
-            }
+          if (describeOnly !== undefined) {
+            yield* classifySession(exchange.payload, describeOnly);
           }
 
           return yield* complete(exchange.payload, progress);
@@ -1807,7 +1746,7 @@ export const makeSessionTransport = Effect.fnUntraced(
               kind: "http",
               message: "Snowflake connector status polling was throttled",
               operation: "query",
-              queryId: progress.queryId,
+              queryId: progress.state.queryId,
               status: exchange.status,
             });
           }
@@ -1815,9 +1754,24 @@ export const makeSessionTransport = Effect.fnUntraced(
           pending = yield* parsePending(
             exchange.payload,
             pollingOrigin,
-            progress,
             pending
+          ).pipe(
+            // A safe query ID can be used to abort even when its supplied URL
+            // is unusable. Never replace an earlier acknowledged ID.
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                if (
+                  progress.state.queryId === undefined &&
+                  error.queryId !== undefined
+                ) {
+                  progress.state = Submission.Pending({
+                    queryId: error.queryId,
+                  });
+                }
+              })
+            )
           );
+          progress.state = Submission.Pending({ queryId: pending.queryId });
           yield* traceQueryId(pending.queryId);
           consecutiveThrottles = 0;
         }
@@ -1920,7 +1874,9 @@ export const makeSessionTransport = Effect.fnUntraced(
               );
             }
 
-            const progress: SubmissionProgress = {};
+            const progress: SubmissionProgress = {
+              state: Submission.Prepared({}),
+            };
 
             const execution = execute(progress, sqlText, bindings, mode);
 
@@ -1945,10 +1901,8 @@ export const makeSessionTransport = Effect.fnUntraced(
                   ).pipe(
                     Effect.timeoutOrElse({
                       duration: deadline,
-                      orElse: () => {
-                        progress.timedOut = true;
-
-                        return Effect.fail(
+                      orElse: () =>
+                        Effect.fail(
                           new SessionError({
                             kind: "transport",
                             message:
@@ -1956,66 +1910,62 @@ export const makeSessionTransport = Effect.fnUntraced(
                                 ? "Snowflake transaction control timed out"
                                 : "Snowflake connector query timed out",
                             operation: "query",
-                            queryId: progress.queryId,
+                            queryId: progress.state.queryId,
                             requestId: progress.requestId,
                             timedOut: true,
                           })
-                        );
-                      },
+                        ),
                     })
                   );
 
             return bounded.pipe(
               Effect.onExit((exit) => {
+                const { requestId, state } = progress;
+
                 if (mode.operation === "submit") {
                   awaitingAsyncAck = false;
 
-                  if (Exit.isSuccess(exit)) {
-                    // The acknowledgement carries no verified final session state.
+                  if (Submission.$is("Detached")(state)) {
+                    // A detached job has no verified final session state.
                     poolable = false;
-
-                    if (!progress.terminal && progress.queryId !== undefined) {
-                      detachedQueries.add(progress.queryId.toLowerCase());
-                    }
+                    detachedQueries.add(state.queryId);
+                  } else if (Exit.isSuccess(exit)) {
+                    poolable = false;
                   }
                 }
 
-                if (
-                  Exit.isSuccess(exit) ||
-                  progress.terminal ||
-                  progress.requestId === undefined ||
-                  keepsSession(exit.cause)
-                ) {
+                if (Exit.isSuccess(exit) || requestId === undefined) {
+                  return Effect.void;
+                }
+
+                const decision = failedSubmission(state, exit.cause);
+
+                if (decision === "settled") {
                   return Effect.void;
                 }
 
                 usable = false;
 
-                if (mode.operation === "submit" && !progress.awaitingRenewal) {
+                if (
+                  mode.operation === "submit" &&
+                  (decision === "unresolved" || decision === "cancel")
+                ) {
                   unresolvedAsyncSubmission = true;
                 }
 
-                if (
-                  progress.queryId !== undefined ||
-                  (!progress.awaitingRenewal &&
-                    (progress.timedOut || Cause.hasInterrupts(exit.cause)))
-                ) {
-                  return abort(
-                    getSessionToken(),
-                    progress.requestId,
-                    progress.queryId
-                  ).pipe(
-                    Effect.tap((aborted) =>
-                      Effect.sync(() => {
-                        if (aborted && mode.operation === "submit") {
-                          unresolvedAsyncSubmission = false;
-                        }
-                      })
-                    )
-                  );
+                if (decision !== "cancel") {
+                  return Effect.void;
                 }
 
-                return Effect.void;
+                return abort(getSessionToken(), requestId, state.queryId).pipe(
+                  Effect.tap((aborted) =>
+                    Effect.sync(() => {
+                      if (aborted && mode.operation === "submit") {
+                        unresolvedAsyncSubmission = false;
+                      }
+                    })
+                  )
+                );
               }),
               // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This transforms the typed Effect failure channel after cleanup.
               Effect.mapError((error) =>
@@ -2034,80 +1984,84 @@ export const makeSessionTransport = Effect.fnUntraced(
       progress
     ) => statementResult(payload, progress, origin, fetch);
 
-    const getResult: SessionTransport["getResult"] = Effect.fnUntraced(
-      function* getResult(value) {
-        const validatedId = yield* validateQueryUuid(value, "result");
-        const queryId = validatedId.toLowerCase();
-        const requestGuid = yield* random.uuidV4();
+    const getResult = Effect.fnUntraced(function* getResult(
+      validatedId: ConnectorQueryId
+    ) {
+      const queryId = validatedId.toLowerCase();
+      const requestGuid = yield* random.uuidV4();
 
-        const pending = {
-          queryId,
-          url: `${origin}/queries/${queryId}/result?request_guid=${requestGuid}`,
-        };
+      const pending = {
+        queryId,
+        url: `${origin}/queries/${queryId}/result?request_guid=${requestGuid}`,
+      };
 
-        const access = gate.checkAccess.pipe(
-          Effect.andThen(
-            Effect.suspend(() =>
-              usable
-                ? Effect.void
-                : Effect.fail(
-                    protocolError(
-                      "query",
-                      "Snowflake connector session is closed"
-                    )
+      const access = gate.checkAccess.pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            usable
+              ? Effect.void
+              : Effect.fail(
+                  protocolError(
+                    "query",
+                    "Snowflake connector session is closed"
                   )
-            )
+                )
           )
-        );
+        )
+      );
 
-        const progress: SubmissionProgress = { queryId };
+      const progress: SubmissionProgress = {
+        state: Submission.Pending({ queryId }),
+      };
 
-        const lookup = awaitQuery(
-          queryExchange(HttpClientRequest.get(pending.url), undefined, access),
-          progress,
-          completeStatement,
-          undefined,
-          pending,
-          access
-        ).pipe(
-          Effect.onExit((exit) =>
-            Effect.sync(() => {
-              if (Exit.isSuccess(exit) || progress.terminal) {
-                detachedQueries.delete(queryId);
-              }
+      const lookup = awaitQuery(
+        queryExchange(HttpClientRequest.get(pending.url), undefined, access),
+        progress,
+        completeStatement,
+        undefined,
+        pending,
+        access
+      ).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (
+              Exit.isSuccess(exit) ||
+              Submission.$is("Completed")(progress.state)
+            ) {
+              detachedQueries.delete(queryId);
+            }
+          })
+        ),
+        Effect.mapError(
+          // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps a typed Effect failure.
+          (error) =>
+            new SessionError({
+              ...error,
+              message: error.message,
+              operation: "result",
+              queryId,
             })
-          ),
-          Effect.mapError(
-            // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps a typed Effect failure.
-            (error) =>
-              new SessionError({
-                ...error,
-                message: error.message,
-                operation: "result",
-                queryId,
-              })
-          )
-        );
+        )
+      );
 
-        return yield* timeout === undefined
-          ? lookup
-          : lookup.pipe(
-              Effect.timeoutOrElse({
-                duration: timeout,
-                orElse: () =>
-                  Effect.fail(
-                    new SessionError({
-                      kind: "transport",
-                      message: "Snowflake connector result retrieval timed out",
-                      operation: "result",
-                      queryId,
-                      timedOut: true,
-                    })
-                  ),
-              })
-            );
-      }
-    );
+      return yield* timeout === undefined
+        ? lookup
+        : lookup.pipe(
+            Effect.timeoutOrElse({
+              duration: timeout,
+              orElse: () =>
+                Effect.fail(
+                  new SessionError({
+                    kind: "transport",
+                    message: "Snowflake connector result retrieval timed out",
+                    operation: "result",
+                    queryId,
+                    timedOut: true,
+                  })
+                ),
+            })
+          );
+    });
 
     const query: SessionTransport["query"] = (sqlText, bindings) =>
       run(sqlText, bindings, {
@@ -2119,8 +2073,8 @@ export const makeSessionTransport = Effect.fnUntraced(
       run(sqlText, undefined, {
         complete: Effect.fnUntraced(
           function* acknowledgeControl(payload, progress) {
-            yield* verifyStatementId(payload, progress);
-            progress.terminal = true;
+            const queryId = yield* verifyStatementId(payload, progress);
+            progress.state = Submission.Completed({ queryId });
           }
         ),
         operation: "transaction",
@@ -2139,12 +2093,12 @@ export const makeSessionTransport = Effect.fnUntraced(
       });
 
     return {
-      cancelQuery,
+      cancelQuery: queryMethod("cancel", cancelQuery),
       close: closeSession,
       control,
       describe,
-      getQueryStatus,
-      getResult,
+      getQueryStatus: queryMethod("status", getQueryStatus),
+      getResult: queryMethod("result", getResult),
       query,
       reservation: gate.reservation,
       reusable: Effect.sync(

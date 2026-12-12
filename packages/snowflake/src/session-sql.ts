@@ -6,7 +6,7 @@ import type { Connection } from "effect/sql/SqlConnection";
 
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- A statement compiler is a pure value, not an Effect service.
 import { makeCompiler } from "./compiler.ts";
-import { applySnowflakeDialect } from "./dialect.ts";
+import { sqlViews, useConfiguredNames } from "./dialect.ts";
 import { SessionNaming } from "./internal/session-reservation.ts";
 import type { SessionReservation } from "./internal/session-reservation.ts";
 import {
@@ -34,12 +34,6 @@ const sqlError = (cause: SessionError) =>
 // through the shared Snowflake binding encoder before sending the request.
 const binds = (values: readonly unknown[]) =>
   values as readonly SnowflakeBinding[];
-
-type RowTransform = Parameters<Connection["execute"]>[2];
-
-// A Statement forwards this marker to Connection, which selects the session's
-// per-column decoder instead of applying a second transform to decoded rows.
-const useConfiguredNames: NonNullable<RowTransform> = (rows) => rows;
 
 const asConnection = (
   session: ConnectorSessionService,
@@ -112,16 +106,14 @@ const make = Effect.gen(function* make() {
 
   const attributes = [["db.system.name", "snowflake"]] as const;
 
-  const client = applySnowflakeDialect(
-    yield* SqlClient.make({
-      acquirer: Effect.succeed(connection),
-      compiler: makeCompiler(transformQueryNames),
-      driver: "snowflake",
-      spanAttributes: attributes,
-      transactionAcquirer: acquire,
-      transformRows: configuredTransform,
-    })
-  );
+  const client = yield* SqlClient.make({
+    acquirer: Effect.succeed(connection),
+    compiler: makeCompiler(transformQueryNames),
+    driver: "snowflake",
+    spanAttributes: attributes,
+    transactionAcquirer: acquire,
+    transformRows: configuredTransform,
+  });
 
   const leaseFor = (conn: Connection) =>
     Effect.fromNullishOr(leases.get(conn)).pipe(
@@ -206,13 +198,7 @@ const make = Effect.gen(function* make() {
     withTransaction,
   });
 
-  if (transformQueryNames === undefined && transformResultNames === undefined) {
-    return Object.assign(configured, { withoutTransforms: () => configured });
-  }
-
-  const plain = applySnowflakeDialect(configured.withoutTransforms());
-
-  return Object.assign(configured, { withoutTransforms: () => plain });
+  return sqlViews(configured, { transformQueryNames, transformResultNames });
 });
 
 /** Adapt the provided connector session without sharing adapters across different providers. */

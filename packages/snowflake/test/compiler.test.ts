@@ -101,6 +101,18 @@ test("an untyped query name mapper must return a string", () => {
   });
 });
 
+test("observes rejected query-name promises without exposing their rejection", () => {
+  const sql = constructor(
+    // @ts-expect-error JavaScript callers can pass an async mapper.
+    makeCompiler(() => Promise.reject(new Error("private")))
+  );
+
+  assert.throws(
+    () => sql`SELECT ${sql("x")}`.compile(),
+    /query name transform failed/u
+  );
+});
+
 test("a throwing identifier transform stays a defect during execution and lazy stream reads", async () => {
   let calls = 0;
 

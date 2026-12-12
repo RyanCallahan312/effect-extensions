@@ -12,7 +12,7 @@ import {
 const value = 9_007_199_254_740_993n;
 const token = "replay-only";
 
-/** @type {import("@rc312/snowflake/js").ClientOptions & { token: string }} */
+/** @satisfies {import("@rc312/snowflake/js").ClientOptions & { token: string }} */
 const config = {
   account: "example.invalid",
   host: "example.invalid",
@@ -20,7 +20,7 @@ const config = {
   tokenType: "OAUTH",
 };
 
-/** @type {import("@rc312/snowflake/session-js").SessionOptions & { token: string }} */
+/** @satisfies {import("@rc312/snowflake/session-js").SessionOptions & { token: string }} */
 const connectorConfig = {
   ...config,
   resultFormat: "json",
@@ -33,10 +33,11 @@ const column = { name: "ANSWER", precision: 38, scale: 0, type: "fixed" };
 
 // Replay the same SQL API and JSON connector response shapes as the packed
 // protocol fixture. Every request is intercepted, and unknown requests fail.
+/** @type {string[]} */
 const transcript = [];
-const originalFetch = globalThis.fetch;
 
-globalThis.fetch = async (input, init) => {
+/** @type {typeof globalThis.fetch} */
+const replay = async (input, init) => {
   const request = new Request(input, init);
   const url = new URL(request.url);
   assert.equal(url.origin, "https://example.invalid");
@@ -118,42 +119,46 @@ globalThis.fetch = async (input, init) => {
   });
 };
 
-try {
-  const expected = [{ ANSWER: value }];
-  assert.deepEqual(
-    await Effect.runPromise(firstEffectQuery(config, value)),
-    expected
-  );
-  assert.deepEqual(await firstJavaScriptQuery(config, value), expected);
-  const expectedTransaction = [...expected, { ANSWER: value + 1n }];
-  assert.deepEqual(
-    await Effect.runPromise(pooledEffectTransaction(connectorConfig, value)),
-    expectedTransaction
-  );
-  assert.deepEqual(
-    await pooledJavaScriptTransaction(connectorConfig, value),
-    expectedTransaction
-  );
+const sqlApi = { ...config, fetch: replay };
+const connector = { ...connectorConfig, fetch: replay };
+const expected = [{ ANSWER: value }];
 
-  const transaction = [
-    "login",
-    "BEGIN TRANSACTION",
-    statement,
-    statement,
-    "COMMIT",
-    "logout",
-  ];
+assert.deepEqual(
+  await Effect.runPromise(firstEffectQuery(sqlApi, value)),
+  expected
+);
 
-  assert.deepEqual(transcript, [
-    "SQL API SELECT",
-    "SQL API SELECT",
-    ...transaction,
-    ...transaction,
-  ]);
-  process.stdout.write(
-    `Effect and JavaScript bound query: ANSWER = ${value}n\n` +
-      `Effect and JavaScript pooled transaction: ANSWER = ${value}n, ${value + 1n}n (committed and closed)\n`
-  );
-} finally {
-  globalThis.fetch = originalFetch;
-}
+assert.deepEqual(await firstJavaScriptQuery(sqlApi, value), expected);
+
+const expectedTransaction = [...expected, { ANSWER: value + 1n }];
+
+assert.deepEqual(
+  await Effect.runPromise(pooledEffectTransaction(connector, value)),
+  expectedTransaction
+);
+
+assert.deepEqual(
+  await pooledJavaScriptTransaction(connector, value),
+  expectedTransaction
+);
+
+const transaction = [
+  "login",
+  "BEGIN TRANSACTION",
+  statement,
+  statement,
+  "COMMIT",
+  "logout",
+];
+
+assert.deepEqual(transcript, [
+  "SQL API SELECT",
+  "SQL API SELECT",
+  ...transaction,
+  ...transaction,
+]);
+
+process.stdout.write(
+  `Effect and JavaScript bound query: ANSWER = ${value}n\n` +
+    `Effect and JavaScript pooled transaction: ANSWER = ${value}n, ${value + 1n}n (committed and closed)\n`
+);

@@ -2,7 +2,7 @@
   "baselinePackageVersion": "0.1.0",
   "entries": {
     ".": {
-      "declarationSha256": "836e76563272c6f7927c709844270c3d97e790e1c0f652538db2f54c92e8e382",
+      "declarationSha256": "97ad2561bc672af4eb58bc5c36ed7c3e761d4ce883dfba1e48b2abf89bc756a4",
       "symbols": [
         "CurrentQueryTag",
         "DialectNotSupportedError",
@@ -15,12 +15,12 @@
       "target": "./dist/client.js"
     },
     "./js": {
-      "declarationSha256": "4af8055ec2269a24301d6919e907704bdf9b31203228f9d916a2d20992d7aa31",
+      "declarationSha256": "acc0a4b5af7c091e1df8cc507183673a47efcd180466f1500136023c0c7c5dc5",
       "symbols": ["SnowflakeError", "createClient"],
       "target": "./dist/js.js"
     },
     "./diagnostics": {
-      "declarationSha256": "5de34501b8428e55dfe24680390aeba51e1442b137a87c0ab1293efd4f4a1568",
+      "declarationSha256": "a2a5330730c973d4cc78ec5dd9204c176169cad9060d9b74e9ad8ec7c9153cbf",
       "symbols": ["TraceQueryTag", "getSnowflakeDiagnostics"],
       "target": "./dist/diagnostics.js"
     },
@@ -45,12 +45,12 @@
       "target": "./dist/sql.js"
     },
     "./stage": {
-      "declarationSha256": "7e1be81bf7fd0848ecb81eff283d6f5c69c675a2f167f76ac21fa59b1be1ff06",
+      "declarationSha256": "d3155915141973feb5c9b0a0971dcddaed0a5e080033d31d34a1b2541e7e9613",
       "symbols": ["exportCsv", "exportCsvResult", "loadCsv", "loadCsvResult"],
       "target": "./dist/stage.js"
     },
     "./session": {
-      "declarationSha256": "e6137dc40e0ba92d89bbb83e32cea32cb209257633c8e738dec973b2f17c9bea",
+      "declarationSha256": "eff75dd869f0357049e93ec04f1e9fbf330afba2f8a15c6d5f91c988f15fc265",
       "symbols": [
         "ConnectorSession",
         "CurrentQueryTag",
@@ -75,12 +75,12 @@
       "target": "./dist/session.js"
     },
     "./session-js": {
-      "declarationSha256": "61dddd49fd8b67ffcd8e719771193b038c85654bf02fecc1b274c8e3aaa2ebc9",
+      "declarationSha256": "e224a189cf667059cb19355f4ccc93f76df1c0878be9072388d5ed90d6d5097e",
       "symbols": ["SessionError", "openPool", "openSession", "readArrowColumn"],
       "target": "./dist/session-js.js"
     },
     "./session-pool": {
-      "declarationSha256": "759a8699adf1d86a03423640189d9c03c982b0722bb83066493a7a5771d10514",
+      "declarationSha256": "16b0a3b443f08dbd9090200b1d36456112b7dc85029cbb44e3d3d12f389e5b01",
       "symbols": [
         "layer",
         "layerConfig",
@@ -92,7 +92,7 @@
       "target": "./dist/session-pool.js"
     },
     "./session-sql": {
-      "declarationSha256": "78531301e331a82d0083aebb84e1151eadada5c5d38dc8027eba5779ad189cf8",
+      "declarationSha256": "10c9e5c08ef952f786ea1cd51251e6e67e4c6cd80d1f7b685de84088273fe1b0",
       "symbols": [
         "layer",
         "layerConfig",
@@ -115,7 +115,7 @@
       "target": "./dist/key-pair-node.js"
     },
     "./values": {
-      "declarationSha256": "47e77d4b247f46197d5b4b6babd6aaef6d40ee164aa9ea10976911d75487e972",
+      "declarationSha256": "7e1ac1a859418e5f4b7f81dce1e7e29b5801a99f215138e5c5314bcf0f5bb7b9",
       "symbols": [
         "SnowflakeValueError",
         "decodeSnowflakeRows",
@@ -125,7 +125,7 @@
       "target": "./dist/values.js"
     },
     "./transport": {
-      "declarationSha256": "f9543ec46751b35cdfa5af8307d3c1dcf4d9ca5609e1ecc110f7c20e35151137",
+      "declarationSha256": "fa7a2b6c0fd0a68eae6a505e668749d274992701c91e879bd0b5d7039863337f",
       "symbols": ["SnowflakeTransportError", "makeTransport"],
       "target": "./dist/transport.js"
     },

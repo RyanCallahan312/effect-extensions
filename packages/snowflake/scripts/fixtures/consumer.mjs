@@ -845,6 +845,11 @@ export const verifyPacked = async (load, mode) => {
     }
 
     if (pathname === "/session/v1/login-request") {
+      assert.equal(
+        request.headers.get("client_app_version"),
+        packageManifest.version
+      );
+
       return login(request);
     }
 
@@ -909,6 +914,11 @@ export const verifyPacked = async (load, mode) => {
 
       return Response.json({ success: true });
     }
+
+    assert.equal(
+      request.headers.get("user-agent"),
+      `effect-snowflake/${packageManifest.version}`
+    );
 
     const tokenType = request.headers.get(
       "X-Snowflake-Authorization-Token-Type"

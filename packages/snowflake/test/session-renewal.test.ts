@@ -60,6 +60,66 @@ const mockServer = (
   return calls;
 };
 
+for (const operation of [
+  "getQueryStatus",
+  "getResultsFromQueryId",
+  "cancelQuery",
+] as const) {
+  test(`${operation} cannot return an expired session to the next borrower after rejected renewal`, async (context) => {
+    let logins = 0;
+    let renewals = 0;
+
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      const request = new Request(input, init);
+      const { pathname } = new URL(request.url);
+
+      if (pathname === loginPath) {
+        logins += 1;
+
+        return Promise.resolve(
+          Response.json({
+            data: { masterToken: "master", token: `physical-${logins}` },
+            success: true,
+          })
+        );
+      }
+
+      if (pathname === renewPath) {
+        renewals += 1;
+
+        return Promise.resolve(
+          Response.json({ code: "390114", success: false })
+        );
+      }
+
+      if (pathname === "/session") {
+        return Promise.resolve(Response.json({ success: true }));
+      }
+
+      if (pathname === submitPath) {
+        expectToken(request, "physical-2");
+
+        return Promise.resolve(Response.json(completed));
+      }
+
+      expectToken(request, "physical-1");
+
+      return Promise.resolve(Response.json(expired));
+    };
+
+    const pool = await openPool({ ...config, fetch }, { maxConnections: 1 });
+    context.after(pool.close);
+    await assert.rejects(
+      pool[operation]("00000000-0000-0000-0000-000000000001"),
+      { code: "390114" }
+    );
+    assert.equal(renewals, 1);
+    const stats = await pool.stats();
+    assert.equal(stats.retired, 1);
+    assert.deepEqual(await pool.query("SELECT 1"), []);
+  });
+}
+
 test("pool diagnostics count successful and failed renewals once each", async (context) => {
   let renewals = 0;
 

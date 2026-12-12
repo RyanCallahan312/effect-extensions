@@ -184,39 +184,109 @@ test("a lost COMMIT acknowledgement sends COMMIT once and retires the session", 
   assert.equal(server.logouts.length, 1);
 });
 
-test("a correlated pending COMMIT with a failed terminal read preserves commit uncertainty", async () => {
+const expired = () => Response.json({ code: "390112", success: false });
+
+const pendingCommit = () =>
+  Response.json({
+    code: "333333",
+    data: {
+      getResultUrl: `/queries/${pendingCommitId}/result`,
+      queryId: pendingCommitId,
+    },
+    success: true,
+  });
+
+const commitFaults = {
+  "conflicting poll diagnostic": {
+    commitResult: () =>
+      Response.json(
+        {
+          code: "001003",
+          data: { queryId: "different", sqlState: "42000" },
+        },
+        { status: 502 }
+      ),
+  },
+  "failed poll": { commitResult: () => new Response(null, { status: 502 }) },
+  "malformed rejection": {
+    commitResult: () =>
+      Response.json({ data: { queryId: pendingCommitId }, success: false }),
+  },
+  "renewal disconnect": {
+    commitResult: expired,
+    renew: () => {
+      throw new Error("private disconnect");
+    },
+  },
+  "renewal rejection": {
+    commitResult: expired,
+    renew: () => rejected("390114"),
+  },
+  "second expiry": {
+    commitResult: expired,
+    renew: () =>
+      Response.json({ data: { sessionToken: "rotated" }, success: true }),
+  },
+  "uncorrelated rejection": { commitResult: () => rejected("001003") },
+} satisfies Record<string, FixtureOptions>;
+
+for (const [name, options] of Object.entries(commitFaults)) {
+  test(`an acknowledged COMMIT preserves uncertainty after ${name}`, async () => {
+    const server = fixture(
+      (sql) => (sql === commit ? pendingCommit() : success()),
+      options
+    );
+
+    await Effect.runPromise(
+      server.provide(
+        Effect.gen(function* failedCommitPoll() {
+          const sql = yield* SqlClient;
+          const failure = yield* Effect.flip(sql.withTransaction(Effect.void));
+          const diagnostics = getSnowflakeDiagnostics(failure);
+          assert.equal(diagnostics?.outcome, "commit-unknown");
+          assert.equal(diagnostics.queryOutcomeUnknown, true);
+          assert.equal(diagnostics.acknowledgementUnknown, undefined);
+          assert.equal(diagnostics.queryId, pendingCommitId);
+          assert.match(diagnostics.requestId ?? "", /^[\da-f-]{36}$/iu);
+          assert.notEqual(diagnostics.code, "001003");
+          assert.doesNotMatch(JSON.stringify(failure), /different|private/u);
+        })
+      )
+    );
+
+    assert.deepEqual(server.statements, [begin, commit]);
+    assert.deepEqual(server.aborts, [pendingCommitId]);
+    assert.equal(server.logouts.length, 1);
+  });
+}
+
+test("a correlated terminal rejection after a pending COMMIT permits rollback", async () => {
   const server = fixture(
-    (sql) =>
-      sql === commit
-        ? Response.json({
-            code: "333333",
-            data: {
-              getResultUrl: `/queries/${pendingCommitId}/result`,
-              queryId: pendingCommitId,
-            },
-            success: true,
-          })
-        : success(),
-    { commitResult: () => new Response(null, { status: 502 }) }
+    (sql) => (sql === commit ? pendingCommit() : success()),
+    {
+      commitResult: () =>
+        Response.json({
+          code: "001003",
+          data: { queryId: pendingCommitId, sqlState: "42000" },
+          success: false,
+        }),
+    }
   );
 
   await Effect.runPromise(
     server.provide(
-      Effect.gen(function* failedCommitPoll() {
+      Effect.gen(function* rejectedAfterPolling() {
         const sql = yield* SqlClient;
         const failure = yield* Effect.flip(sql.withTransaction(Effect.void));
         const diagnostics = getSnowflakeDiagnostics(failure);
-        assert.equal(diagnostics?.outcome, "commit-unknown");
-        assert.equal(diagnostics.queryOutcomeUnknown, true);
-        assert.equal(diagnostics.acknowledgementUnknown, undefined);
+        assert.equal(diagnostics?.outcome, "rejected");
         assert.equal(diagnostics.queryId, pendingCommitId);
+        assert.equal(diagnostics.code, "001003");
       })
     )
   );
-
-  assert.deepEqual(server.statements, [begin, commit]);
-  assert.deepEqual(server.aborts, [pendingCommitId]);
-  assert.equal(server.logouts.length, 1);
+  assert.deepEqual(server.statements, [begin, commit, rollback]);
+  assert.deepEqual(server.aborts, []);
 });
 
 test("a recognizable rollback failure retires the session while the original body error remains visible", async () => {

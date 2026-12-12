@@ -1463,28 +1463,29 @@ const readBatchColumns = (
   return columns;
 };
 
+export const validIndex = (index: number, length: number) =>
+  Number.isInteger(index) && index >= 0 && index < length;
+
 const arrowBatch = (
   columns: readonly ArrowColumnReader[],
   numRows: number
 ): PhysicalArrowBatch => {
   const batch: PhysicalArrowBatch = {
     get(row, column) {
-      const read = columns[column];
+      const read = validIndex(column, columns.length)
+        ? columns[column]
+        : undefined;
 
-      if (
-        !Number.isInteger(row) ||
-        row < 0 ||
-        row >= numRows ||
-        !Number.isInteger(column) ||
-        read === undefined
-      ) {
+      if (!validIndex(row, numRows) || read === undefined) {
         throw new RangeError("Arrow cell index out of range");
       }
 
       return read(row);
     },
     getColumn(column) {
-      const read = Number.isInteger(column) ? columns[column] : undefined;
+      const read = validIndex(column, columns.length)
+        ? columns[column]
+        : undefined;
 
       if (read === undefined) {
         throw new RangeError("Arrow column index out of range");

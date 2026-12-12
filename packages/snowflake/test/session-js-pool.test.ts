@@ -606,3 +606,115 @@ test(
     assert.deepEqual(calls, ["login:1", "1:parked", "logout:1"]);
   }
 );
+
+test("pool validates JavaScript inputs before login and redacts throwing accessors", async () => {
+  const invalid = { kind: "configuration", operation: "configure" };
+
+  await Promise.all(
+    [null, 123, {}].map((token) =>
+      // @ts-expect-error Exercise untyped callers at the public entry point.
+      assert.rejects(openPool({ ...config, token }), invalid)
+    )
+  );
+
+  // @ts-expect-error A per-client Fetch implementation must be callable.
+  await assert.rejects(openSession({ ...config, fetch: "no" }), invalid);
+  const secret = "secret-from-option-getter";
+
+  const options = {
+    ...config,
+    get token(): string {
+      throw new Error(secret);
+    },
+  };
+
+  await assert.rejects(openPool(options), (error) => {
+    assert.ok(error instanceof Error);
+    assert.doesNotMatch(error.message, /secret-from-option-getter/u);
+
+    return getSnowflakeDiagnostics(error)?.kind === "configuration";
+  });
+  await assert.rejects(
+    openPool(config, {
+      get maxConnections(): number {
+        throw new Error(secret);
+      },
+    }),
+    invalid
+  );
+});
+
+test(
+  "a lazy pool snapshots settings, rotates credentials and leaves no speculative login after retirement",
+  limit,
+  async () => {
+    const logins: string[] = [];
+    const parameters = { QUERY_TAG: "original" };
+    let tokens = 0;
+    let closed = 0;
+
+    const pool = await openPool(
+      {
+        ...config,
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+
+          if (url.pathname === "/session/v1/login-request") {
+            const { data } = await new Request(url, init).json();
+            logins.push(data.TOKEN);
+            assert.equal(data.SESSION_PARAMETERS.QUERY_TAG, "original");
+
+            return Response.json({
+              data: { token: `physical-${data.TOKEN}` },
+              success: true,
+            });
+          }
+
+          if (url.pathname === "/session") {
+            closed += 1;
+
+            return Response.json({ success: true });
+          }
+
+          assert.equal(url.pathname, "/queries/v1/query-request");
+
+          return Response.json({
+            data: {
+              queryId: "changed",
+              queryResultFormat: "json",
+              rowset: [["ok"]],
+              rowtype: [{ name: "STATUS", type: "text" }],
+              statementTypeId: 0x60_00,
+              total: 1,
+            },
+            success: true,
+          });
+        },
+        parameters,
+        token: () => {
+          tokens += 1;
+
+          return Promise.resolve(String(tokens));
+        },
+      },
+      { maxConnections: 1, minConnections: 0 }
+    );
+
+    try {
+      parameters.QUERY_TAG = "changed";
+      assert.equal(tokens, 0);
+      await pool.query("USE ROLE OTHER");
+      assert.deepEqual(logins, ["1"]);
+      assert.equal(closed, 1);
+      const stats = await pool.stats();
+      assert.equal(stats.open, 0);
+      assert.equal(stats.retired, 1);
+      await pool.ready();
+      assert.deepEqual(logins, ["1", "2"]);
+    } finally {
+      await pool.close();
+    }
+
+    assert.equal(closed, 2);
+  }
+);

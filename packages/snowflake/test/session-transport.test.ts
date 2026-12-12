@@ -17,6 +17,7 @@ import type {
   SessionResult,
   SessionTransportOptions,
 } from "../src/internal/session-transport.ts";
+import { driverVersion } from "../src/internal/version.ts";
 import { CurrentQueryTag } from "../src/session.ts";
 
 const options = {
@@ -554,7 +555,7 @@ test("logs in with scoped OAuth, binds query values and logs out with only the s
       if (url.pathname === loginPath) {
         assert.equal(request.headers.authorization, undefined);
         assert.equal(request.headers.client_app_id, "effect-snowflake");
-        assert.equal(request.headers.client_app_version, "0.1.0");
+        assert.equal(request.headers.client_app_version, driverVersion);
         assert.equal(url.searchParams.get("databaseName"), "TEST_DATABASE");
         assert.equal(url.searchParams.get("schemaName"), "TEST_SCHEMA");
         assert.equal(url.searchParams.get("roleName"), "TEST_ROLE");
@@ -564,7 +565,7 @@ test("logs in with scoped OAuth, binds query values and logs out with only the s
             ACCOUNT_NAME: "example",
             AUTHENTICATOR: "OAUTH",
             CLIENT_APP_ID: "effect-snowflake",
-            CLIENT_APP_VERSION: "0.1.0",
+            CLIENT_APP_VERSION: driverVersion,
             LOGIN_NAME: "private-user",
             SESSION_PARAMETERS: {
               CLIENT_TELEMETRY_ENABLED: false,

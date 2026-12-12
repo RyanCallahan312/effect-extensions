@@ -99,13 +99,21 @@ export async function submitReport(config, tenantId, saveQueryId, signal) {
       [tenantId],
       { signal }
     );
-    await saveQueryId(queryId);
+    try {
+      await saveQueryId(queryId);
+    } catch {
+      // Preserve the receipt without exposing the storage error or tenant data.
+      throw Object.assign(new Error("Could not save the submitted query ID"), {
+        queryId,
+      });
+    }
     return queryId;
   } finally {
     await session.close();
   }
 }
 
+// If saving fails, retry storage with error.queryId. Do not resubmit the report.
 export async function checkReport(
   config,
   queryId,

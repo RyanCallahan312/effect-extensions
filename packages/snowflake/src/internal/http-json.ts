@@ -75,6 +75,10 @@ export const readBoundedJson = Effect.fnUntraced(function* readBoundedJson(
   return yield* Effect.try({
     catch: () => new JsonBodyError({ reason: "invalid" }),
     try: (): Schema.Json =>
-      JSON.parse(new TextDecoder().decode(buffer.subarray(0, bytes))),
+      JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          buffer.subarray(0, bytes)
+        )
+      ),
   });
 });

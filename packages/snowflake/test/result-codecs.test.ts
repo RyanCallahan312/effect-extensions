@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { TestContext } from "node:test";
 
 import { getSnowflakeDiagnostics } from "../src/diagnostics.ts";
 import { createClient } from "../src/js.ts";
@@ -28,9 +27,10 @@ const arrowColumns = [
   { name: "TXT", type: "text" },
 ];
 
-const fixture = (context: TestContext, useArrow: boolean) =>
-  context.mock.method(globalThis, "fetch", (input: string) => {
-    const { pathname } = new URL(input);
+const fixture =
+  (useArrow: boolean): typeof globalThis.fetch =>
+  (input) => {
+    const { pathname } = new URL(input instanceof Request ? input.url : input);
 
     switch (pathname) {
       case "/api/v2/statements": {
@@ -75,7 +75,7 @@ const fixture = (context: TestContext, useArrow: boolean) =>
         return Promise.resolve(Response.json({ data, success: true }));
       }
     }
-  });
+  };
 
 const codecs: SnowflakeResultCodecs = (column) => {
   if (column.name === "AMOUNT") {
@@ -108,8 +108,7 @@ const collect = async <A>(source: AsyncIterable<A>) => {
 };
 
 test("SQL API named and positional streams share column codecs and keep raw cells", async (context) => {
-  fixture(context, false);
-  const client = createClient(options);
+  const client = createClient({ ...options, fetch: fixture(false) });
   context.after(client.close);
 
   assert.deepEqual(await collect(client.stream("SELECT AMOUNT")), [
@@ -128,8 +127,12 @@ test("SQL API named and positional streams share column codecs and keep raw cell
 
 for (const format of ["json", "arrow"] as const) {
   test(`connector ${format} row codecs match named and positional streams and keep exact batch values`, async (context) => {
-    fixture(context, format === "arrow");
-    const session = await openSession({ ...options, username: "fixture" });
+    const session = await openSession({
+      ...options,
+      fetch: fixture(format === "arrow"),
+      username: "fixture",
+    });
+
     context.after(session.close);
 
     const named = await collect(session.stream("SELECT fixture"));
@@ -153,10 +156,9 @@ for (const format of ["json", "arrow"] as const) {
 }
 
 test("codec failures carry indexes and omit application error text", async (context) => {
-  fixture(context, true);
-
   const session = await openSession({
     ...options,
+    fetch: fixture(true),
     resultCodecs: ({ name }) =>
       name === "AMOUNT"
         ? () => {
@@ -268,20 +270,30 @@ test("Arrow codec errors identify their external chunk and record batch", async 
   });
 });
 
-type InvalidCodecValue = Date | Promise<never> | { readonly then: () => void };
+type InvalidCodecValue =
+  | Date
+  | Set<string>
+  | RegExp
+  | Error
+  | Int16Array
+  | Promise<never>
+  | { readonly then: () => void };
 
 const untypedCodec = (produce: () => InvalidCodecValue): SnowflakeColumnCodec =>
   // @ts-expect-error Exercise a JavaScript caller outside the typed codec contract.
   produce;
 
 for (const format of ["sql-api", "arrow"] as const) {
-  test(`${format} rejects Date and async codec outputs with decode diagnostics`, async (context) => {
-    fixture(context, format === "arrow");
-
+  test(`${format} rejects unsupported and async codec outputs with decode diagnostics`, async (context) => {
     let thenCalls = 0;
 
     const invalidValues = [
       () => new Date(0),
+      () => Object.assign(new Date(0), { [Symbol.toStringTag]: "Object" }),
+      () => new Set<string>(),
+      () => /value/u,
+      () => new Error("private"),
+      () => new Int16Array(1),
       () => Promise.reject(new Error("private rejection")),
       () => ({
         // oxlint-disable-next-line unicorn/no-thenable -- Deliberately invalid codec output.
@@ -295,6 +307,7 @@ for (const format of ["sql-api", "arrow"] as const) {
 
     const config = {
       ...options,
+      fetch: fixture(format === "arrow"),
       resultCodecs: ({ name }: { readonly name: string }) =>
         name === "AMOUNT" ? untypedCodec(() => produce()) : undefined,
     };

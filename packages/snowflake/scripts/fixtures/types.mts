@@ -85,6 +85,12 @@ export const js = createClient({
   transformResultNames: (name) => name.toLowerCase(),
 });
 
+// @ts-expect-error Positional output has no name transformation.
+js.queryValues("SELECT 1", [], { withoutTransforms: true });
+
+// @ts-expect-error Cancellation has no name transformation.
+js.cancelStatement("q", { withoutTransforms: true });
+
 export const raw: AsyncIterable<JavaScriptRawBatch> = js.streamRawBatches(
   "SELECT VALUE",
   [],
@@ -275,6 +281,9 @@ export const committedWrites = (
   client: Awaited<ReturnType<typeof openSession>>
 ): Promise<bigint | undefined> =>
   client.transaction(async (tx, signal) => {
+    // @ts-expect-error A managed transaction cannot detach work.
+    tx.submitAsync("SELECT 1");
+
     const result = await tx.execute(
       "INSERT INTO ORDERS (ID) VALUES (?)",
       [1n],

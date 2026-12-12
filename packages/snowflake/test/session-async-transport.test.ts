@@ -495,7 +495,9 @@ test("a confirmed SQL compilation rejection leaves the physical session usable",
       assert.equal(failure.kind, "statement");
       assert.equal(failure.queryId, ids[0]);
       assert.equal(failure.sqlState, "42000");
-      assert.equal(yield* transport.reusable, true);
+      // The original owner can keep working, but absent statement metadata
+      // cannot prove that another borrower should inherit the session.
+      assert.equal(yield* transport.reusable, false);
       const reserved = yield* transport.reservation;
       assert.ok(reserved.beginTransaction);
       yield* reserved.beginTransaction;

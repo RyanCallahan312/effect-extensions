@@ -11,6 +11,69 @@ import {
   SnowflakeValueError,
 } from "../src/values.ts";
 
+test("validates exact numeric precision and scale before conversion", () => {
+  const columns = [
+    { name: "N", precision: 2, scale: 0, type: "NUMBER" },
+    { name: "D", precision: 3, scale: 2, type: "DECIMAL" },
+    { name: "F", precision: 2, scale: 2, type: "NUMERIC" },
+  ];
+
+  assert.deepEqual(
+    Effect.runSync(
+      decodeSnowflakeRows(columns, [["-0099", "09.0", "0.01"]], "array")
+    ),
+    [[-99n, "09.0", "0.01"]]
+  );
+
+  for (const [index, row] of [
+    [0, ["123", null, null]],
+    [1, [null, "0.1111", null]],
+    [1, [null, "10", null]],
+    [2, [null, null, "1.00"]],
+  ] as const) {
+    const error = Effect.runSync(
+      Effect.flip(decodeSnowflakeRows(columns, [row]))
+    );
+
+    assert.equal(error.columnIndex, index);
+    assert.equal(error.decodeSource, "wire");
+  }
+});
+
+test("requires dense bindings and sanitizes throwing properties", () => {
+  const sparse = [1, 2];
+  Reflect.deleteProperty(sparse, 1);
+  const getter = [1, 2];
+  Object.defineProperty(getter, 1, {
+    get() {
+      throw new Error("private");
+    },
+  });
+
+  for (const value of [sparse, getter]) {
+    const error = Effect.runSync(Effect.flip(encodeSnowflakeBindings(value)));
+    assert.equal(error.parameterIndex, 1);
+    assert.doesNotMatch(JSON.stringify(error), /private/u);
+  }
+});
+
+const reject = () => Promise.reject(new Error("private"));
+
+test("observes rejected name and codec-selector promises", () => {
+  const columns = [{ name: "N", type: "text" }];
+
+  for (const invalid of [
+    // @ts-expect-error Untyped name transform.
+    prepareSnowflakeRowDecoder(columns, "object", reject),
+    // @ts-expect-error Untyped selector.
+    prepareSnowflakeRowDecoder(columns, "object", undefined, reject),
+  ]) {
+    const error = Effect.runSync(Effect.flip(invalid));
+    assert.equal(error.columnIndex, 0);
+    assert.doesNotMatch(JSON.stringify(error), /private/u);
+  }
+});
+
 test("decodes SQL API rows without losing integer, decimal, or timestamp precision", () => {
   const columns = [
     { name: "INT", precision: 38, scale: 0, type: "fixed" },

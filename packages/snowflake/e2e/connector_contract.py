@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+import yaml
 from openapi_core import OpenAPI
 from openapi_core.contrib.requests import RequestsOpenAPIRequest
 from openapi_core.templating.paths.finders import APICallPathFinder
@@ -19,7 +20,17 @@ from connector_chunks import Handler, serve
 
 
 SPEC = Path(__file__).resolve().parents[1] / "protocol" / "connector.openapi.yaml"
-API = OpenAPI.from_file_path(SPEC)
+
+
+class StrictLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError(f"duplicate YAML key near line {node.start_mark.line + 1}")
+        return mapping
+
+
+API = OpenAPI.from_dict(yaml.load(SPEC.read_text(encoding="utf-8"), Loader=StrictLoader))
 DOCUMENT = API.spec.contents()
 
 
@@ -32,7 +43,7 @@ class Received:
 
 
 @contextmanager
-def checked_server(upstream, *, passthrough=(), interrupted_polls=(), expected_failures=(),
+def checked_server(upstream, *, passthrough=(), cancelled_requests=(), expected_failures=(),
                    observe_request=None, observe_response=None):
     """Forward to one fixed loopback server. Fail even when a client ignores a bad logout."""
     assert urlsplit(upstream).hostname == "127.0.0.1"
@@ -93,18 +104,14 @@ def checked_server(upstream, *, passthrough=(), interrupted_polls=(), expected_f
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
-            except RemoteDisconnected:
-                # The cancellation fixtures deliberately close their in-flight poll.
-                if phase != "upstream" or self.command != "GET" or path not in interrupted_polls:
-                    failures.append((phase, operation, "RemoteDisconnected"))
-                self.close_connection = True
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-            except ConnectionAbortedError:
-                # Windows reports this when the interrupted client has closed the
-                # downstream socket before the validated response was forwarded.
-                if phase != "forward":
-                    failures.append((phase, operation, "ConnectionAbortedError"))
+            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+                # A cancelled caller can close its own socket before the
+                # validated cancellation response is forwarded. Never excuse
+                # an upstream failure or an unrelated downstream disconnect.
+                interrupted = (phase == "forward" and operation in ("submitQuery", "pollResult")
+                               and (self.command, self.path) in cancelled_requests)
+                if not interrupted:
+                    failures.append((phase, operation, type(exc).__name__))
                 self.close_connection = True
             except Exception as exc:
                 # Library error messages may include SQL, tokens, URLs, or complete response bodies.
@@ -134,7 +141,9 @@ def check_rejections():
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
             forwarded.append(True)
-            if self.path.startswith("/queries/"):
+            if urlsplit(self.path).path == "/session":
+                self.close_connection = True
+            elif self.path.startswith("/queries/"):
                 self.send_json({"queryId": "fixture", "queryResultFormat": "arrow",
                                 "chunks": [{"rowCount": -1, "url": "https://fixture.invalid/chunk"}]})
             else:
@@ -142,7 +151,8 @@ def check_rejections():
 
     failures = [("request", "login"), ("response", "login"), ("request", "submitQuery"), ("request", "submitQuery"),
                 ("response", "submitQuery"), ("request", "cancelByRequestId"),
-                ("request", "getQueryStatus"), ("request", "getQueryStatus"), ("response", "getQueryStatus")]
+                ("request", "getQueryStatus"), ("request", "getQueryStatus"), ("response", "getQueryStatus"),
+                ("upstream", "logout")]
     with serve(Malformed) as backend, checked_server(backend, expected_failures=failures) as (origin, _):
         with requests.Session() as session:
             session.trust_env = False
@@ -165,5 +175,11 @@ def check_rejections():
             assert session.get(monitor + "invalid", timeout=5).status_code == 422
             assert session.get(monitor + query_id, data=b"unexpected", timeout=5).status_code == 422
             assert session.get(monitor + query_id, timeout=5).status_code == 422
-    assert forwarded == [True, True, True]
+            try:
+                session.post(origin + "/session?delete=true&requestId=" + query_id, timeout=5)
+            except requests.ConnectionError:
+                pass
+            else:
+                raise AssertionError("A lost logout response was forwarded as a success")
+    assert forwarded == [True, True, True, True]
 

@@ -24,7 +24,11 @@ import {
   layerWithHttpClient,
   poolLayerWithHttpClient,
 } from "../src/session-sql.ts";
-import { ConnectorSession, withSession } from "../src/session.ts";
+import {
+  ConnectorSession,
+  withSession,
+  withTransaction,
+} from "../src/session.ts";
 
 const config = {
   account: "fixture",
@@ -983,6 +987,112 @@ test("keeps temporary state throughout a checkout and replaces its session on re
   ]);
 });
 
+for (const adapter of ["connector", "SQL"]) {
+  test(
+    `interrupting a joined ${adapter} statement retires the uncertain checkout without waiting for its child`,
+    { timeout: 5000 },
+    async () => {
+      const entered = Deferred.makeUnsafe<AbortSignal>();
+
+      const { http, traces } = fixture((sql, request, id, signal) =>
+        sql === "SELECT parked"
+          ? Deferred.succeed(entered, signal).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed(result(request, id, sql))
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* interruptJoinedChild() {
+          const session = yield* ConnectorSession;
+          const sql = yield* SqlClient;
+
+          const body = Effect.gen(function* joinParked() {
+            const child = yield* Effect.forkChild(
+              session.execute("SELECT parked")
+            );
+
+            yield* Fiber.join(child);
+          });
+
+          const tx = yield* Effect.forkChild(
+            adapter === "connector"
+              ? withTransaction(body)
+              : sql.withTransaction(body)
+          );
+
+          const signal = yield* Deferred.await(entered);
+          const stop = yield* Effect.forkChild(Fiber.interrupt(tx));
+          yield* TestClock.adjust("1 millis");
+          assert.equal(signal.aborted, true);
+          yield* Fiber.join(stop);
+          assert.ok(Exit.hasInterrupts(yield* Fiber.await(tx)));
+          assert.equal((yield* stats(session)).borrowed, 0);
+          assert.deepEqual(yield* session.queryValues("SELECT 2"), [[2n]]);
+        }).pipe(
+          Effect.provide(
+            poolLayerWithHttpClient(config, { maxConnections: 1 })
+          ),
+          Effect.provideService(HttpClient.HttpClient, http),
+          Effect.provide(TestClock.layer())
+        )
+      );
+      assert.deepEqual(traces, [
+        "login:1",
+        "1:BEGIN TRANSACTION",
+        "1:SELECT parked",
+        "abort:1",
+        "logout:1",
+        "login:2",
+        "2:SELECT 2",
+        "logout:2",
+      ]);
+    }
+  );
+}
+
+test("a queued checkout cannot inherit a retired session while the last lease is released", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* queuedAfterRetirement() {
+      const entered = yield* Deferred.make<boolean>();
+      const release = yield* Deferred.make<boolean>();
+
+      const { http, traces } = fixture((sql, request, id) =>
+        sql === "change"
+          ? Deferred.succeed(entered, true).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(result(request, id, sql, { finalRoleName: "OTHER" }))
+            )
+          : Effect.succeed(result(request, id))
+      );
+
+      const pool = yield* make(config, {
+        maxConnections: 1,
+        minConnections: 0,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+
+      const first = yield* Effect.forkChild(pool.queryValues("change"));
+      yield* Deferred.await(entered);
+
+      const queued = yield* Effect.forkChild(pool.queryValues("next"), {
+        startImmediately: true,
+      });
+
+      yield* TestClock.adjust(0);
+      assert.equal((yield* stats(pool)).waiting, 1);
+      yield* Deferred.succeed(release, true);
+      assert.deepEqual(yield* Fiber.join(first), [[1n]]);
+      assert.deepEqual(yield* Fiber.join(queued), [[2n]]);
+      assert.equal((yield* stats(pool)).retired, 1);
+      assert.deepEqual(traces, [
+        "login:1",
+        "1:change",
+        "logout:1",
+        "login:2",
+        "2:next",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer()))
+  );
+});
+
 test("a SQL rejection retires a pooled session when its reported role changed", async () => {
   const { http, traces } = fixture((sql, request, id) =>
     Effect.succeed(
@@ -1013,48 +1123,63 @@ test("a SQL rejection retires a pooled session when its reported role changed", 
   assert.equal(traces.filter((trace) => trace.startsWith("logout:")).length, 2);
 });
 
-test("retires an unclassified failed CALL before the next borrower can observe session changes", async () => {
-  const call = "CALL FAIL_AFTER_STATE_CHANGE()";
-  let changedSession: number | undefined;
+for (const operation of ["query", "submitAsync"] as const) {
+  test(`${operation} retires a failed CALL before the next borrower can observe session changes`, async () => {
+    const call = "CALL FAIL_AFTER_STATE_CHANGE()";
+    let changedSession: number | undefined;
 
-  const { http, traces } = fixture((sql, request, id) => {
-    if (sql === call) {
-      changedSession = id;
+    const { http, traces } = fixture((sql, request, id) => {
+      if (sql === call) {
+        changedSession = id;
+
+        return Effect.succeed(
+          response(request, {
+            code: "002003",
+            data: {
+              queryId: "00000000-0000-0000-0000-000000000001",
+              sqlState: "42S02",
+              ...(operation === "submitAsync" && {
+                finalRoleName: "CHANGED",
+                statementTypeId: 4096,
+              }),
+            },
+            success: false,
+          })
+        );
+      }
 
       return Effect.succeed(
-        response(request, {
-          code: "002003",
-          data: { queryId: "failed-call", sqlState: "42S02" },
-          success: false,
+        result(request, id, sql, {
+          rowset: [[id === changedSession ? "99" : "0"]],
         })
       );
-    }
+    });
 
-    return Effect.succeed(
-      result(request, id, sql, {
-        rowset: [[id === changedSession ? "99" : "0"]],
-      })
+    await Effect.runPromise(
+      Effect.gen(function* isolateFailedCall() {
+        const pool = yield* make(config, { maxConnections: 1 });
+        assert.ok(pool.submitAsync);
+
+        const rejected =
+          operation === "submitAsync"
+            ? yield* Effect.flip(pool.submitAsync(call))
+            : yield* Effect.flip(pool.query(call));
+
+        assert.equal(rejected.sqlState, "42S02");
+        assert.deepEqual(yield* pool.queryValues("SELECT STATE"), [[0n]]);
+        assert.equal((yield* stats(pool)).retired, 1);
+      }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
     );
+    assert.deepEqual(traces, [
+      "login:1",
+      `1:${call}`,
+      "logout:1",
+      "login:2",
+      "2:SELECT STATE",
+      "logout:2",
+    ]);
   });
-
-  await Effect.runPromise(
-    Effect.gen(function* isolateFailedCall() {
-      const pool = yield* make(config, { maxConnections: 1 });
-      const rejected = yield* Effect.flip(pool.query(call));
-      assert.equal(rejected.sqlState, "42S02");
-      assert.deepEqual(yield* pool.queryValues("SELECT STATE"), [[0n]]);
-      assert.equal((yield* stats(pool)).retired, 1);
-    }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
-  );
-  assert.deepEqual(traces, [
-    "login:1",
-    `1:${call}`,
-    "logout:1",
-    "login:2",
-    "2:SELECT STATE",
-    "logout:2",
-  ]);
-});
+}
 
 const isolationCases = [
   { metadata: { finalRoleName: "OTHER" }, sql: "USE ROLE OTHER" },

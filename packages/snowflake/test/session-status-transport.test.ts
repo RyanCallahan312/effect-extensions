@@ -40,6 +40,52 @@ const basic = (request: HttpClientRequest.HttpClientRequest, url: URL) => {
   }
 };
 
+for (const kind of ["malformed", "unreadable", "codeless rejection"] as const) {
+  test(`a ${kind} cancellation response preserves acknowledgement uncertainty`, async () => {
+    const http = HttpClient.make((request, url) =>
+      Effect.sync(() => {
+        const initial = basic(request, url);
+
+        if (initial !== undefined) {
+          return initial;
+        }
+
+        assert.equal(url.pathname, `/queries/${queryId}/abort-request`);
+
+        if (kind === "codeless rejection") {
+          return json(request, { success: false });
+        }
+
+        return HttpClientResponse.fromWeb(
+          request,
+          kind === "malformed"
+            ? Response.json({})
+            : new Response(
+                new ReadableStream({
+                  start(controller) {
+                    controller.error(new Error("private failure"));
+                  },
+                })
+              )
+        );
+      })
+    );
+
+    const error = await Effect.runPromise(
+      Effect.gen(function* cancel() {
+        const transport = yield* makeSessionTransport(options);
+
+        return yield* Effect.flip(transport.cancelQuery(queryId));
+      }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
+    );
+
+    assert.equal(error.operation, "cancel");
+    assert.equal(error.queryId, queryId);
+    assert.equal(error.acknowledgementUnknown, true);
+    assert.doesNotMatch(JSON.stringify(error), /private/u);
+  });
+}
+
 test("validates the monitoring UUID, result identity and snapshot shape", async () => {
   const fixtures: Schema.Json[] = [
     {},
@@ -304,7 +350,7 @@ test("only an explicit token expiry renews and once even when the replay is reje
       assert.equal(expiredAgain.kind, "statement");
       assert.equal(expiredAgain.code, "390112");
       assert.equal(expiredAgain.operation, "status");
-      assert.ok(yield* transport.reusable);
+      assert.equal(yield* transport.reusable, false);
     }).pipe(Effect.scoped, Effect.provideService(HttpClient.HttpClient, http))
   );
   assert.equal(snapshots, 3);

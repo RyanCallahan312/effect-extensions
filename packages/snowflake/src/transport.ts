@@ -20,6 +20,7 @@ import { readBoundedJson } from "./internal/http-json.ts";
 import { resultColumn, ResultColumn } from "./internal/result-column.ts";
 import { readRetryAfter } from "./internal/retry-after.ts";
 import { traceQueryId, traceSubmission } from "./internal/tracing.ts";
+import { driverVersion } from "./internal/version.ts";
 import { CurrentQueryTag } from "./query-tag.ts";
 import type {
   SnowflakeCell,
@@ -136,8 +137,10 @@ export class SnowflakeTransportError extends Data.TaggedError(
   readonly queryId?: string | undefined;
   readonly requestId?: string | undefined;
   readonly retryAfter?: Duration.Duration | undefined;
+  readonly partitionIndex?: number | undefined;
   readonly timedOut?: true;
   readonly acknowledgementUnknown?: true | undefined;
+  readonly queryOutcomeUnknown?: true | undefined;
 }> {}
 
 const StatementsPath = "/api/v2/statements";
@@ -327,6 +330,16 @@ const readDiagnostics = (response: HttpClientResponse.HttpClientResponse) =>
     Effect.map(Option.getOrUndefined)
   );
 
+const transportError = (operation: Operation, queryId?: string) =>
+  new SnowflakeTransportError({
+    acknowledgementUnknown:
+      operation === "submit" || operation === "cancel" ? true : undefined,
+    kind: "transport",
+    message: `Snowflake ${operation} request failed`,
+    operation,
+    queryId,
+  });
+
 const readStatementBody = (
   response: HttpClientResponse.HttpClientResponse,
   operation: Operation,
@@ -336,15 +349,19 @@ const readStatementBody = (
     response,
     response.status === 202 ? controlBodyBytes : resultBodyBytes
   ).pipe(
-    Effect.mapError(({ reason }) =>
-      protocolError(
+    Effect.mapError(({ reason }) => {
+      if (reason === "unreadable") {
+        return transportError(operation, queryId);
+      }
+
+      return protocolError(
         operation,
         reason === "oversized"
           ? "Snowflake response exceeded its byte limit"
           : "Snowflake returned invalid JSON",
         queryId
-      )
-    )
+      );
+    })
   );
 
 const readTimedStatementBody = (
@@ -368,15 +385,6 @@ const readTimedStatementBody = (
         ),
     })
   );
-
-const isCorrelatedTerminalFailure = (
-  status: number,
-  body: Schema.Json | undefined,
-  queryId: string | undefined
-) =>
-  (status === 408 || status === 422) &&
-  isStatus(body) &&
-  body.statementHandle === queryId;
 
 const cachedResultSet = ({
   firstRows,
@@ -454,11 +462,23 @@ const responseError = (
     Schema.decodeUnknownOption(Diagnostic)(payload.body)
   );
 
+  const terminal = status === 408 || status === 422;
+  const reportedHandle = diagnostic?.statementHandle;
+
+  if (
+    queryId !== undefined &&
+    (reportedHandle !== undefined || (terminal && operation === "poll")) &&
+    reportedHandle !== queryId
+  ) {
+    return protocolError(
+      operation,
+      "Snowflake returned an error for a missing or different statement handle",
+      queryId
+    );
+  }
+
   const handle =
-    queryId ??
-    (isHandle(diagnostic?.statementHandle)
-      ? diagnostic.statementHandle
-      : undefined);
+    queryId ?? (isHandle(reportedHandle) ? reportedHandle : undefined);
 
   return new SnowflakeTransportError({
     acknowledgementUnknown:
@@ -466,7 +486,10 @@ const responseError = (
         ? true
         : undefined,
     code: Schema.is(VendorCode)(diagnostic?.code) ? diagnostic.code : undefined,
-    kind: status === 408 || status === 422 ? "statement" : "http",
+    kind:
+      terminal && (operation === "submit" || operation === "poll")
+        ? "statement"
+        : "http",
     message: `Snowflake ${operation} returned HTTP ${status}`,
     operation,
     queryId: handle,
@@ -478,26 +501,26 @@ const responseError = (
   });
 };
 
-const transportError = (operation: Operation, queryId?: string) =>
-  new SnowflakeTransportError({
-    acknowledgementUnknown:
-      operation === "submit" || operation === "cancel" ? true : undefined,
-    kind: "transport",
-    message: `Snowflake ${operation} request failed`,
-    operation,
-    queryId,
-  });
+const matchesReceipt = (
+  body: Schema.Json | undefined,
+  queryId: string | undefined
+) => isStatus(body) && body.statementHandle === queryId;
 
 const annotateSubmitError =
-  (requestId: string) => (error: SnowflakeTransportError) =>
+  (requestId: string, unresolvedPoll = false) =>
+  (error: SnowflakeTransportError) =>
     new SnowflakeTransportError({
       ...error,
       message: error.message,
+      queryOutcomeUnknown:
+        unresolvedPoll && error.kind !== "statement"
+          ? true
+          : error.queryOutcomeUnknown,
       requestId,
     });
 
 const missingAcknowledgement = (error: SnowflakeTransportError) =>
-  error.kind === "protocol"
+  error.kind === "protocol" && error.queryId === undefined
     ? new SnowflakeTransportError({
         ...error,
         acknowledgementUnknown: true,
@@ -641,7 +664,12 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
     Duration.fromInput(options.pollInterval ?? Duration.zero)
   );
 
-  if (pollInterval === undefined || !Duration.isFinite(pollInterval)) {
+  if (
+    pollInterval === undefined ||
+    !Duration.isFinite(pollInterval) ||
+    Duration.isNegative(pollInterval) ||
+    Number.isNaN(options.pollInterval)
+  ) {
     return yield* new SnowflakeTransportError({
       kind: "configuration",
       message: "Invalid Snowflake poll interval",
@@ -693,7 +721,7 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
   const auth = HttpClientRequest.setHeaders({
     accept: "application/json",
     "content-type": "application/json",
-    "user-agent": "effect-snowflake/1.0",
+    "user-agent": `effect-snowflake/${driverVersion}`,
     "x-snowflake-authorization-token-type":
       options.tokenType ?? "PROGRAMMATIC_ACCESS_TOKEN",
   });
@@ -807,17 +835,19 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
               return { body, retryAfter, status };
             }
 
-            if (isCorrelatedTerminalFailure(status, body, queryId)) {
-              yield* hooks?.onTerminalFailure ?? Effect.void;
-            }
-
-            return yield* responseError(
+            const failure = responseError(
               operation,
               status,
               { body },
               queryId,
               retryAfter
             );
+
+            if (failure.kind === "statement") {
+              yield* hooks?.onTerminalFailure ?? Effect.void;
+            }
+
+            return yield* failure;
           }
 
           if (status === 202 && submission !== undefined) {
@@ -848,6 +878,20 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
               readTimedStatementBody(response, operation, queryId)
             )
           );
+
+          // An empty poll body may refer to the established request URL. A
+          // supplied status must identify that same statement before repeating.
+          if (
+            status === 202 &&
+            body !== undefined &&
+            !matchesReceipt(body, queryId)
+          ) {
+            return yield* protocolError(
+              operation,
+              "Snowflake returned an invalid or mismatched pending statement handle",
+              queryId
+            );
+          }
 
           return { body, retryAfter, status };
         })
@@ -1001,8 +1045,10 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
     // A replay may return the earlier QueryFailureStatus with HTTP 200.
     const { body, status } = response;
 
-    if (isStatus(body)) {
-      yield* traceQueryId(body.statementHandle);
+    const receipt = isStatus(body) ? body.statementHandle : undefined;
+
+    if (receipt !== undefined) {
+      yield* traceQueryId(receipt);
     }
 
     if (
@@ -1027,7 +1073,7 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
       });
     }
 
-    return { requestId, response };
+    return { receipt, requestId, response };
   }, Effect.withSpan("Snowflake.SqlApi.submission"));
 
   const pendingHandle = Effect.fnUntraced(function* pendingHandle(
@@ -1062,7 +1108,7 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
   ) {
     const active = yield* trackSubmission(false);
 
-    const { requestId, response } = yield* submitRequest(
+    const { receipt, requestId, response } = yield* submitRequest(
       statement,
       submission,
       options.async ?? false,
@@ -1073,7 +1119,8 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
     const context = { deadline, requestId };
 
     if (response.status === 200) {
-      return yield* complete(response, "submit", context).pipe(
+      return yield* complete(response, "submit", context, receipt).pipe(
+        Effect.mapError(missingAcknowledgement),
         Effect.mapError(annotateSubmitError(requestId))
       );
     }
@@ -1087,10 +1134,12 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
 
     const payload = yield* beforeDeadline(polling, deadline, () =>
       localTimeout("poll", queryId, requestId)
-    ).pipe(Effect.mapError(annotateSubmitError(requestId)));
+    ).pipe(Effect.mapError(annotateSubmitError(requestId, true)));
 
     const result = yield* complete(payload, "poll", context, queryId).pipe(
-      Effect.mapError(annotateSubmitError(requestId))
+      Effect.mapError(
+        annotateSubmitError(requestId, !matchesReceipt(payload.body, queryId))
+      )
     );
 
     yield* Ref.set(active, null);
@@ -1119,7 +1168,7 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
       const active = yield* trackSubmission(true);
       const deadline = yield* startDeadline;
 
-      const { requestId, response } = yield* submitRequest(
+      const { receipt, requestId, response } = yield* submitRequest(
         statement,
         submission,
         true,
@@ -1134,7 +1183,8 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
       const { statementHandle } = yield* decode(
         Result,
         response,
-        "submit"
+        "submit",
+        receipt
       ).pipe(
         Effect.mapError(missingAcknowledgement),
         Effect.mapError(annotateSubmitError(requestId))
@@ -1151,56 +1201,69 @@ export const makeTransport = Effect.fnUntraced(function* makeTransport(
     partitionInfo: readonly { readonly rowCount: number }[],
     context: ResultRequest
   ) =>
-    Effect.fn("Snowflake.fetchPartition")(function* fetchPartition(
-      index: number
-    ) {
-      const partition = partitionInfo[index];
+    Effect.fn("Snowflake.fetchPartition")(
+      function* fetchPartition(index: number) {
+        const partition = partitionInfo[index];
 
-      if (!Number.isInteger(index) || index < 1 || partition === undefined) {
-        return yield* protocolError(
-          "partition",
-          "Invalid Snowflake partition index",
-          statementHandle
+        if (!Number.isInteger(index) || index < 1 || partition === undefined) {
+          return yield* protocolError(
+            "partition",
+            "Invalid Snowflake partition index",
+            statementHandle
+          );
+        }
+
+        const request = HttpClientRequest.get(statementUrl(statementHandle), {
+          urlParams: { partition: index },
+        });
+
+        const response = yield* beforeDeadline(
+          pollUntilReady(request, "partition", statementHandle),
+          context.deadline,
+          () => localTimeout("partition", statementHandle, context.requestId)
         );
-      }
 
-      const request = HttpClientRequest.get(statementUrl(statementHandle), {
-        urlParams: { partition: index },
-      });
+        const received = Array.isArray(response.body)
+          ? { data: response.body, statementHandle: undefined }
+          : yield* decode(Partition, response, "partition", statementHandle);
 
-      const response = yield* beforeDeadline(
-        pollUntilReady(request, "partition", statementHandle),
-        context.deadline,
-        () => localTimeout("partition", statementHandle, context.requestId)
-      );
+        const { data: rows } = received;
 
-      const received = Array.isArray(response.body)
-        ? { data: response.body, statementHandle: undefined }
-        : yield* decode(Partition, response, "partition", statementHandle);
+        if (
+          received.statementHandle !== undefined &&
+          received.statementHandle !== statementHandle
+        ) {
+          return yield* protocolError(
+            "partition",
+            "Snowflake returned a partition for a different statement handle",
+            statementHandle
+          );
+        }
 
-      const { data: rows } = received;
+        if (!validRows(rows, width) || rows.length !== partition.rowCount) {
+          return yield* protocolError(
+            "partition",
+            "Snowflake returned invalid partition rows",
+            statementHandle
+          );
+        }
 
-      if (
-        received.statementHandle !== undefined &&
-        received.statementHandle !== statementHandle
-      ) {
-        return yield* protocolError(
-          "partition",
-          "Snowflake returned a partition for a different statement handle",
-          statementHandle
-        );
-      }
-
-      if (!validRows(rows, width) || rows.length !== partition.rowCount) {
-        return yield* protocolError(
-          "partition",
-          "Snowflake returned invalid partition rows",
-          statementHandle
-        );
-      }
-
-      return rows;
-    });
+        return rows;
+      },
+      (effect, index) =>
+        effect.pipe(
+          Effect.mapError(
+            // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This adds context to the typed Effect failure.
+            (error) =>
+              new SnowflakeTransportError({
+                ...error,
+                message: error.message,
+                partitionIndex: index,
+                requestId: context.requestId,
+              })
+          )
+        )
+    );
 
   const parseResult = Effect.fnUntraced(function* parseResult(
     payload: ResponsePayload,

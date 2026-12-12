@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { Effect, Stream } from "effect";
+import { Deferred, Effect, Stream } from "effect";
 
 import { maxArrowBytes } from "../src/internal/arrow.ts";
 import {
+  chunkTail,
   prepareChunks,
   readSessionArrowChunkBody,
 } from "../src/internal/session-chunks.ts";
@@ -53,6 +54,99 @@ const readBlocks = (blocks: readonly Uint8Array[], limit: number) =>
       readSessionArrowChunkBody(Stream.fromArray(blocks), queryId, limit)
     )
   );
+
+const decode = (data: Uint8Array) => Effect.succeed(data.byteLength);
+
+test(
+  "unknown-size chunks share the byte cap while the first decode is blocked",
+  timeout,
+  async () => {
+    await Effect.runPromise(
+      Effect.gen(function* verifyAggregateLimit() {
+        const decoding = yield* Deferred.make<true>();
+        const finished = yield* Deferred.make<true>();
+
+        const [chunk, tail] = yield* prepareChunks(
+          queryId,
+          [
+            { rowCount: 1, url: "https://storage.example.test/chunk/1" },
+            { rowCount: 1, url: "https://storage.example.test/chunk/2" },
+          ],
+          "https://fixture.snowflakecomputing.com",
+          () => Promise.resolve(new Response(new Uint8Array(3)))
+        );
+
+        assert.ok(chunk && tail);
+
+        const second = {
+          ...tail,
+          download: Deferred.await(decoding).pipe(
+            Effect.andThen(tail.download),
+            Effect.ensuring(Deferred.succeed(finished, true))
+          ),
+        };
+
+        const read = chunkTail(
+          [chunk, second],
+          (_, _count, index) =>
+            index === 1
+              ? Deferred.succeed(decoding, true).pipe(
+                  Effect.andThen(Deferred.await(finished))
+                )
+              : Effect.succeed(true),
+          2,
+          5
+        );
+
+        const error = yield* Effect.flip(Stream.runDrain(read));
+        assert.equal(error.chunkIndex, 2);
+        assert.match(error.message, /prefetched chunks/u);
+      })
+    );
+  }
+);
+
+test(
+  "prefetched bytes use decompressed size and release capacity in delivery order",
+  timeout,
+  async () => {
+    const payload = new Uint8Array(512);
+    const gzip = Uint8Array.from(gzipSync(payload));
+    assert.ok(gzip.byteLength < 256);
+
+    const chunks = await Effect.runPromise(
+      prepareChunks(
+        queryId,
+        Array.from({ length: 3 }, (_, index) => ({
+          rowCount: 1,
+          uncompressedSize: 512,
+          url: `https://storage.example.test/chunk/${index}`,
+        })),
+        "https://fixture.snowflakecomputing.com",
+        () => Promise.resolve(new Response(gzip))
+      )
+    );
+
+    const read = chunkTail(chunks, decode, 3, 512);
+    assert.deepEqual(
+      await Effect.runPromise(Stream.runCollect(read)),
+      [512, 512, 512]
+    );
+    assert.deepEqual(
+      await Effect.runPromise(Stream.runCollect(read)),
+      [512, 512, 512]
+    );
+
+    const error = await Effect.runPromise(
+      Effect.flip(Stream.runDrain(chunkTail(chunks, decode, 3, 256)))
+    );
+
+    assert.equal(error.chunkIndex, 1);
+    assert.equal(error.operation, "chunk");
+    assert.equal(error.kind, "protocol");
+    assert.match(error.message, /prefetched chunks/u);
+  }
+);
 
 test(
   "a missing Content-Encoding and split gzip signature still decode exactly",

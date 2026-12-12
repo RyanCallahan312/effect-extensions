@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { TestContext } from "node:test";
 
 import { openSession } from "../src/session-js.ts";
 
@@ -9,10 +8,9 @@ const inline = readFileSync(
   new URL("../scripts/fixtures/connector-result.arrow", import.meta.url)
 );
 
-const options = { account: "fixture", token: "fixture", username: "fixture" };
 const timeout = { timeout: 5000 };
 
-const setup = (context: TestContext, count: number) => {
+const setup = (count: number) => {
   const order: number[] = [];
 
   const gates = Array.from({ length: count }, () => ({
@@ -21,15 +19,15 @@ const setup = (context: TestContext, count: number) => {
     started: Promise.withResolvers<true>(),
   }));
 
-  context.mock.method(globalThis, "fetch", (input: URL, init: RequestInit) => {
-    const { pathname } = new URL(input);
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const { pathname } = new URL(input instanceof Request ? input.url : input);
 
     if (pathname.startsWith("/chunk/")) {
       const index = Number(pathname.slice(7));
       const gate = gates[index];
       assert.ok(gate);
       order.push(index);
-      init.signal?.addEventListener(
+      init?.signal?.addEventListener(
         "abort",
         () => {
           gate.aborted.resolve(true);
@@ -76,9 +74,16 @@ const setup = (context: TestContext, count: number) => {
         success: true,
       })
     );
-  });
+  };
 
-  return { gates, order };
+  const options = {
+    account: "fixture",
+    fetch,
+    token: "fixture",
+    username: "fixture",
+  };
+
+  return { gates, options, order };
 };
 
 const chunk = (text: string) => {
@@ -95,7 +100,7 @@ test(
   "inline-first stream defers GETs and delivers concurrent chunks in order",
   timeout,
   async (context) => {
-    const { gates, order } = setup(context, 3);
+    const { gates, options, order } = setup(3);
     const [first, second, third] = gates;
     assert.ok(first && second && third);
 
@@ -144,7 +149,7 @@ test(
   "a decoded page stays readable after returning the iterator during a chunk download",
   timeout,
   async (context) => {
-    const { gates, order } = setup(context, 1);
+    const { gates, options, order } = setup(1);
 
     const session = await openSession({
       ...options,
@@ -177,7 +182,7 @@ test(
   "collected Arrow rows keep chunk order when downloads finish out of order",
   timeout,
   async (context) => {
-    const { gates, order } = setup(context, 2);
+    const { gates, options, order } = setup(2);
     const [first, second] = gates;
     assert.ok(first && second);
     const session = await openSession({ ...options, chunkConcurrency: 2 });
@@ -200,7 +205,7 @@ test(
   "a later failing chunk interrupts an earlier pending GET",
   timeout,
   async (context) => {
-    const { gates } = setup(context, 2);
+    const { gates, options } = setup(2);
     const [first, second] = gates;
     assert.ok(first && second);
 
@@ -228,7 +233,7 @@ test(
   "closing a session interrupts an in-flight chunk read",
   timeout,
   async (context) => {
-    const { gates } = setup(context, 1);
+    const { gates, options } = setup(1);
     const [first] = gates;
     assert.ok(first);
 
@@ -251,7 +256,7 @@ test(
   "returning while reading a chunk cancels its body",
   timeout,
   async (context) => {
-    const { gates } = setup(context, 1);
+    const { gates, options } = setup(1);
     const [first] = gates;
     assert.ok(first);
 

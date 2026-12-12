@@ -1,6 +1,9 @@
 import { Predicate } from "effect";
 import * as Statement from "effect/sql/Statement";
 
+import { snowflakeDialect } from "./dialect.ts";
+import { synchronous } from "./internal/values.ts";
+
 // Effect treats dots in a single identifier string as path separators.
 const quoteQualifiedIdentifier = Statement.defaultEscape('"');
 
@@ -16,9 +19,7 @@ export const makeCompiler = (
   transform?: (name: string) => string
 ): Statement.Compiler =>
   Statement.makeCompiler({
-    // SAFETY: Effect's built-in dialect union is closed. The compiler's runtime
-    // dialect key also drives onDialectOrElse, including its fallback branch.
-    dialect: "snowflake" as Statement.Dialect,
+    dialect: snowflakeDialect,
     onCustom() {
       throw new TypeError("Unsupported Snowflake statement fragment");
     },
@@ -30,7 +31,7 @@ export const makeCompiler = (
       let name: string;
 
       try {
-        name = transform(identifier);
+        name = synchronous(transform(identifier));
       } catch {
         throw new TypeError("Snowflake query name transform failed");
       }

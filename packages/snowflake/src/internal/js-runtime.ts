@@ -76,6 +76,8 @@ export const manageClient = <
   select: (context: Context.Context<R>, request?: Request) => Service,
   options?: {
     readonly normalize?: (failure: Error) => Error;
+    /** A callback owns its own readers and abort relays, sharing its parent runtime. */
+    readonly borrowedRuntime?: boolean;
     readonly defaultQueryTag?: string | undefined;
   }
 ) => {
@@ -132,7 +134,7 @@ export const manageClient = <
       : request.queryTag;
 
   const run = async <A, CallError>(
-    operation: (client: Service) => Effect.Effect<A, CallError>,
+    operation: (client: Service) => Effect.Effect<A, CallError, R>,
     request?: Request,
     mayAbort?: () => boolean
   ) => {
@@ -342,7 +344,9 @@ export const manageClient = <
       Promise.allSettled(queries),
     ]);
 
-    await runtime.dispose();
+    if (!options?.borrowedRuntime) {
+      await runtime.dispose();
+    }
 
     for (const result of stopped) {
       if (result.status === "rejected") {

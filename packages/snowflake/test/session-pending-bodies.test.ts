@@ -94,8 +94,24 @@ test("accepts an empty 202 body once the connector query is correlated", async (
   ]);
 });
 
-for (const payload of ["private-malformed-json", "null"]) {
-  test(`rejects nonempty pending body ${payload === "null" ? "JSON null" : "with malformed JSON"}`, async () => {
+for (const [label, payload] of Object.entries({
+  "JSON null": "null",
+  "invalid failure code": JSON.stringify({
+    code: "390112",
+    data: { queryId },
+    success: false,
+  }),
+  "invalid success field": JSON.stringify({
+    data: { queryId },
+    success: "true",
+  }),
+  "malformed JSON": "private-malformed-json",
+  "unclassified rejection": JSON.stringify({
+    data: { queryId },
+    success: false,
+  }),
+})) {
+  test(`rejects pending body with ${label}`, async () => {
     const paths: string[] = [];
 
     const http = pendingHttp(

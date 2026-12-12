@@ -33,7 +33,7 @@ const typedArrayTag = Object.getOwnPropertyDescriptor(
   Symbol.toStringTag
 )?.get;
 
-const isUint8Array = <T>(value: T): value is T & Uint8Array =>
+export const isUint8Array = <T>(value: T): value is T & Uint8Array =>
   ArrayBuffer.isView(value) && typedArrayTag?.call(value) === "Uint8Array";
 
 // oxlint-disable-next-line anti-slop/no-object-parameters -- Date brand detection must accept arbitrary objects, including dates from another realm.

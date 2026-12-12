@@ -437,6 +437,7 @@ def run():
     early_submissions = {}
     late_submissions = {}
     early_cancels = []
+    cancelled_requests = set()
 
     class Storage(Handler):
         def do_GET(self):
@@ -461,14 +462,24 @@ def run():
             self.send_body(arrow, "application/octet-stream")
 
     class Snowflake(Handler):
+        def send_cancelled(self, query_id=None, *, caller_interrupted=False):
+            # Only the request released by a matching, authenticated abort
+            # may have a disconnected downstream caller. Include the URL's
+            # original request UUID for pre-acknowledgement cancellations.
+            if caller_interrupted:
+                cancelled_requests.add((self.command, self.path))
+            data = {"sqlState": "57014"}
+            if query_id is not None:
+                data["queryId"] = query_id
+            self.send_body(json.dumps({"success": False, "code": "000604", "message": "Cancelled",
+                                       "data": data}).encode(), "application/json")
+
         def await_reference_cancel(self):
             reference_in_flight.set()
             if not reference_cancel.wait(5):
                 self.send_error(408)
                 return
-            self.send_body(json.dumps({"success": False, "code": "000604", "message": "Cancelled",
-                                       "data": {"queryId": REFERENCE_CANCEL_ID, "sqlState": "57014"}}).encode(),
-                           "application/json")
+            self.send_cancelled(REFERENCE_CANCEL_ID)
 
         def expire_session(self):
             self.send_body(json.dumps({
@@ -614,10 +625,7 @@ def run():
                 if not accepted.wait(5):
                     self.send_error(408)
                     return
-                self.send_body(json.dumps({
-                    "success": False, "code": "000604", "message": "Cancelled",
-                    "data": {"sqlState": "57014"},
-                }).encode(), "application/json")
+                self.send_cancelled(caller_interrupted=True)
                 return
             if url.path == "/queries/v1/query-request" and query in (
                 "SELECT DRIVER_CANCEL", "SELECT DRIVER_CANCEL_EARLY",
@@ -784,8 +792,10 @@ def run():
                 return
             if query_id in cancelled:
                 polling[query_id].set()
-                cancelled[query_id].wait(5)
-                self.close_connection = True
+                if not cancelled[query_id].wait(5):
+                    self.send_error(408)
+                    return
+                self.send_cancelled(query_id, caller_interrupted=True)
                 return
             if pending[query_id] == (2 if query_id == "external" else 1):
                 body = json.dumps({"success": True, "data": {"queryId": query_id}}).encode()
@@ -817,7 +827,7 @@ def run():
 
     with serve(Storage) as storage, serve(Snowflake) as backend, checked_server(
         backend, passthrough=("/__polling", "/__submission", "/__reference_in_flight", "/telemetry/send"),
-        interrupted_polls=tuple(f"/queries/{query_id}/result" for query_id in cancelled),
+        cancelled_requests=cancelled_requests,
     ) as (snowflake_origin, exchanges):
         address = urlparse(snowflake_origin)
         with closing(snowflake.connector.connect(
@@ -856,6 +866,7 @@ def run():
         assert set(early_submissions) == set(early_queries)
         assert len({entry[0] for entry in early_submissions.values()}) == len(early_queries)
         assert Counter(early_cancels) == Counter({query: 1 for query in early_queries})
+        assert Counter(method for method, _ in cancelled_requests) == {"POST": 2, "GET": 2}
         assert object_gets == ["/temporal?signature=test"]
         assert set(expired_requests) == {"SELECT PYTHON_REFERENCE", "SELECT DELAYED_INLINE"}
         assert renewals == 3

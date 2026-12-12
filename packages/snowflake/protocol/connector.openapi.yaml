@@ -457,7 +457,6 @@ components:
     PendingCode:
       description: "333333 reports query progress. 333334 acknowledges a detached asynchronous query."
       enum: ["333333", "333334"]
-      description: In progress or asynchronous/detached.
       x-sources:
         - https://github.com/snowflakedb/gosnowflake/blob/c9cc609f0ec5734bbba5cf82a17306062494359e/errors.go#L99-L101
     PendingData:

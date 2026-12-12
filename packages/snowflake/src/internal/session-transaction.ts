@@ -19,10 +19,20 @@ export const reserveSession = (session: ConnectorSessionService) =>
     })
   );
 
-const rejectedStatement = (cause: Cause.Cause<SessionError>) =>
-  !Cause.hasDies(cause) &&
-  !Cause.hasInterrupts(cause) &&
-  Option.getOrUndefined(Cause.findErrorOption(cause))?.kind === "statement";
+const rejectedStatement = (cause: Cause.Cause<SessionError>) => {
+  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+
+  return (
+    !Cause.hasDies(cause) &&
+    !Cause.hasInterrupts(cause) &&
+    error?.kind === "statement" &&
+    error.operation !== "renew" &&
+    error.code !== undefined &&
+    !error.code.startsWith("39") &&
+    !error.acknowledgementUnknown &&
+    !error.queryOutcomeUnknown
+  );
+};
 
 export const transactionControls = (
   session: ConnectorSessionService,

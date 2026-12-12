@@ -1,5 +1,5 @@
 import type { Stream } from "effect";
-import { Context, Effect, ManagedRuntime, Predicate, Redacted } from "effect";
+import { Context, ManagedRuntime, Predicate, Redacted } from "effect";
 import { isSqlError } from "effect/sql/SqlError";
 import type { SqlError } from "effect/sql/SqlError";
 
@@ -10,6 +10,7 @@ import type {
   SnowflakeService,
   SnowflakeSettings,
 } from "./client.ts";
+import { credential, readOptions } from "./internal/js-options.ts";
 import {
   manageClient,
   rowsInBatch,
@@ -18,6 +19,7 @@ import {
 } from "./internal/js-runtime.ts";
 import type { SnowflakeTokenProvider } from "./internal/js-runtime.ts";
 import { classifySqlError } from "./internal/sql-error.ts";
+import { snapshotParameters } from "./internal/sql-parameters.ts";
 import { SnowflakeTransportError } from "./transport.ts";
 import type { SnowflakeSubmission, SnowflakeTokenType } from "./transport.ts";
 import { SnowflakeValueError } from "./values.ts";
@@ -41,17 +43,22 @@ export type ClientOptions = SnowflakeSettings & {
       }
   );
 
-export interface RequestOptions {
+export interface LifecycleOptions {
   readonly signal?: AbortSignal;
+}
+
+export interface RequestOptions extends LifecycleOptions {
   /** Use the original identifier and result-column names for this operation. */
   readonly withoutTransforms?: boolean;
 }
 
-export interface QueryOptions extends RequestOptions {
+export interface StatementOptions extends LifecycleOptions {
   readonly submission?: SnowflakeSubmission;
   /** Override the query tag on this statement submission. */
   readonly queryTag?: string;
 }
+
+export interface QueryOptions extends RequestOptions, StatementOptions {}
 
 export class SnowflakeError extends Error {
   override readonly name = "SnowflakeError";
@@ -81,6 +88,10 @@ export class SnowflakeError extends Error {
     if (cause instanceof SnowflakeTransportError) {
       if (cause.requestId !== undefined) {
         this.requestId = cause.requestId;
+      }
+
+      if (cause.partitionIndex !== undefined) {
+        this.partitionIndex = cause.partitionIndex;
       }
 
       if (cause.sqlState !== undefined) {
@@ -131,73 +142,35 @@ const configurationError = (message: string) =>
     operation: "configure",
   });
 
-const tokenCredential = (token: string | SnowflakeTokenProvider) => {
-  if (Predicate.isString(token)) {
-    return Redacted.make(token);
-  }
-
-  return Effect.tryPromise({
-    catch: () => configurationError("Snowflake token provider failed"),
-    try: (signal) => token(signal),
-  }).pipe(Effect.map(Redacted.make));
-};
-
-const invalidOptions = () =>
-  new SnowflakeError(
-    classifySqlError(
-      configurationError(
-        "Snowflake requires a token or a username and private key"
-      )
-    )
-  );
+const invalidOptions = (message: string) =>
+  new SnowflakeError(classifySqlError(configurationError(message)));
 
 const clientOptions = (options: ClientOptions) => {
-  let copy: ClientOptions | undefined;
+  const { fetch, ...settings } = readOptions(options, invalidOptions);
 
-  try {
-    copy = Predicate.isObject(options) ? { ...options } : undefined;
-  } catch {
-    throw invalidOptions();
-  }
-
-  if (copy === undefined) {
-    throw invalidOptions();
-  }
-
-  const { fetch, ...settings } = copy;
-
-  if (fetch !== undefined && !Predicate.isFunction(fetch)) {
-    throw new SnowflakeError(
-      classifySqlError(configurationError("Snowflake fetch must be callable"))
-    );
+  // The Effect layer is lazy. Snapshot nested parameters before returning the client.
+  if (settings.parameters !== undefined) {
+    try {
+      settings.parameters = snapshotParameters(settings.parameters);
+    } catch {
+      throw invalidOptions("Invalid Snowflake session parameters");
+    }
   }
 
   if ("token" in settings) {
-    if (
-      "privateKey" in settings ||
-      !(
-        Predicate.isString(settings.token) ||
-        Predicate.isFunction(settings.token)
-      )
-    ) {
-      throw invalidOptions();
-    }
-
     return {
       config: {
         ...settings,
-        token: tokenCredential(settings.token),
+        token: credential(settings.token, () =>
+          configurationError("Snowflake token provider failed")
+        ),
       } satisfies SnowflakeConfig,
       fetch,
     };
   }
 
-  if (
-    "tokenType" in settings ||
-    !Predicate.isString(settings.username) ||
-    !Predicate.isString(settings.privateKey)
-  ) {
-    throw invalidOptions();
+  if (!Predicate.isString(settings.username)) {
+    throw invalidOptions("Snowflake requires a username with a private key");
   }
 
   return {
@@ -235,7 +208,7 @@ export const createClient = (options: ClientOptions) => {
   const queryValues = (
     sql: string,
     binds?: readonly SnowflakeBinding[],
-    request?: QueryOptions
+    request?: StatementOptions
   ) =>
     run(
       (client) => client.queryValues(sql, binds, request?.submission),
@@ -244,7 +217,7 @@ export const createClient = (options: ClientOptions) => {
 
   const transactionBatch = (
     statements: readonly string[],
-    request?: QueryOptions
+    request?: StatementOptions
   ) =>
     run(
       (client) => client.transactionBatch(statements, request?.submission),
@@ -252,6 +225,7 @@ export const createClient = (options: ClientOptions) => {
     );
 
   const fromQuery =
+    <Call extends StatementOptions>() =>
     <Batch, A>(
       select: (
         client: SnowflakeService
@@ -262,11 +236,7 @@ export const createClient = (options: ClientOptions) => {
       ) => Stream.Stream<Batch, SqlError>,
       iterate: (batch: Batch) => Iterator<A>
     ) =>
-    (
-      sql: string,
-      binds?: readonly SnowflakeBinding[],
-      request?: QueryOptions
-    ) =>
+    (sql: string, binds?: readonly SnowflakeBinding[], request?: Call) =>
       asAsyncIterable(
         (client) => select(client)(sql, binds, request?.submission),
         iterate,
@@ -274,63 +244,72 @@ export const createClient = (options: ClientOptions) => {
       );
 
   const fromHandle =
+    <Call extends LifecycleOptions>() =>
     <Batch, A>(
       select: (
         client: SnowflakeService
       ) => (handle: string) => Stream.Stream<Batch, SqlError>,
       iterate: (batch: Batch) => Iterator<A>
     ) =>
-    (handle: string, request?: RequestOptions) =>
+    (handle: string, request?: Call) =>
       asAsyncIterable((client) => select(client)(handle), iterate, request);
+
+  const named = fromQuery<QueryOptions>();
+  const positional = fromQuery<StatementOptions>();
+  const namedResult = fromHandle<RequestOptions>();
+  const positionalResult = fromHandle<LifecycleOptions>();
 
   return {
     [Symbol.asyncDispose]: close,
-    cancelStatement: (handle: string, request?: RequestOptions) =>
+    cancelStatement: (handle: string, request?: LifecycleOptions) =>
       run((client) => client.cancelStatement(handle), request),
     close,
     getResult: (handle: string, request?: RequestOptions) =>
       run((client) => client.getResult(handle), request),
-    getResultValues: (handle: string, request?: RequestOptions) =>
+    getResultValues: (handle: string, request?: LifecycleOptions) =>
       run((client) => client.getResultValues(handle), request),
     insertRows: (input: SnowflakeInsert, request?: QueryOptions) =>
       run((client) => client.insertRows(input, request?.submission), request),
     query,
     queryValues,
-    stream: fromQuery((client) => client.streamBatches, rowsInBatch),
-    streamBatches: fromQuery((client) => client.streamBatches, singleBatch),
-    streamRawBatches: fromQuery(
+    stream: named((client) => client.streamBatches, rowsInBatch),
+    streamBatches: named((client) => client.streamBatches, singleBatch),
+    streamRawBatches: positional(
       (client) => client.streamRawBatches,
       singleBatch
     ),
-    streamRawResultBatches: fromHandle(
+    streamRawResultBatches: positionalResult(
       (client) => client.streamRawResultBatches,
       singleBatch
     ),
-    streamResult: fromHandle(
+    streamResult: namedResult(
       (client) => client.streamResultBatches,
       rowsInBatch
     ),
-    streamResultBatches: fromHandle(
+    streamResultBatches: namedResult(
       (client) => client.streamResultBatches,
       singleBatch
     ),
-    streamResultValueBatches: fromHandle(
+    streamResultValueBatches: positionalResult(
       (client) => client.streamResultValueBatches,
       singleBatch
     ),
-    streamResultValues: fromHandle(
+    streamResultValues: positionalResult(
       (client) => client.streamResultValueBatches,
       rowsInBatch
     ),
-    streamValueBatches: fromQuery(
+    streamValueBatches: positional(
       (client) => client.streamValueBatches,
       singleBatch
     ),
-    streamValues: fromQuery((client) => client.streamValueBatches, rowsInBatch),
+    streamValues: positional(
+      (client) => client.streamValueBatches,
+      rowsInBatch
+    ),
     submitStatement: (
       sql: string,
       binds?: readonly SnowflakeBinding[],
-      request?: QueryOptions
+      request?: StatementOptions
     ) =>
       run(
         (client) => client.submitStatement(sql, binds, request?.submission),

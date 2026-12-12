@@ -12,13 +12,11 @@ export interface PendingQuery {
   readonly url: string;
 }
 
-export interface QueryProgress {
-  queryId?: string;
-  acknowledged?: boolean;
-  terminal?: boolean;
-}
+const PendingCode = Schema.Literals(["333333", "333334"]);
+export const pendingCode = Schema.is(PendingCode);
 
 const pendingBody = Schema.Struct({
+  code: Schema.optionalKey(Schema.NullOr(PendingCode)),
   data: Schema.optionalKey(
     Schema.NullOr(
       Schema.Struct({
@@ -27,9 +25,16 @@ const pendingBody = Schema.Struct({
       })
     )
   ),
+  success: Schema.optionalKey(Schema.Boolean),
 });
 
-const isPendingBody = Schema.is(pendingBody);
+const isPendingBody = Schema.is(
+  pendingBody.check(
+    Schema.makeFilter(
+      (payload) => payload.success !== false || pendingCode(payload.code)
+    )
+  )
+);
 
 const resultUrl = Option.liftThrowable(
   (raw: string, base: string) => new URL(raw, base)
@@ -80,46 +85,50 @@ const pollError = (message: string, queryId?: string) =>
     queryId,
   });
 
+const pendingUrl = (
+  data: (typeof pendingBody.Type)["data"],
+  queryId?: string,
+  previous?: PendingQuery
+) =>
+  data?.getResultUrl ??
+  previous?.url ??
+  (queryId === undefined ? undefined : `/queries/${queryId}/result`);
+
 export const parsePending = (
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- The HTTP 202 envelope can omit its normal connector fields.
   body: unknown,
   origin: string,
-  progress: QueryProgress,
   previous?: PendingQuery
 ) =>
   Effect.suspend(() => {
-    if (body !== undefined && !isPendingBody(body)) {
+    const envelope = isPendingBody(body) ? body : undefined;
+
+    if (body !== undefined && !envelope) {
       return Effect.fail(
         pollError(
           "Snowflake returned invalid pending query metadata",
-          progress.queryId
+          previous?.queryId
         )
       );
     }
 
-    const data = isPendingBody(body) ? body.data : undefined;
-    const queryId = data?.queryId ?? progress.queryId;
+    const data = envelope?.data;
+    const queryId = previous?.queryId ?? data?.queryId ?? undefined;
 
     if (
-      progress.queryId !== undefined &&
-      !sameQueryId(queryId, progress.queryId)
+      previous !== undefined &&
+      data?.queryId &&
+      !sameQueryId(data.queryId, previous.queryId)
     ) {
       return Effect.fail(
         pollError(
           "Snowflake returned a mismatched pending query ID",
-          progress.queryId
+          previous.queryId
         )
       );
     }
 
-    if (queryId !== undefined) {
-      progress.queryId = queryId;
-    }
-
-    const raw =
-      data?.getResultUrl ??
-      previous?.url ??
-      (queryId === undefined ? undefined : `/queries/${queryId}/result`);
+    const raw = pendingUrl(data, queryId, previous);
 
     if (!Predicate.isString(raw)) {
       return Effect.fail(
@@ -138,10 +147,10 @@ export const parsePending = (
       );
     }
 
-    progress.queryId = pending.queryId;
-    progress.acknowledged = true;
-
-    return Effect.succeed(pending);
+    return Effect.succeed({
+      queryId: queryId ?? pending.queryId,
+      url: pending.url,
+    });
   });
 
 export const sessionTimeout = (

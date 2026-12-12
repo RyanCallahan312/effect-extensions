@@ -5,7 +5,7 @@ import { Effect, Option, Redacted } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 
-import { audit, latestMigration } from "../dist/migrator.js";
+import { audit, latestMigration, run, fromRecord } from "../dist/migrator.js";
 import { poolLayer } from "../dist/session-sql.js";
 
 test("migration audit reads a Fakesnow ledger without applying migrations", async () => {
@@ -15,7 +15,10 @@ test("migration audit reads a Fakesnow ledger without applying migrations", asyn
   const table = "MIGRATOR_API_TEST.PUBLIC.HISTORY";
   const nativeFetch = globalThis.fetch;
 
+  let calls = 0;
+
   const fetch = (input, init) => {
+    calls += 1;
     const source = new URL(input);
     assert.equal(source.origin, "https://emulator.snowflakecomputing.com");
 
@@ -57,6 +60,33 @@ test("migration audit reads a Fakesnow ledger without applying migrations", asyn
       });
       assert.equal(Option.getOrThrow(yield* latestMigration({ table })).id, 10);
       assert.deepEqual(yield* audit({ loader, table }), report);
+
+      const appliedTable = "MIGRATOR_API_TEST.PUBLIC.APPLIED";
+      const invalid = Effect.succeed([[1, null, inactive]]);
+      const before = calls;
+
+      const bad = yield* Effect.flip(
+        run({ loader: invalid, table: appliedTable })
+      );
+
+      assert.equal(bad.kind, "BadState");
+      assert.equal(calls, before);
+
+      const plan = {
+        loader: fromRecord({
+          "10_second": sql`INSERT INTO MIGRATOR_API_TEST.PUBLIC.WORK VALUES (10)`,
+          "2_first": sql`CREATE TABLE MIGRATOR_API_TEST.PUBLIC.WORK (ID INT)`,
+        }),
+        table: appliedTable,
+      };
+
+      assert.deepEqual(yield* run(plan), [
+        [2, "first"],
+        [10, "second"],
+      ]);
+      assert.deepEqual(yield* run(plan), []);
+      assert.equal(Option.getOrThrow(yield* latestMigration(plan)).id, 10);
+      assert.deepEqual((yield* audit(plan)).pending, []);
     }).pipe(
       Effect.provide(
         poolLayer({

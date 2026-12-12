@@ -1,6 +1,9 @@
 import type { Scope } from "effect";
 import {
+  Cache,
   Config,
+  Duration,
+  Exit,
   Context,
   Effect,
   Layer,
@@ -17,19 +20,25 @@ import {
   arrowColumnReaders,
   inspectSnowflakeArrowIpc,
   readSnowflakeArrow,
+  validIndex,
 } from "./internal/arrow.ts";
 import type {
   ArrowBatch,
   ArrowBinaryMode,
   ArrowColumnReader,
 } from "./internal/arrow.ts";
+import { chunkTail } from "./internal/session-chunks.ts";
 import {
   resultDecodeError,
   resultValueError,
 } from "./internal/session-error.ts";
 import { sessionArrowIpc } from "./internal/session-ipc.ts";
 import { decodeJsonChunk } from "./internal/session-json.ts";
-import { validateQueryUuid } from "./internal/session-query-status.ts";
+import {
+  queryMethod,
+  withCheckedId,
+  validateQueryUuid,
+} from "./internal/session-query-status.ts";
 import type { SessionReservation } from "./internal/session-reservation.ts";
 import {
   CloseSession,
@@ -51,7 +60,6 @@ import {
 import type {
   ConnectorBindMap,
   SessionArrowResult,
-  SessionChunk,
   SessionJsonResult,
   SessionResult,
   SessionTransportOptions,
@@ -60,8 +68,8 @@ import { affectedRows, isDmlStatement } from "./internal/statement-result.ts";
 import { traceQueryId, traceResultStage } from "./internal/tracing.ts";
 import {
   applyColumnCodec,
-  prepareColumnCodecs,
-  prepareSnowflakeResultNames,
+  badCell,
+  prepareProjection,
   resultCodecError,
 } from "./internal/values.ts";
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- The session owns its signing key.
@@ -312,46 +320,6 @@ const jsonInsteadOfArrow = (message: string, queryId: string) =>
     queryId,
   });
 
-const arrowRowCounts = (
-  byteLength: number,
-  chunks: readonly SessionChunk[],
-  total: number | undefined,
-  queryId: string
-) => {
-  const remoteRows = chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0);
-  const inlineRows = total === undefined ? undefined : total - remoteRows;
-
-  if (
-    !Number.isSafeInteger(remoteRows) ||
-    (inlineRows !== undefined &&
-      (inlineRows < 0 || (byteLength === 0 && inlineRows !== 0)))
-  ) {
-    throw resultError(queryId);
-  }
-
-  return { inlineRows, remoteRows };
-};
-
-const chunkTail = <A>(
-  chunks: readonly SessionChunk[],
-  decode: (
-    bytes: Uint8Array,
-    expectedRows: number,
-    chunkIndex: number
-  ) => Effect.Effect<A, SessionError>,
-  concurrency: number
-) =>
-  Stream.fromArray(chunks).pipe(
-    Stream.zipWithIndex,
-    Stream.mapEffect(
-      ([chunk, index]) =>
-        chunk.download.pipe(
-          Effect.flatMap((bytes) => decode(bytes, chunk.rowCount, index + 1))
-        ),
-      { concurrency }
-    )
-  );
-
 // A transport can return a slice of a larger allocation. Expose only the
 // backing bytes for this IPC object when the caller can access its buffer.
 const ipcBuffer = (bytes: Uint8Array) =>
@@ -362,6 +330,7 @@ const openArrowParts = (
     bytes,
     columns,
     queryId,
+    remoteRows = 0,
     total,
     statementTypeId,
     chunks = [],
@@ -371,12 +340,7 @@ const openArrowParts = (
   Effect.try({
     catch: () => resultError(queryId, 0),
     try: () => {
-      const { inlineRows, remoteRows } = arrowRowCounts(
-        bytes.length,
-        chunks,
-        total,
-        queryId
-      );
+      const inlineRows = total === undefined ? undefined : total - remoteRows;
 
       const decode = (
         data: Uint8Array,
@@ -434,20 +398,8 @@ const openJsonRows = Effect.fnUntraced(function* openJsonRows<
   { chunks = [], queryId, rows, total }: SessionJsonResult,
   prepare: Effect.Effect<SnowflakeRowDecoder<Row>, SnowflakeValueError>
 ) {
-  const numRows = chunks.reduce(
-    (sum, chunk) => sum + chunk.rowCount,
-    rows.length
-  );
-
-  if (
-    !Number.isSafeInteger(numRows) ||
-    (chunks.length > 0 && total !== undefined && total !== numRows)
-  ) {
-    return yield* resultDecodeError(
-      queryId,
-      "Snowflake JSON result row count does not match metadata"
-    );
-  }
+  // The transport has already validated and normalized the manifest count.
+  const numRows = total ?? rows.length;
 
   const decodeRows = yield* prepare.pipe(
     Effect.mapError((error) => resultValueError(queryId, error))
@@ -490,7 +442,10 @@ const openJsonParts = Effect.fnUntraced(function* openJsonParts(
   const jsonPart = (values: readonly SnowflakeValueRow[]): ConnectorResult => {
     const batch: ArrowBatch = {
       get: (row, column) => {
-        const value = values[row]?.[column];
+        const value =
+          validIndex(row, values.length) && validIndex(column, columns.length)
+            ? values[row]?.[column]
+            : undefined;
 
         if (value === undefined) {
           throw new RangeError("Snowflake result index is out of bounds");
@@ -568,7 +523,14 @@ const openArrowIpc = (result: SessionResult, concurrency: number) => {
     );
   }
 
-  const { bytes, chunks = [], columns, queryId, total } = result;
+  const {
+    bytes,
+    chunks = [],
+    columns,
+    queryId,
+    remoteRows = 0,
+    total,
+  } = result;
 
   const inspect = (
     data: Uint8Array,
@@ -583,12 +545,7 @@ const openArrowIpc = (result: SessionResult, concurrency: number) => {
   return Effect.try({
     catch: () => resultError(queryId, 0),
     try: () => {
-      const { inlineRows, remoteRows } = arrowRowCounts(
-        bytes.length,
-        chunks,
-        total,
-        queryId
-      );
+      const inlineRows = total === undefined ? undefined : total - remoteRows;
 
       const tail = chunkTail(
         chunks,
@@ -658,9 +615,13 @@ const positional: Project<SnowflakeValueRow> = (readers, start, end) => {
   for (const [column, read] of readers.entries()) {
     let row = start;
 
-    for (const values of rows) {
-      values[column] = read(row);
-      row += 1;
+    try {
+      for (const values of rows) {
+        values[column] = read(row);
+        row += 1;
+      }
+    } catch (error) {
+      throw error instanceof SnowflakeValueError ? error : badCell(row, column);
     }
   }
 
@@ -683,21 +644,25 @@ const named: Project<SnowflakeRow> = (readers, start, end, names) => {
 
     let row = start;
 
-    if (name === "__proto__") {
-      for (const values of rows) {
-        Object.defineProperty(values, name, {
-          configurable: true,
-          enumerable: true,
-          value: read(row),
-          writable: true,
-        });
-        row += 1;
+    try {
+      if (name === "__proto__") {
+        for (const values of rows) {
+          Object.defineProperty(values, name, {
+            configurable: true,
+            enumerable: true,
+            value: read(row),
+            writable: true,
+          });
+          row += 1;
+        }
+      } else {
+        for (const values of rows) {
+          values[name] = read(row);
+          row += 1;
+        }
       }
-    } else {
-      for (const values of rows) {
-        values[name] = read(row);
-        row += 1;
-      }
+    } catch (error) {
+      throw error instanceof SnowflakeValueError ? error : badCell(row, column);
     }
   }
 
@@ -739,44 +704,41 @@ const rowsOf = <A>(
 ) =>
   Stream.fromArray(result.batches).pipe(
     Stream.zipWithIndex,
-    Stream.flatMap(([batch, batchIndex]) =>
-      Stream.paginate(0, (start) =>
+    Stream.flatMap(([batch, batchIndex]) => {
+      const readers = arrowColumnReaders(batch);
+
+      if (readers === undefined) {
+        return Stream.fail(resultError(result.queryId, chunkIndex, batchIndex));
+      }
+
+      const prepared =
+        codecs === undefined ? readers : withColumnCodecs(readers, codecs);
+
+      return Stream.paginate(0, (start) =>
         Effect.try({
           catch: (error) =>
             error instanceof SnowflakeValueError
               ? resultValueError(result.queryId, error, chunkIndex, batchIndex)
               : resultError(result.queryId, chunkIndex, batchIndex),
           try: () => {
-            const readers = arrowColumnReaders(batch);
             const end = Math.min(start + 256, batch.numRows);
-
-            if (readers === undefined) {
-              throw new Error("Missing physical Arrow column readers");
-            }
 
             // One page bounds work and storage demand. Read each source
             // column directly so its getter stays stable across the page.
             return [
-              project(
-                codecs === undefined
-                  ? readers
-                  : withColumnCodecs(readers, codecs),
-                start,
-                end,
-                names
-              ),
+              project(prepared, start, end, names),
               end < batch.numRows ? Option.some(end) : Option.none<number>(),
             ] as const;
           },
         })
-      )
-    )
+      );
+    })
   );
 
 const sessionBindings = (binds?: readonly SnowflakeBinding[]) =>
-  binds?.length
-    ? encodeSnowflakeBindings(binds).pipe(Effect.mapError(sessionBindError))
-    : Effect.undefined;
+  binds === undefined || (Array.isArray(binds) && binds.length === 0)
+    ? Effect.undefined
+    : encodeSnowflakeBindings(binds).pipe(Effect.mapError(sessionBindError));
 
 const signingError = () =>
   new SessionError({
@@ -785,97 +747,71 @@ const signingError = () =>
     operation: "configure",
   });
 
-/** @internal */
-export const validateConnectorSessionConfig = Effect.fnUntraced(
-  function* validateConnectorSessionConfig(config: ConnectorSessionConfig) {
-    if (!Predicate.isObject(config)) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message: "Invalid Snowflake connector configuration",
-        operation: "configure",
-      });
-    }
-
-    yield* validateSessionSettings(config);
-
-    if (![undefined, "copy", "view"].includes(config.binaryMode)) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message: "Snowflake binaryMode must be copy or view",
-        operation: "configure",
-      });
-    }
-
+const sessionAuth = Effect.fnUntraced(function* sessionAuth(
+  config: ConnectorSessionConfig
+): Effect.fn.Return<SessionTransportOptions["auth"], SessionError> {
+  if ("privateKey" in config) {
     if (
-      [
-        config.transformQueryNames,
-        config.transformResultNames,
-        config.resultCodecs,
-      ].some((mapper) => mapper !== undefined && !Predicate.isFunction(mapper))
+      "token" in config ||
+      "tokenType" in config ||
+      !Predicate.isString(config.username) ||
+      !Redacted.isRedacted(config.privateKey) ||
+      !Predicate.isString(Redacted.value(config.privateKey))
     ) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message:
-          "Snowflake name transformations and result codecs must be functions",
-        operation: "configure",
-      });
+      return yield* signingError();
     }
 
-    const concurrency = config.chunkConcurrency ?? 4;
-    const streamConcurrency = config.streamChunkConcurrency ?? 1;
-
-    if (
-      [concurrency, streamConcurrency].some(
-        (n) => !Number.isSafeInteger(n) || n < 1 || n > 64
-      )
-    ) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message:
-          "Snowflake chunk concurrency must be an integer between 1 and 64",
-        operation: "configure",
-      });
-    }
-
-    if ("privateKey" in config) {
-      if (
-        "token" in config ||
-        "tokenType" in config ||
-        !Predicate.isString(config.username) ||
-        !Redacted.isRedacted(config.privateKey) ||
-        !Predicate.isString(Redacted.value(config.privateKey))
-      ) {
-        return yield* signingError();
+    // Import once on first login. A failed import can be retried, and
+    // the signer retains responsibility for JWT refresh and clock skew.
+    const signer = yield* Cache.makeWith(
+      (_key: "signer") => makeKeyPairToken(config),
+      {
+        capacity: 1,
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) ? Duration.infinity : Duration.zero,
       }
-    } else if (
-      ![
-        undefined,
-        "KEYPAIR_JWT",
-        "PROGRAMMATIC_ACCESS_TOKEN",
-        "OAUTH",
-      ].includes(config.tokenType)
-    ) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message: "Unsupported Snowflake connector credential type",
-        operation: "configure",
-      });
-    } else if (
-      !Effect.isEffect(config.token) &&
-      (!Redacted.isRedacted(config.token) ||
-        !Predicate.isString(Redacted.value(config.token)) ||
-        Redacted.value(config.token).length === 0)
-    ) {
-      return yield* new SessionError({
-        kind: "configuration",
-        message: "Missing Snowflake connector credential",
-        operation: "configure",
-      });
-    }
+    );
 
-    return { concurrency, streamConcurrency };
+    return {
+      token: Cache.get(signer, "signer").pipe(
+        Effect.flatten,
+        Effect.mapError(signingError)
+      ),
+      type: "SNOWFLAKE_JWT",
+    };
   }
-);
+
+  if (
+    ![undefined, "KEYPAIR_JWT", "PROGRAMMATIC_ACCESS_TOKEN", "OAUTH"].includes(
+      config.tokenType
+    )
+  ) {
+    return yield* new SessionError({
+      kind: "configuration",
+      message: "Unsupported Snowflake connector credential type",
+      operation: "configure",
+    });
+  } else if (
+    !Effect.isEffect(config.token) &&
+    (!Redacted.isRedacted(config.token) ||
+      !Predicate.isString(Redacted.value(config.token)) ||
+      Redacted.value(config.token).length === 0)
+  ) {
+    return yield* new SessionError({
+      kind: "configuration",
+      message: "Missing Snowflake connector credential",
+      operation: "configure",
+    });
+  }
+
+  return {
+    token: config.token,
+    type:
+      config.tokenType === "KEYPAIR_JWT"
+        ? "SNOWFLAKE_JWT"
+        : (config.tokenType ?? "OAUTH"),
+  };
+});
 
 const freezeColumns = (result: SessionResult) => {
   // All partitions are validated against the same manifest exposed to callers.
@@ -888,55 +824,47 @@ const freezeColumns = (result: SessionResult) => {
   return result;
 };
 
-/** Open a single scoped connector session using the supplied Effect HttpClient. */
-export const make = Effect.fnUntraced(function* make(
-  config: ConnectorSessionConfig
+const openPhysicalSession = Effect.fnUntraced(function* openPhysicalSession(
+  config: ConnectorSessionConfig,
+  concurrency: number,
+  streamConcurrency: number,
+  login: ReturnType<typeof makeSessionTransport>
 ) {
-  const { concurrency, streamConcurrency } =
-    yield* validateConnectorSessionConfig(config);
-
-  const auth: SessionTransportOptions["auth"] =
-    "privateKey" in config
-      ? {
-          token: makeKeyPairToken(config).pipe(
-            Effect.flatten,
-            Effect.mapError(signingError)
-          ),
-          type: "SNOWFLAKE_JWT",
-        }
-      : {
-          token: config.token,
-          type:
-            config.tokenType === "KEYPAIR_JWT"
-              ? "SNOWFLAKE_JWT"
-              : (config.tokenType ?? "OAUTH"),
-        };
-
-  const transport = yield* makeSessionTransport({ ...config, auth });
+  const transport = yield* login;
   const { transformQueryNames, transformResultNames } = config;
   const { binaryMode, resultCodecs } = config;
 
   const arrowParts = (result: SessionArrowResult) =>
     openArrowParts(result, binaryMode);
 
-  const connectorCodecs = (result: SessionArrowResult) =>
-    prepareColumnCodecs(result.columns, resultCodecs).pipe(
-      // oxlint-disable-next-line promise/prefer-await-to-callbacks -- Remap a typed Effect error.
-      Effect.mapError((error) => resultValueError(result.queryId, error))
-    );
-
-  const positionalArrowRows = (result: SessionArrowResult, limit: number) =>
-    Effect.gen(function* openPositionalArrow() {
+  const arrowRows = <A>(
+    result: SessionArrowResult,
+    limit: number,
+    project: Project<A>,
+    options?: ConnectorQueryOptions
+  ) =>
+    Effect.gen(function* openArrowRows() {
       const plan = yield* arrowParts(result);
-      const codecs = yield* connectorCodecs(result);
+
+      const { names, codecs } = yield* prepareProjection(
+        result.columns,
+        project === named ? plan.first.names : undefined,
+        options?.withoutTransforms ? undefined : transformResultNames,
+        resultCodecs
+      ).pipe(
+        Effect.mapError((error) => resultValueError(result.queryId, error))
+      );
 
       return orderedParts(plan, limit).pipe(
         Stream.zipWithIndex,
         Stream.flatMap(([part, chunkIndex]) =>
-          rowsOf(part, chunkIndex, positional, undefined, codecs)
+          rowsOf(part, chunkIndex, project, names, codecs)
         )
       );
     });
+
+  const positionalArrowRows = (result: SessionArrowResult, limit: number) =>
+    arrowRows(result, limit, positional);
 
   const positionalJsonRows = (result: SessionJsonResult) =>
     openJsonRows(
@@ -1024,27 +952,11 @@ export const make = Effect.fnUntraced(function* make(
       )
     );
 
-  const namedArrowRows = Effect.fnUntraced(function* namedArrowRows(
+  const namedArrowRows = (
     result: SessionArrowResult,
     limit: number,
     options: ConnectorQueryOptions | undefined
-  ) {
-    const plan = yield* arrowParts(result);
-
-    const projected = yield* prepareSnowflakeResultNames(
-      plan.first.names,
-      options?.withoutTransforms ? undefined : transformResultNames
-    ).pipe(Effect.mapError((error) => resultValueError(result.queryId, error)));
-
-    const codecs = yield* connectorCodecs(result);
-
-    return orderedParts(plan, limit).pipe(
-      Stream.zipWithIndex,
-      Stream.flatMap(([part, chunkIndex]) =>
-        rowsOf(part, chunkIndex, named, projected, codecs)
-      )
-    );
-  });
+  ) => arrowRows(result, limit, named, options);
 
   const collectNamed = (
     result: SessionResult,
@@ -1080,16 +992,18 @@ export const make = Effect.fnUntraced(function* make(
   const submitStream = (sql: string, binds?: readonly SnowflakeBinding[]) =>
     submit(sql, binds).pipe(Effect.tap(({ queryId }) => traceQueryId(queryId)));
 
-  return ConnectorSession.of({
+  const session: Required<ConnectorSessionService> = {
     cancelQuery: transport.cancelQuery,
     [CloseSession]: transport.close,
     describe: describeStatement,
     execute,
     getQueryStatus: transport.getQueryStatus,
-    getResultsFromQueryId: (queryId) =>
-      transport
-        .getResult(queryId)
-        .pipe(Effect.map(freezeColumns), Effect.flatMap(collectResult)),
+    getResultsFromQueryId: queryMethod("result", (queryId) =>
+      withCheckedId(transport.getResult, queryId).pipe(
+        Effect.map(freezeColumns),
+        Effect.flatMap(collectResult)
+      )
+    ),
     insertRows: insert,
     query: (sql, binds, options) =>
       submit(sql, binds).pipe(
@@ -1165,7 +1079,101 @@ export const make = Effect.fnUntraced(function* make(
         )
       ).pipe(Stream.withSpan("Snowflake.Connector.streamValues")),
     submitAsync: submitDetached,
-  });
+  };
+
+  return session;
+});
+
+/** @internal */
+export const validateConnectorSessionConfig = Effect.fnUntraced(
+  function* validateConnectorSessionConfig(input: ConnectorSessionConfig) {
+    if (!Predicate.isObject(input)) {
+      return yield* new SessionError({
+        kind: "configuration",
+        message: "Invalid Snowflake connector configuration",
+        operation: "configure",
+      });
+    }
+
+    const config = yield* Effect.try({
+      catch: () =>
+        new SessionError({
+          kind: "configuration",
+          message: "Could not read Snowflake connector options",
+          operation: "configure",
+        }),
+      try: (): ConnectorSessionConfig => ({ ...input }),
+    });
+
+    const settings = yield* validateSessionSettings(config);
+
+    if (![undefined, "copy", "view"].includes(config.binaryMode)) {
+      return yield* new SessionError({
+        kind: "configuration",
+        message: "Snowflake binaryMode must be copy or view",
+        operation: "configure",
+      });
+    }
+
+    if (
+      [
+        config.transformQueryNames,
+        config.transformResultNames,
+        config.resultCodecs,
+      ].some((mapper) => mapper !== undefined && !Predicate.isFunction(mapper))
+    ) {
+      return yield* new SessionError({
+        kind: "configuration",
+        message:
+          "Snowflake name transformations and result codecs must be functions",
+        operation: "configure",
+      });
+    }
+
+    const concurrency = config.chunkConcurrency ?? 4;
+    const streamConcurrency = config.streamChunkConcurrency ?? 1;
+
+    if (
+      [concurrency, streamConcurrency].some(
+        (n) => !Number.isSafeInteger(n) || n < 1 || n > 64
+      )
+    ) {
+      return yield* new SessionError({
+        kind: "configuration",
+        message:
+          "Snowflake chunk concurrency must be an integer between 1 and 64",
+        operation: "configure",
+      });
+    }
+
+    const auth = yield* sessionAuth(config);
+
+    const acquire = openPhysicalSession(
+      config,
+      concurrency,
+      streamConcurrency,
+      makeSessionTransport({ ...config, auth }, settings)
+    );
+
+    const { transformQueryNames, transformResultNames } = config;
+
+    return {
+      acquire,
+      concurrency,
+      naming: { transformQueryNames, transformResultNames },
+      streamConcurrency,
+    };
+  }
+);
+
+/** Open a single scoped connector session using the supplied Effect HttpClient. */
+export const make = Effect.fnUntraced(function* make(
+  config: ConnectorSessionConfig
+) {
+  const { acquire } = yield* validateConnectorSessionConfig(config);
+  const session: ConnectorSessionService = yield* acquire;
+
+  return session;
 });
 
 export const layerWithHttpClient = (config: ConnectorSessionConfig) =>
@@ -1175,18 +1183,18 @@ export const layerWithHttpClient = (config: ConnectorSessionConfig) =>
 export const cancelQuery = (queryId: string) =>
   validateQueryUuid(queryId, "cancel").pipe(
     Effect.flatMap((id) =>
-      ConnectorSession.use(
-        (session) =>
-          session.cancelQuery?.(id) ??
-          Effect.fail(
-            new SessionError({
-              kind: "unsupported",
-              message:
-                "The supplied Snowflake session does not support cancellation by query ID",
-              operation: "cancel",
-              queryId: id,
-            })
-          )
+      ConnectorSession.use((session) =>
+        session.cancelQuery
+          ? withCheckedId(session.cancelQuery, id, session)
+          : Effect.fail(
+              new SessionError({
+                kind: "unsupported",
+                message:
+                  "The supplied Snowflake session does not support cancellation by query ID",
+                operation: "cancel",
+                queryId: id,
+              })
+            )
       )
     )
   );
@@ -1209,17 +1217,17 @@ export const describe = (sql: string, binds?: readonly SnowflakeBinding[]) =>
 export const getQueryStatus = (queryId: string) =>
   validateQueryUuid(queryId).pipe(
     Effect.flatMap((id) =>
-      ConnectorSession.use(
-        (session) =>
-          session.getQueryStatus?.(id) ??
-          Effect.fail(
-            new SessionError({
-              kind: "unsupported",
-              message:
-                "The supplied Snowflake session does not support query status",
-              operation: "status",
-            })
-          )
+      ConnectorSession.use((session) =>
+        session.getQueryStatus
+          ? withCheckedId(session.getQueryStatus, id, session)
+          : Effect.fail(
+              new SessionError({
+                kind: "unsupported",
+                message:
+                  "The supplied Snowflake session does not support query status",
+                operation: "status",
+              })
+            )
       )
     )
   );
@@ -1228,17 +1236,17 @@ export const getQueryStatus = (queryId: string) =>
 export const getResultsFromQueryId = (queryId: string) =>
   validateQueryUuid(queryId, "result").pipe(
     Effect.flatMap((id) =>
-      ConnectorSession.use(
-        (session) =>
-          session.getResultsFromQueryId?.(id) ??
-          Effect.fail(
-            new SessionError({
-              kind: "unsupported",
-              message:
-                "The supplied Snowflake session does not support result retrieval by query ID",
-              operation: "result",
-            })
-          )
+      ConnectorSession.use((session) =>
+        session.getResultsFromQueryId
+          ? withCheckedId(session.getResultsFromQueryId, id, session)
+          : Effect.fail(
+              new SessionError({
+                kind: "unsupported",
+                message:
+                  "The supplied Snowflake session does not support result retrieval by query ID",
+                operation: "result",
+              })
+            )
       )
     )
   );

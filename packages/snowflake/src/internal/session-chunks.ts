@@ -1,5 +1,6 @@
 import {
   Channel,
+  Context,
   Duration,
   Effect,
   Option,
@@ -9,6 +10,7 @@ import {
   Sink,
   Stream,
 } from "effect";
+import { constUndefined } from "effect/Function";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { maxArrowBytes } from "./arrow.ts";
@@ -206,12 +208,75 @@ const normalizeHeaders = (
   return headers;
 };
 
-const collectBytes = (
+// Count decompressed storage bytes from the first block up to ordered
+// delivery. Consumers own delivered values. This budget is local to a read.
+const ChunkWindow = Context.Reference<{ remaining: number } | undefined>(
+  "@rc312/snowflake/ChunkWindow",
+  { defaultValue: constUndefined }
+);
+
+export const chunkTail = <A>(
+  chunks: readonly SessionChunk[],
+  decode: (
+    bytes: Uint8Array,
+    expectedRows: number,
+    chunkIndex: number
+  ) => Effect.Effect<A, SessionError>,
+  concurrency: number,
+  limit = maxArrowBytes
+) =>
+  Stream.suspend(() => {
+    const window = { remaining: limit };
+
+    let largest = 1;
+
+    for (const chunk of chunks) {
+      largest = Math.max(
+        largest,
+        chunk.uncompressedSize ?? chunk.compressedSize ?? 0
+      );
+    }
+
+    // Size metadata is advisory. Reduce parallelism for large chunks, then
+    // enforce the true aggregate on the stream even when sizes are omitted.
+    const parallel = Math.max(
+      1,
+      Math.min(concurrency, Math.floor(limit / largest))
+    );
+
+    return Stream.fromArray(chunks).pipe(
+      Stream.zipWithIndex,
+      Stream.mapEffect(
+        ([chunk, index]) =>
+          chunk.download.pipe(
+            Effect.flatMap((bytes) => {
+              const size = bytes.byteLength;
+
+              return decode(bytes, chunk.rowCount, index + 1).pipe(
+                Effect.map((value) => ({ size, value }))
+              );
+            })
+          ),
+        { concurrency: parallel }
+      ),
+      Stream.map(({ size, value }) => {
+        window.remaining += size;
+
+        return value;
+      }),
+      Stream.provideService(ChunkWindow, window)
+    );
+  });
+
+const collectBytes = Effect.fnUntraced(function* collectBytes(
   source: Stream.Stream<Uint8Array, SessionError>,
   queryId: string,
   limit: number
-) =>
-  source.pipe(
+) {
+  const window = yield* ChunkWindow;
+  let retained = 0;
+
+  return yield* source.pipe(
     Stream.runFoldEffect(
       () => ({ blocks: new Array<Uint8Array>(), bytes: 0 }),
       (collected, block) => {
@@ -224,6 +289,20 @@ const collectBytes = (
               "Snowflake result chunk exceeded its byte limit"
             )
           );
+        }
+
+        if (window !== undefined) {
+          if (block.byteLength > window.remaining) {
+            return Effect.fail(
+              chunkError(
+                queryId,
+                "Snowflake prefetched chunks exceeded the byte limit. Lower chunk concurrency."
+              )
+            );
+          }
+
+          window.remaining -= block.byteLength;
+          retained += block.byteLength;
         }
 
         collected.blocks.push(block);
@@ -245,8 +324,17 @@ const collectBytes = (
       }
 
       return output;
-    })
+    }),
+    Effect.onError(() =>
+      Effect.sync(() => {
+        // Release partial downloads before a transient failure retries.
+        if (window !== undefined) {
+          window.remaining += retained;
+        }
+      })
+    )
   );
+});
 
 const signature = Sink.fold(
   () => ({ blocks: new Array<Uint8Array>(), bytes: 0 }),
@@ -466,7 +554,7 @@ export const prepareChunks = Effect.fnUntraced(function* prepareChunks(
   const sessionOrigin = new URL(origin);
   const hasSecretHeaders = Object.keys(headers).length > 0;
 
-  for (const descriptor of descriptors) {
+  for (const [index, descriptor] of descriptors.entries()) {
     const { compressedSize, rowCount, uncompressedSize } = descriptor;
     const url = secureUrl(descriptor.url, sessionOrigin, hasSecretHeaders);
 
@@ -486,6 +574,16 @@ export const prepareChunks = Effect.fnUntraced(function* prepareChunks(
         fetchOverride,
         queryId,
         rowCount
+      ).pipe(
+        Effect.mapError(
+          // oxlint-disable-next-line promise/prefer-await-to-callbacks -- This maps the typed failure channel.
+          (error) =>
+            new SessionError({
+              ...error,
+              chunkIndex: index + 1,
+              message: error.message,
+            })
+        )
       ),
       rowCount,
       uncompressedSize,

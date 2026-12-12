@@ -364,6 +364,30 @@ const loadMigration = ([id, name, load]: ResolvedMigration) =>
     )
   );
 
+const validateMetadata = (entries: readonly ResolvedMigration[]) => {
+  if (!Array.isArray(entries)) {
+    return Effect.fail(badState("Migration loader must return an array"));
+  }
+
+  for (const entry of entries) {
+    if (
+      !Array.isArray(entry) ||
+      !Number.isSafeInteger(entry[0]) ||
+      entry[0] <= 0 ||
+      !Predicate.isString(entry[1]) ||
+      !Effect.isEffect(entry[2])
+    ) {
+      return Effect.fail(
+        badState(
+          "Migration metadata requires a positive safe integer ID, string name and loader effect"
+        )
+      );
+    }
+  }
+
+  return Effect.void;
+};
+
 const runner = <R>(
   options: SnowflakeMigratorOptions<R>
 ): Effect.Effect<
@@ -388,16 +412,13 @@ const runner = <R>(
     }
 
     const current = yield* options.loader;
+    yield* validateMetadata(current);
 
     if (new Set(current.map(([id]) => id)).size !== current.length) {
       return yield* new MigrationError({
         kind: "Duplicates",
         message: "Found duplicate migration ids",
       });
-    }
-
-    if (current.some(([id]) => !Number.isSafeInteger(id) || id <= 0)) {
-      return yield* badState("Migration ids must be positive safe integers");
     }
 
     // Verify the client can reserve a session before performing any DDL.
@@ -670,16 +691,7 @@ export const audit = <R = never>(
     const tables = yield* migrationTables(options.table);
     const available = yield* options.loader;
 
-    if (
-      available.some(
-        ([id, name]) =>
-          !Number.isSafeInteger(id) || id <= 0 || !Predicate.isString(name)
-      )
-    ) {
-      return yield* badState(
-        "Migration metadata requires a positive safe integer ID and a string name"
-      );
-    }
+    yield* validateMetadata(available);
 
     const client = yield* SqlClient.SqlClient;
     const sql = client.withoutTransforms();

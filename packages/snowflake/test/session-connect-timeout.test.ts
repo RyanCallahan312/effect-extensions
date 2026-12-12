@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Deferred, Effect, Fiber, Redacted } from "effect";
+import { Clock, Deferred, Effect, Fiber, Redacted } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
@@ -179,7 +179,7 @@ test("times out physical credential acquisition and classifies it as a SQL conne
   );
 });
 
-test("shares one connect deadline across credential resolution and the login response body", async () => {
+test("shares one monotonic connect deadline across credentials and the response body even with a frozen wall clock", async () => {
   await Effect.runPromise(
     Effect.gen(function* checkLoginBodyDeadline() {
       const bodyStarted = yield* Deferred.make<AbortSignal>();
@@ -207,9 +207,16 @@ test("shares one connect deadline across credential resolution and the login res
         })
       );
 
+      const clock = yield* Clock.Clock;
+
       const running = yield* Effect.forkChild(
         make({ ...config, token }).pipe(
           Effect.scoped,
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeNanos: Effect.succeed(0n),
+            currentTimeNanosUnsafe: () => 0n,
+          }),
           Effect.provideService(HttpClient.HttpClient, http)
         )
       );
@@ -218,11 +225,11 @@ test("shares one connect deadline across credential resolution and the login res
       yield* TestClock.adjust("750 millis");
       const signal = yield* Deferred.await(bodyStarted);
       yield* TestClock.adjust("250 millis");
+      assert.equal(signal.aborted, true);
       const failure = yield* Effect.flip(Fiber.join(running));
       assert.equal(failure.operation, "login");
       assert.equal(failure.timedOut, true);
       assert.equal(failure.requestId, undefined);
-      assert.equal(signal.aborted, true);
       assert.deepEqual(paths, [loginPath]);
     }).pipe(Effect.provide(TestClock.layer()))
   );

@@ -1,6 +1,7 @@
 import { Context, Effect, Predicate, Schema } from "effect";
 import { constVoid } from "effect/Function";
 
+import { isUint8Array } from "../bindings.ts";
 import type {
   SnowflakeColumn,
   SnowflakeColumnCodec,
@@ -26,6 +27,24 @@ export class SnowflakeValueError extends Schema.TaggedError<
 
 export type ResultNameTransform = (name: string) => string;
 
+/** All column callbacks are synchronous. Observe native Promise rejection
+ * without calling an arbitrary thenable or propagating application errors. */
+export const synchronous = <A>(value: A): A => {
+  if (Predicate.isPromiseLike(value)) {
+    if (
+      value instanceof Promise ||
+      Object.prototype.toString.call(value) === "[object Promise]"
+    ) {
+      // oxlint-disable-next-line promise/prefer-await-to-then, promise/spec-only -- Use the standard intrinsic in this synchronous callback boundary.
+      void Promise.prototype.then.call(value, undefined, constVoid);
+    }
+
+    throw new TypeError("Snowflake column callbacks must be synchronous.");
+  }
+
+  return value;
+};
+
 const ResultCodecsEnabled = Context.Reference(
   "@rc312/snowflake/ResultCodecsEnabled",
   {
@@ -44,6 +63,15 @@ export const resultCodecError = (columnIndex: number, rowIndex?: number) =>
     message: "Snowflake result codec failed.",
     operation: "decode",
     ...(rowIndex !== undefined && { rowIndex }),
+  });
+
+export const badCell = (rowIndex: number, columnIndex: number) =>
+  new SnowflakeValueError({
+    columnIndex,
+    decodeSource: "wire",
+    message: "Snowflake cell does not match its column type.",
+    operation: "decode",
+    rowIndex,
   });
 
 export const locateSqlApiDecodeError = (
@@ -77,7 +105,7 @@ export const prepareColumnCodecs = (
     for (const [index, column] of columns.entries()) {
       const codec = yield* Effect.try({
         catch: () => resultCodecError(index),
-        try: () => select(Object.freeze({ ...column }), index),
+        try: () => synchronous(select(Object.freeze({ ...column }), index)),
       });
 
       if (codec !== undefined && !Predicate.isFunction(codec)) {
@@ -92,32 +120,38 @@ export const prepareColumnCodecs = (
   });
 };
 
+const isResultContainer = (value: Exclude<SnowflakeValue, null>) => {
+  const prototype = Object.getPrototypeOf(value);
+
+  // Accept ordinary and null-prototype records, including other realms.
+  if (prototype === null || Object.getPrototypeOf(prototype) === null) {
+    return true;
+  }
+
+  if (Object.prototype.toString.call(value) !== "[object Map]") {
+    return false;
+  }
+
+  // A user-provided Symbol.toStringTag cannot substitute for Map slots.
+  Map.prototype.has.call(value, "");
+
+  return true;
+};
+
 export const applyColumnCodec = (
   codec: SnowflakeColumnCodec,
   value: Exclude<SnowflakeValue, null>
 ) => {
-  const decoded = codec(value);
-
-  if (Predicate.isPromiseLike(decoded)) {
-    if (
-      decoded instanceof Promise ||
-      Object.prototype.toString.call(decoded) === "[object Promise]"
-    ) {
-      // Observe a native rejected Promise without invoking an arbitrary thenable.
-      // oxlint-disable-next-line promise/prefer-await-to-then, promise/spec-only -- Use the standard intrinsic in this synchronous codec boundary.
-      void Promise.prototype.then.call(decoded, undefined, constVoid);
-    }
-
-    throw new TypeError("Snowflake column codecs must be synchronous.");
-  }
+  const decoded = synchronous(codec(value));
 
   if (
     decoded === undefined ||
     Predicate.isSymbol(decoded) ||
     Predicate.isFunction(decoded) ||
-    decoded instanceof Date ||
     (Predicate.isObject(decoded) &&
-      Object.prototype.toString.call(decoded) === "[object Date]")
+      !Array.isArray(decoded) &&
+      !isUint8Array(decoded) &&
+      !isResultContainer(decoded))
   ) {
     throw new TypeError(
       "Snowflake column codec returned an unsupported value."
@@ -161,7 +195,7 @@ export const prepareSnowflakeResultNames = (
             message: "Snowflake result name transform failed.",
             operation: "decode",
           }),
-        try: () => transformResultNames(name),
+        try: () => synchronous(transformResultNames(name)),
       });
 
       if (!Predicate.isString(mapped)) {
@@ -187,3 +221,20 @@ export const prepareSnowflakeResultNames = (
 
     return prepared;
   });
+
+/** A result has one projection, independent of chunk, batch or page boundaries. */
+export const prepareProjection = Effect.fnUntraced(function* prepareProjection(
+  columns: readonly SnowflakeColumn[],
+  names: readonly string[] | undefined,
+  transformResultNames?: ResultNameTransform,
+  resultCodecs?: SnowflakeResultCodecs
+) {
+  const projected =
+    names === undefined
+      ? undefined
+      : yield* prepareSnowflakeResultNames(names, transformResultNames);
+
+  const codecs = yield* prepareColumnCodecs(columns, resultCodecs);
+
+  return { codecs, names: projected };
+});

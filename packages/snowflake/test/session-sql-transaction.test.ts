@@ -132,6 +132,23 @@ test(
         );
 
         assert.equal(rolledBack, "undo");
+
+        // The SQL wrapper owns afterCommit even when the body also uses
+        // the lower-level connector. A failed body discards its callbacks.
+        const failed = yield* Effect.flip(
+          sql.withTransaction(
+            Effect.gen(function* mixedTransaction() {
+              yield* raw.query("mixed-transaction");
+              yield* sql.afterCommit(
+                raw.query("unexpected").pipe(Effect.asVoid, Effect.orDie)
+              );
+
+              return yield* Effect.fail("undo-mixed");
+            })
+          )
+        );
+
+        assert.equal(failed, "undo-mixed");
       }).pipe(Effect.provide(layer))
     );
 
@@ -149,6 +166,9 @@ test(
     assert.deepEqual(queries.slice(7), [
       "BEGIN TRANSACTION",
       "raw-transaction",
+      "ROLLBACK",
+      "BEGIN TRANSACTION",
+      "mixed-transaction",
       "ROLLBACK",
     ]);
     assert.equal(logins, 1);

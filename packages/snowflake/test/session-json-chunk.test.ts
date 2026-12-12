@@ -174,6 +174,14 @@ test(
     await session.close();
     assert.equal(detached.format, "json");
     assert.equal(detached.numRows, 4);
+    const [batch] = detached.batches;
+    assert.ok(batch);
+    assert.throws(() => batch.get(0, -1), RangeError);
+    assert.throws(() => batch.get(0.5, 0), RangeError);
+    // @ts-expect-error JavaScript callers can supply array property names.
+    assert.throws(() => batch.get(0, "constructor"), RangeError);
+    // @ts-expect-error Invalid column access must not return the array length.
+    assert.throws(() => batch.get(0, "length"), RangeError);
     assert.deepEqual(detached.names, ["ID", "OBJ"]);
     assert.deepEqual(detached.columns, columns);
     assert.ok(Object.isFrozen(detached.columns));

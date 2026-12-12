@@ -102,6 +102,47 @@ const fixture = (
   return { layer, trace };
 };
 
+test("wire failures retain the external chunk and lazy cell coordinates", async () => {
+  const corrupted = Uint8Array.from(bytes);
+  const index = bytes.lastIndexOf("snow");
+  assert.ok(index !== -1);
+  corrupted[index] = 255;
+
+  const { layer } = fixture(arrow, false, () =>
+    Promise.resolve(new Response(corrupted))
+  );
+
+  await Effect.runPromise(
+    Effect.gen(function* checkDecodeLocation() {
+      const session = yield* ConnectorSession;
+      const error = yield* Effect.flip(session.queryValues("SELECT fixture"));
+      assert.equal(error.operation, "decode");
+      assert.equal(error.decodeSource, "wire");
+      assert.equal(error.chunkIndex, 1);
+      assert.equal(error.batchIndex, 0);
+      assert.equal(error.rowIndex, 0);
+      assert.equal(error.columnIndex, 4);
+    }).pipe(Effect.provide(layer))
+  );
+});
+
+test("an unsuccessful chunk download retains its index and HTTP status", async () => {
+  const { layer } = fixture(arrow, false, () =>
+    Promise.resolve(new Response(null, { status: 403 }))
+  );
+
+  await Effect.runPromise(
+    Effect.gen(function* checkDownloadLocation() {
+      const session = yield* ConnectorSession;
+      const error = yield* Effect.flip(session.queryValues("SELECT fixture"));
+      assert.equal(error.operation, "chunk");
+      assert.equal(error.status, 403);
+      assert.equal(error.queryId, queryId);
+      assert.equal(error.chunkIndex, 1);
+    }).pipe(Effect.provide(layer))
+  );
+});
+
 test("Arrow IPC bytes survive pool scope close and bypass named decoding", async () => {
   const { layer, trace } = fixture(arrow, true);
 
@@ -245,7 +286,7 @@ for (const { data, kind, downloaded, description } of [
   });
 }
 
-const oversizedRecord = (target: "body" | "buffer") => {
+const malformedRecord = (target: "body" | "buffer" | "missing") => {
   const changed = Buffer.from(bytes);
   const recordStart = 8 + changed.readInt32LE(4);
   const metadataStart = recordStart + 8;
@@ -260,11 +301,18 @@ const oversizedRecord = (target: "body" | "buffer") => {
 
   let length = metadata.field(message, 3, 8);
 
-  if (target === "buffer") {
+  if (target !== "body") {
     const header = metadata.reference(message, 2);
     assert.ok(header !== null);
     const buffers = metadata.vector(metadata.table(header), 2, 16);
     assert.ok(buffers.count > 0);
+
+    if (target === "missing") {
+      metadata.view.setUint32(buffers.start - 4, 0, true);
+
+      return changed;
+    }
+
     length = buffers.start + 8;
   }
 
@@ -278,8 +326,9 @@ const corruptFrames = [
   { data: bytes.subarray(0, 10), name: "truncated message metadata" },
   { data: bytes.subarray(0, -9), name: "truncated record body" },
   { data: bytes.subarray(0, -1), name: "partial end-of-stream frame" },
-  { data: oversizedRecord("body"), name: "oversized declared record body" },
-  { data: oversizedRecord("buffer"), name: "oversized declared record buffer" },
+  { data: malformedRecord("body"), name: "oversized declared record body" },
+  { data: malformedRecord("buffer"), name: "oversized declared record buffer" },
+  { data: malformedRecord("missing"), name: "missing record buffers" },
 ];
 
 const replayFailure = (data: Uint8Array, raw: boolean) => {

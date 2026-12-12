@@ -406,7 +406,7 @@ const paid = await session.transaction(
 );
 ```
 
-Use DML and reads in a transaction. Snowflake implicitly commits on DDL and has no savepoints. A nested `sql.withTransaction` fails before running its body. An uncertain COMMIT outcome retires the session and propagates the error. Reconcile the write using application data before attempting it again. [Snowflake transaction semantics](https://docs.snowflake.com/en/sql-reference/transactions)
+Use DML and reads in a transaction. Snowflake implicitly commits on DDL and has no savepoints. A nested `sql.withTransaction` fails before running its body. Use `sql.withTransaction` for `sql.afterCommit` callbacks. A lower-level connector transaction alone can run them before commit. An uncertain COMMIT outcome retires the session and propagates the error. Reconcile the write using application data before attempting it again. [Snowflake transaction semantics](https://docs.snowflake.com/en/sql-reference/transactions)
 
 ### Connection pools
 
@@ -506,7 +506,7 @@ The driver maps result names once per column per execution, including across SQL
 
 ## Inserting rows
 
-Use `insertRows` for a batch of application records. By default the driver submits one `INSERT INTO … VALUES` statement with a positional binding for every cell. The result is Snowflake's named DML result. The table takes one to three identifier segments in database, schema, table order. Each segment and column name is quoted after applying the optional identifier transform. Use uppercase for identifiers originally created without quotes. [Snowflake bind variables](https://docs.snowflake.com/en/sql-reference/bind-variables#insert-multiple-rows-without-using-array-binds)
+Use `insertRows` for a batch of application records. Keep a batch within 1,000,000 cells and the [estimated request size limit](./API.md#bind-and-result-types). By default the driver submits one `INSERT INTO … VALUES` statement with a positional binding for every cell. The result is Snowflake's named DML result. The table takes one to three identifier segments in database, schema, table order. Each segment and column name is quoted after applying the optional identifier transform. Use uppercase for identifiers originally created without quotes. [Snowflake bind variables](https://docs.snowflake.com/en/sql-reference/bind-variables#insert-multiple-rows-without-using-array-binds)
 
 ```ts
 const insert = {

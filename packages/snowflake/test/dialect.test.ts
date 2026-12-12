@@ -12,6 +12,7 @@ import {
   applySnowflakeDialect,
   DialectNotSupportedError,
 } from "../src/dialect.ts";
+import { parseJson } from "../src/sql.ts";
 
 const sql = applySnowflakeDialect(
   Statement.make(Effect.die("compile-only test"), compiler, [], identity)
@@ -20,6 +21,46 @@ const sql = applySnowflakeDialect(
 // Use the generic constructor type to exercise the same portable surface that
 // SqlClient-based libraries see.
 const portable: Statement.Constructor = sql;
+
+test("record helpers reject SQL fragments before Effect can replace them with null", () => {
+  for (const data of [
+    parseJson('{"x":1}'),
+    sql.literal("DEFAULT"),
+    sql`${123} + 1`,
+  ]) {
+    assert.throws(() => sql.insert({ data }), /SQL fragments/u);
+    assert.throws(() => sql.update({ data }), /SQL fragments/u);
+    assert.throws(() => sql.updateValues([{ data }], "v"), /SQL fragments/u);
+  }
+
+  const single = Statement.fragment([Statement.parameter(42)]);
+  assert.deepEqual(
+    sql`INSERT INTO T ${sql.insert({ data: single })}`.compile(),
+    ['INSERT INTO T ("data") VALUES (?)', [42]]
+  );
+});
+
+test("record helpers reject additional fields and preserve missing fields as null", () => {
+  const extra = [{ a: 1 }, { a: 2, b: 3 }] as const;
+  assert.throws(() => sql.insert(extra), /first row/u);
+  assert.throws(() => sql.updateValues(extra, "v"), /first row/u);
+
+  const rows = [{ a: 1, b: 2 }, { a: 3 }] as const;
+  const insert = sql.insert(rows);
+  Reflect.set(rows[0], "a", parseJson("{}"));
+  assert.deepEqual(sql`INSERT INTO T ${insert}`.compile(), [
+    'INSERT INTO T ("a","b") VALUES (?,?),(?,?)',
+    [1, 2, 3, null],
+  ]);
+
+  const special = sql.insert([{ ["__proto__"]: "x", constructor: 1 }, {}]);
+  assert.deepEqual(sql`INSERT INTO T ${special}`.compile()[1], [
+    "x",
+    1,
+    null,
+    null,
+  ]);
+});
 
 const unrelated = () => {
   assert.fail("a branch for a different database was called");
