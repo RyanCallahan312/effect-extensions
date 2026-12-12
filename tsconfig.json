@@ -3,13 +3,7 @@
   "files": [],
   "references": [
     {
-      "path": "./packages/snowflake"
-    },
-    {
       "path": "./packages/effect-aws-imds"
-    },
-    {
-      "path": "./packages/effect-snowflake"
     },
     {
       "path": "./packages/tss-effect-serverfn"

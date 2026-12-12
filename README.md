@@ -6,12 +6,10 @@ A Bun and Turborepo workspace of Effect 4 packages.
 
 | Package | What it does | Guides |
 | --- | --- | --- |
-| [`@rc312/snowflake`](packages/snowflake) | Snowflake driver for Effect SQL and plain JavaScript, with a SQL API client and experimental Arrow connector sessions, transactions and pooling. Effect is its only peer. | [Account-free quickstart](packages/snowflake/README.md#run-the-account-free-examples) · [API](packages/snowflake/API.md) · [Roadmap](packages/snowflake/ROADMAP.md) · [Benchmarks](packages/snowflake/bench/PERFORMANCE.md) |
 | [`@rc312/effect-aws-imds`](packages/effect-aws-imds) | Effect-native client for the AWS EC2 Instance Metadata Service (IMDSv2). | [Usage & API](packages/effect-aws-imds/README.md) · [Mocked CLI example](packages/effect-aws-imds/examples/instance-info/README.md) · [Changelog](packages/effect-aws-imds/CHANGELOG.md) |
-| [`@rc312/effect-snowflake`](packages/effect-snowflake) | Effect 4 `effect/sql` `SqlClient` for Snowflake over Apache Arrow ADBC, with connection pooling, lossless type mapping, migrations, and an Arrow surface. | [Usage & API](packages/effect-snowflake/README.md) · [Examples & live E2E](packages/effect-snowflake/examples/README.md) · [Changelog](packages/effect-snowflake/CHANGELOG.md) |
 | [`@rc312/tss-effect-serverfn`](packages/tss-effect-serverfn) | Typed Effect execution and safe failure boundaries for TanStack Start server functions. | [Quick start](packages/tss-effect-serverfn/README.md) · [Usage](packages/tss-effect-serverfn/docs/usage.md) · [Composition](packages/tss-effect-serverfn/docs/composition.md) · [Examples](packages/tss-effect-serverfn/examples/README.md) · [Browser E2E](packages/tss-effect-serverfn/e2e/README.md) · [Development](packages/tss-effect-serverfn/docs/development.md) · [Changelog](packages/tss-effect-serverfn/CHANGELOG.md) |
 
-Package-specific docs, examples, and tests live inside each package directory.
+The Snowflake JavaScript and ADBC drivers, examples, and benchmarks moved to the standalone `snowflake-ts` repository.
 
 ## Requirements
 
@@ -20,7 +18,7 @@ Package-specific docs, examples, and tests live inside each package directory.
 
 ## Credential-free local workflow
 
-Default workspace checks run locally without AWS or Snowflake credentials (unit tests and example harnesses use fakes and local mocks):
+Default workspace checks use local mocks and require no AWS credentials.
 
 ```sh
 bun install          # installs dependencies and runs the Effect tsgo TypeScript patch
@@ -32,16 +30,9 @@ bun run format       # apply formatting and safe lint fixes (alias: bun run fix)
 
 You can also run individual stages with `bun run lint`, `bun run typecheck`, and `bun run test`.
 
-### Opt-in E2E suites
+### Browser E2E
 
-- **TanStack Start browser E2E (local, credential-free):** builds the `@rc312/tss-effect-serverfn` examples and runs Playwright against Vite dev and preview servers. Requires installing Chromium once; see [`packages/tss-effect-serverfn/e2e/README.md`](packages/tss-effect-serverfn/e2e/README.md).
-  ```sh
-  bun run test:e2e
-  ```
-- **Snowflake live E2E (opt-in, requires credentials & native driver):** runs against a real Snowflake account, database, schema, and warehouse. Ordinary `bun run test` never connects. See [Snowflake live E2E setup](packages/effect-snowflake/examples/README.md#live-e2e-checks).
-  ```sh
-  bun run test:e2e:snowflake
-  ```
+After [installing Chromium](packages/tss-effect-serverfn/e2e/README.md), run `bun run test:e2e` to build the TanStack Start examples and exercise them with Playwright against local Vite development and preview servers.
 
 ## Workspace structure
 
@@ -59,6 +50,6 @@ Packages are versioned and published manually with Changesets (nothing publishes
 
 1. `bun run changeset` — record a changeset and commit it with your change.
 2. `bun run version-packages` — consume changesets, bump versions, and update changelogs, then run `bun install` to refresh `bun.lock`.
-3. `bun run release` — checks and builds the workspace, tests the packed Snowflake driver with its exact minimum peer versions, then publishes through Changesets.
+3. `bun run release` — check and build the workspace, then publish through Changesets.
 
 See [`.changeset/README.md`](.changeset/README.md) for the full authoring, check, versioning, and publishing workflow.
