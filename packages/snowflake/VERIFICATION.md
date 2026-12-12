@@ -10,6 +10,10 @@ Run the commands in this file from the workspace root. See the [package README](
 - The package test checks both the version and the declaration and export snapshot. For an intentional API or version change, build the package first, run `node packages/snowflake/scripts/check-api.mjs --write`, and review the snapshot diff before release.
 - Verify the emulator workflows with `bun run test:e2e:snowflake:emulator`. Check the version, package scope and archive intended for review against the release plan.
 
+## Migration compatibility
+
+To check an ADBC upgrade, build both packages with `bun run --cwd packages/effect-snowflake build` and `bun run --cwd packages/snowflake build`. Then run `uv run --script packages/snowflake/e2e/migrator-adbc.py`. This optional check loads native Snowflake ADBC 1.11.0 from its Python wheel. It covers lock contention in both directions, expired leases, numeric ordering, idempotent upgrade and owner replacement after partial DDL. The fixture supplies `CURRENT_SESSION()` for the predecessor's single connection. A live warehouse is still needed to establish concurrent UPDATE behavior. See [migration history](MIGRATION.md#preserve-migration-history) for the downgrade caveat.
+
 ## Account-free end-to-end tests
 
 Run `bun run test:e2e:snowflake:api` for the public API workflows. One loopback Fakesnow server checks actual login and lease reuse, a read-only migration ledger audit, preflight rejection of malformed migration metadata, a real migration and idempotent rerun, exact materialized values, and a CSV load seeded by the Python connector. Each client uses synthetic credentials. The full suite runs these workflows as well.

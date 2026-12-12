@@ -46,24 +46,28 @@ test("isolates Promise Fetch overrides and sends SQL API credentials only to its
   );
 });
 
-test("a pool Fetch override reaches lease callbacks and signed chunks without leaking session credentials", async (context) => {
+test("a pool routes trusted origins without leaking session credentials and blocks unlisted storage locally", async (context) => {
   const paths: string[] = [];
+  const blocked: string[] = [];
 
-  const fetch: typeof globalThis.fetch = async (input, init) => {
+  const storageFetch: typeof globalThis.fetch = (input, init) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     paths.push(url.pathname);
+    assert.equal(url.host, "storage.example.test");
+    assert.equal(url.search, "?signature=a%2Bb");
+    assert.equal(init?.credentials, "omit");
+    assert.equal(request.redirect, "manual");
+    assert.equal(request.headers.get("authorization"), null);
+    assert.equal(request.headers.get("cookie"), null);
 
-    if (url.pathname === "/chunk") {
-      assert.equal(url.host, "storage.example.test");
-      assert.equal(url.searchParams.get("signature"), "fixture");
-      assert.equal(init?.credentials, "omit");
-      assert.equal(request.redirect, "manual");
-      assert.equal(request.headers.get("authorization"), null);
+    return Promise.resolve(new Response('["9007199254740993"]'));
+  };
 
-      return new Response('["9007199254740993"]');
-    }
-
+  const warehouseFetch: typeof globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    paths.push(url.pathname);
     assert.equal(url.host, "gateway.example.test");
     assert.equal(init?.credentials, "omit");
     assert.equal(request.redirect, "error");
@@ -86,13 +90,16 @@ test("a pool Fetch override reaches lease callbacks and signed chunks without le
 
     const { sqlText } = await request.json();
 
-    if (sqlText === "SELECT 42") {
+    if (sqlText === "SELECT 42" || sqlText === "SELECT blocked") {
       return Response.json({
         data: {
           chunks: [
             {
               rowCount: 1,
-              url: "https://storage.example.test/chunk?signature=fixture",
+              url:
+                sqlText === "SELECT 42"
+                  ? "https://storage.example.test/chunk?signature=a%2Bb"
+                  : "https://storage.example.test.evil.invalid/chunk?signature=secret",
             },
           ],
           queryId,
@@ -118,9 +125,25 @@ test("a pool Fetch override reaches lease callbacks and signed chunks without le
     });
   };
 
+  const routes = new Map([
+    ["https://gateway.example.test", warehouseFetch],
+    ["https://storage.example.test", storageFetch],
+  ]);
+
   const pool = await openPool({
     account: "fixture",
-    fetch,
+    fetch(input, init) {
+      const { origin } = new URL(input instanceof Request ? input.url : input);
+      const send = routes.get(origin);
+
+      if (!send) {
+        blocked.push(origin);
+
+        return Promise.resolve(new Response(null, { status: 403 }));
+      }
+
+      return send(input, init);
+    },
     host: "gateway.example.test",
     token: "fixture-credential",
     username: "fixture",
@@ -131,6 +154,11 @@ test("a pool Fetch override reaches lease callbacks and signed chunks without le
   const rows = await pool.transaction((tx) => tx.queryValues("SELECT 42"));
 
   assert.deepEqual(rows, [[9_007_199_254_740_993n]]);
+  await assert.rejects(pool.queryValues("SELECT blocked"), {
+    operation: "chunk",
+    status: 403,
+  });
+  assert.deepEqual(blocked, ["https://storage.example.test.evil.invalid"]);
   await pool.close();
 
   assert.deepEqual(paths, [
@@ -138,6 +166,7 @@ test("a pool Fetch override reaches lease callbacks and signed chunks without le
     "/queries/v1/query-request",
     "/queries/v1/query-request",
     "/chunk",
+    "/queries/v1/query-request",
     "/queries/v1/query-request",
     "/session",
   ]);

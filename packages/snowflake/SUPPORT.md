@@ -21,6 +21,36 @@ Set `host` to a trusted DNS name or a loopback emulator. It changes where reques
 
 Treat the custom HTTP client as part of the trusted boundary. Preserve abort signals, request headers and body bytes, reject credentialed redirects, and avoid URL rewriting for signed storage requests. The built-in Fetch transport sets credentialed requests to reject redirects and omit ambient cookies. Signed chunk requests use their own destination and headers. Runtime and Snowflake account policy determine which proxy and private endpoint topologies work in deployment.
 
+To restrict a pool to trusted destinations, replace the gateway hostname and storage origin with values for your deployment. Pass separate Fetch implementations if storage uses a different proxy. An unlisted origin receives a local 403 before any network call. The driver skips retries for that storage response. Keep signed URLs out of logs.
+
+```js
+import { openPool } from "@rc312/snowflake/session-js";
+
+export function openRestrictedPool(
+  config,
+  warehouseFetch = fetch,
+  storageFetch = fetch
+) {
+  const host = "gateway.example.test";
+  const routes = new Map([
+    [`https://${host}`, warehouseFetch],
+    ["https://storage.example.test", storageFetch],
+  ]);
+
+  return openPool({
+    ...config,
+    host,
+    fetch(input, init) {
+      const { origin } = new URL(input instanceof Request ? input.url : input);
+      const send = routes.get(origin);
+      return send
+        ? send(input, init)
+        : Promise.resolve(new Response(null, { status: 403 }));
+    },
+  });
+}
+```
+
 On Node, the optional `@rc312/snowflake/key-pair-node` entry point loads encrypted RSA PKCS#8 PEM into the existing portable signer. See the [credentials and deployment guide](./SDK-COVERAGE.md#loading-encrypted-pkcs8-on-node) for usage and account prerequisites.
 
 ## Troubleshooting checklist

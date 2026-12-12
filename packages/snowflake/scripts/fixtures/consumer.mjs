@@ -562,7 +562,10 @@ export const verifyPacked = async (load, mode) => {
     if (data.LOGIN_NAME === "pool-fixture") {
       assert.equal(request.headers.get("Authorization"), null);
       assert.equal(data.AUTHENTICATOR, "PROGRAMMATIC_ACCESS_TOKEN");
-      assert.equal(data.TOKEN, "fixture-pat");
+      assert.equal(
+        data.TOKEN,
+        poolLogins === 1 ? "rotated-fixture-pat" : "fixture-pat"
+      );
       assert.equal(Object.hasOwn(data, "PASSWORD"), false);
       assert.equal(
         data.SESSION_PARAMETERS.PYTHON_CONNECTOR_QUERY_RESULT_FORMAT,
@@ -1445,7 +1448,9 @@ export const verifyPacked = async (load, mode) => {
           assert.ok(signal instanceof AbortSignal && !signal.aborted);
           patCalls += 1;
 
-          return Promise.resolve("fixture-pat");
+          return Promise.resolve(
+            patCalls === 1 ? "fixture-pat" : "rotated-fixture-pat"
+          );
         },
         tokenType: "PROGRAMMATIC_ACCESS_TOKEN",
         transformResultNames: (name) => name.toLowerCase(),
