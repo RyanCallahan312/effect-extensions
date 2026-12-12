@@ -46,6 +46,17 @@ const checkTextId = (row, ordinal) => {
   );
 };
 
+/** Time the first delivered row or batch, independently of final consumption. */
+export const deliveryTimer = () => ({
+  elapsed() {
+    return performance.now() - this.start;
+  },
+  markFirst() {
+    this.firstMs ??= this.elapsed();
+  },
+  start: performance.now(),
+});
+
 export const measure = async (
   workload,
   consume,
@@ -63,12 +74,11 @@ export const measure = async (
   const memoryTimer = setInterval(sampleMemory, 20);
   const hash = createHash("sha256");
   let rows = 0;
-  let firstRowMs;
-  const start = performance.now();
+  const delivery = deliveryTimer();
 
   try {
     await consume((row) => {
-      firstRowMs ??= performance.now() - start;
+      delivery.markFirst();
       rows += 1;
       checkId(row, rows);
       hash.update(payload(row));
@@ -78,12 +88,12 @@ export const measure = async (
         sampleMemory();
       }
     });
-    const totalMs = performance.now() - start;
+    const totalMs = delivery.elapsed();
     sampleMemory();
     assert.equal(rows, workload.rows, "unexpected row count");
 
     return {
-      firstRowMs,
+      firstRowMs: delivery.firstMs,
       peakRssDeltaMiB: (peakRss - baselineRss) / (1024 * 1024),
       rows,
       rowsPerSecond: (rows * 1000) / totalMs,

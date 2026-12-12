@@ -25,6 +25,7 @@ import {
   profileNamedRows,
 } from "./names.mjs";
 import { expectedNdjson, measureNdjson } from "./ndjson.mjs";
+import { observeBody } from "./response.mjs";
 import {
   typedArrowRow,
   typedChecksum,
@@ -60,6 +61,7 @@ let pendingPollAt;
 let pollGapMs = 0;
 let fetchHeadersMs = 0;
 let bodyReadMs = 0;
+let completedBodies = 0;
 let captureNamedBodies;
 let connectorQueryRequests = 0;
 let verifyConnectorResponse = false;
@@ -107,29 +109,30 @@ globalThis.fetch = async (input, init) => {
   const response = await hostFetch(origin + url.pathname + url.search, init);
   fetchHeadersMs += performance.now() - start;
 
-  const read = response.arrayBuffer.bind(response);
-  response.arrayBuffer = async () => {
-    const bodyStart = performance.now();
-    const bytes = await read();
-    bodyReadMs += performance.now() - bodyStart;
-
-    if (captureNamedBodies !== undefined && response.status === 200) {
-      const partition = Number(url.searchParams.get("partition"));
-      assert.ok(
-        !captureNamedBodies.has(partition),
-        "capture one response per partition"
-      );
-      captureNamedBodies.set(partition, bytes);
-    }
-
-    return bytes;
-  };
-
   if (init?.method === "GET" && response.status === 202) {
     pendingPollAt = performance.now();
   }
 
-  return response;
+  const capture = response.status === 200 ? captureNamedBodies : undefined;
+
+  return observeBody(
+    response,
+    ({ readAt, bodyAt, bytes }) => {
+      completedBodies += 1;
+      bodyReadMs += bodyAt - readAt;
+
+      if (capture) {
+        const partition = Number(url.searchParams.get("partition"));
+        assert.ok(
+          !capture.has(partition),
+          "capture one response per partition"
+        );
+        assert.ok(bytes.byteLength > 0);
+        capture.set(partition, bytes);
+      }
+    },
+    capture !== undefined
+  );
 };
 
 const api = (asyncExecution, settings = {}) =>
@@ -508,6 +511,7 @@ const sampleBlock = async (
   pollGapMs = 0;
   fetchHeadersMs = 0;
   bodyReadMs = 0;
+  completedBodies = 0;
   pendingPollAt = undefined;
 
   const samples = [];
@@ -584,6 +588,15 @@ const sampleBlock = async (
   const after = await metrics();
   const requests = after.requests - server.requests;
   const replayedRequests = after.replayedRequests - server.replayedRequests;
+
+  if (name.startsWith("sql")) {
+    assert.ok(completedBodies >= repetitions && Number.isFinite(bodyReadMs));
+    assert.equal(
+      completedBodies,
+      requests,
+      "measure every SQL API response through EOF"
+    );
+  }
 
   if (isEffectConnector(name) && !warming) {
     assert.equal(requests, repetitions, "one HTTP request per warmed query");
@@ -735,6 +748,8 @@ const profileMappedQuery = async (workload, expected) => {
   } finally {
     captureNamedBodies = undefined;
   }
+
+  assert.ok(captured.size > 0, "missing SQL API replay capture");
 
   const bodies = Array.from({ length: captured.size }, (_value, partition) => {
     const body = captured.get(partition);

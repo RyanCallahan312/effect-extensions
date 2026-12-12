@@ -11,7 +11,8 @@ import { SqlClient } from "effect/sql/SqlClient";
 import { SnowflakeTypes } from "../../effect-snowflake/dist/index.js";
 import { layer } from "../dist/session-sql.js";
 import { ConnectorSession, streamArrowIpc } from "../dist/session.js";
-import { measure, summarize, verifyPair } from "./measure.mjs";
+import { deliveryTimer, measure, summarize, verifyPair } from "./measure.mjs";
+import { observeRequest } from "./response.mjs";
 import { decimal128Reader } from "./typed.mjs";
 
 const url = new URL(process.env.CHUNKS_SNOWFLAKE_ORIGIN);
@@ -81,7 +82,7 @@ const describeServer = ({ lastQuery: sample }) => {
   };
 };
 
-globalThis.fetch = async (input, init) => {
+globalThis.fetch = (input, init) => {
   const target = new URL(input);
   assert.equal(target.host, url.host);
 
@@ -99,42 +100,14 @@ globalThis.fetch = async (input, init) => {
 
   const mark = {
     path: target.pathname,
-    requestMs: performance.now() - current.start,
     sampleId: target.searchParams.get("sample"),
   };
 
   current.requests.push(mark);
-  const response = await hostFetch(target, init);
-  mark.headersMs = performance.now() - current.start;
 
-  if (manifest) {
-    const arrayBuffer = response.arrayBuffer.bind(response);
-    response.arrayBuffer = async () => {
-      const bytes = await arrayBuffer();
-      mark.bodyMs = performance.now() - current.start;
-
-      return bytes;
-    };
-
-    return response;
-  }
-
-  assert.ok(response.body);
-
-  const body = response.body.pipeThrough(
-    new TransformStream({
-      flush() {
-        mark.bodyMs = performance.now() - current.start;
-      },
-      transform(bytes, controller) {
-        controller.enqueue(bytes);
-      },
-    })
-  );
-
-  Object.defineProperty(response, "body", { value: body });
-
-  return response;
+  return observeRequest(() => hostFetch(target, init), mark, {
+    start: current.delivery.start,
+  });
 };
 
 const requireAdbc = createRequire(
@@ -328,9 +301,8 @@ const range = (values) => {
 
 const profileFetch = async (consume) => {
   const before = await metrics();
-  const current = { requests: [], start: 0 };
+  const current = { requests: [] };
   let rows = 0;
-  let firstRowMs;
   let finalRowMs;
   trace = current;
 
@@ -338,14 +310,15 @@ const profileFetch = async (consume) => {
     const sample = await measure(
       workload,
       (accept) => {
-        current.start = performance.now();
+        const delivery = deliveryTimer();
+        current.delivery = delivery;
 
         return consume((row) => {
           rows += 1;
-          firstRowMs ??= performance.now() - current.start;
+          delivery.markFirst();
 
           if (rows === workload.rows) {
-            finalRowMs = performance.now() - current.start;
+            finalRowMs = delivery.elapsed();
           }
 
           accept(row);
@@ -382,7 +355,7 @@ const profileFetch = async (consume) => {
     chunks,
     finalRowMs,
     firstChunkBodyMs: Math.min(...chunks.map((chunk) => chunk.bodyMs)),
-    firstRowMs,
+    firstRowMs: current.delivery.firstMs,
     lastChunkBodyMs: Math.max(...chunks.map((chunk) => chunk.bodyMs)),
     manifest,
     server,
@@ -582,7 +555,7 @@ try {
       {
         diagnostics: {
           methodology:
-            "Run after throughput samples. Manifest body completion is the end of Fetch arrayBuffer(), before JSON parsing. Chunk body marks observe stream EOF after Fetch content decoding. Chunk and row marks are cumulative from consumer start; manifest headers/body ranges subtract POST submission. The fixture correlates client chunk paths with their manifest using a run identifier in each object URL. Client and server clocks are independent. Stream observers and per-row marks affect the diagnostic runs. Projection and sink use the same real Arrow results and named output, measured separately after two warmups. These measurements are independent and nonadditive.",
+            "Run after throughput samples. Manifest body completion is stream EOF, before JSON parsing. Chunk body marks observe stream EOF after Fetch content decoding. Chunk and row marks are cumulative from consumer start; manifest headers/body ranges subtract POST submission. The fixture correlates client chunk paths with their manifest using a run identifier in each object URL. Client and server clocks are independent. Stream observers and per-row marks affect the diagnostic runs. Projection and sink use the same real Arrow results and named output, measured separately after two warmups. These measurements are independent and nonadditive.",
           projection,
           timings,
         },

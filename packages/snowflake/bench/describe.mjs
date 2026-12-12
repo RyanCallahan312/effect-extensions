@@ -5,6 +5,8 @@ import { pathToFileURL } from "node:url";
 
 import { ManagedRuntime, Redacted } from "effect";
 
+import { observeBody } from "./response.mjs";
+
 const build = process.env.BENCH_DESCRIBE_BUILD;
 
 const entry = (name) =>
@@ -29,24 +31,18 @@ let capturedBody;
 
 const traceResponse = (response, trace) => {
   trace.headersAt = performance.now();
-  const read = response.arrayBuffer.bind(response);
-  Object.defineProperty(response, "arrayBuffer", {
-    value: async () => {
-      trace.readAt = performance.now();
-      const bytes = await read();
-      trace.bodyAt = performance.now();
 
-      if (trace.mode === "trace") {
+  return observeBody(
+    response,
+    ({ readAt, bodyAt, responseBytes, bytes }) => {
+      Object.assign(trace, { bodyAt, readAt, responseBytes });
+
+      if (bytes) {
         capturedBody = bytes;
       }
-
-      trace.responseBytes = bytes.byteLength;
-
-      return bytes;
     },
-  });
-
-  return response;
+    trace.mode === "trace"
+  );
 };
 
 globalThis.fetch = (input, init) => {

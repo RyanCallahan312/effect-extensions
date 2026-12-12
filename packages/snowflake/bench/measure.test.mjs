@@ -3,15 +3,64 @@ import { test } from "node:test";
 
 import { Effect, Stream } from "effect";
 
+import { createClient } from "../dist/js.js";
 import {
   consumeEffect,
   consumeJs,
+  deliveryTimer,
   measure,
   summarize,
   verifyPair,
 } from "./measure.mjs";
+import { observeBody, observeRequest } from "./response.mjs";
 
 const workload = { rows: 2 };
+
+test("delivery time is fixed by the first row or batch", () => {
+  const delivery = deliveryTimer();
+  assert.equal(delivery.firstMs, undefined);
+  delivery.markFirst();
+  const first = delivery.firstMs;
+  assert.ok(first >= 0);
+  delivery.markFirst();
+  assert.equal(delivery.firstMs, first);
+  assert.ok(first <= delivery.elapsed());
+});
+
+test("HTTP observations retain absolute and relative times through end of body", async () => {
+  const trace = {};
+  let captured;
+
+  const response = await observeRequest(
+    () => Promise.resolve(new Response("live")),
+    trace,
+    {
+      capture: (bytes) => {
+        captured = bytes;
+      },
+    }
+  );
+
+  assert.ok(trace.requestAt <= trace.headersAt);
+  assert.equal(trace.bodyAt, undefined);
+  assert.equal(captured, undefined);
+  assert.equal(await response.text(), "live");
+  assert.ok(trace.headersAt <= trace.bodyAt);
+  assert.equal(captured.toString(), "live");
+
+  const mark = {};
+
+  const replay = await observeRequest(() => new Response(captured), mark, {
+    start: trace.bodyAt,
+  });
+
+  assert.ok(mark.requestMs >= 0 && mark.requestMs <= mark.headersMs);
+  assert.equal(mark.bodyMs, undefined);
+  assert.equal(await replay.text(), "live");
+  assert.ok(mark.headersMs <= mark.bodyMs);
+  assert.equal(mark.requestAt, undefined);
+  assert.equal(trace.requestMs, undefined);
+});
 
 const fixture =
   (lastPayload = "second") =>
@@ -120,4 +169,89 @@ test("Effect and JS consumers validate identical collected and streamed rows", a
     ["js query", collection.sql],
     ["js stream", collection.sql],
   ]);
+});
+
+test("the driver consumes the observed stream and captured bytes replay exactly", async () => {
+  const body = JSON.stringify({
+    data: [["1"]],
+    resultSetMetaData: { rowType: [{ name: "ID", type: "text" }] },
+    statementHandle: "sample",
+  });
+
+  const completed = [];
+
+  const client = createClient({
+    account: "fixture",
+    fetch: () =>
+      Promise.resolve(
+        observeBody(
+          new Response(completed[0]?.bytes ?? body),
+          (sample) => completed.push(sample),
+          completed.length === 0
+        )
+      ),
+    token: "fixture",
+  });
+
+  try {
+    const expected = [{ ID: "1" }];
+    assert.deepEqual(await client.query("select 1"), expected);
+    assert.equal(completed[0].bytes.toString(), body);
+    assert.deepEqual(await client.query("select 1"), expected);
+    assert.equal(completed.length, 2);
+    assert.equal(completed[1].bytes, undefined);
+
+    for (const mark of completed) {
+      assert.equal(mark.responseBytes, Buffer.byteLength(body));
+      assert.ok(mark.readAt <= mark.bodyAt);
+    }
+  } finally {
+    await client.close();
+  }
+});
+
+test("cancelled benchmark reads propagate cancellation without reporting EOF", async () => {
+  let cancelled;
+
+  const stream = new ReadableStream({
+    cancel(reason) {
+      cancelled = reason;
+    },
+  });
+
+  const response = observeBody(new Response(stream), () =>
+    assert.fail("unexpected EOF")
+  );
+
+  await response.body.cancel("stop");
+  assert.equal(cancelled, "stop");
+});
+
+test("a partial benchmark read never records a completed body", async () => {
+  let pulls = 0;
+
+  const stream = new ReadableStream(
+    {
+      pull(controller) {
+        pulls += 1;
+
+        if (pulls === 1) {
+          controller.enqueue(Uint8Array.of(1, 2));
+        } else {
+          controller.error(new Error("fixture reset"));
+        }
+      },
+    },
+    { highWaterMark: 0 }
+  );
+
+  const observed = observeBody(
+    new Response(stream),
+    () => assert.fail("unexpected EOF"),
+    true
+  );
+
+  assert.equal(pulls, 0);
+  await assert.rejects(observed.arrayBuffer(), /fixture reset/u);
+  assert.equal(pulls, 2);
 });

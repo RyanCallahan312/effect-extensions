@@ -23,6 +23,7 @@ import { ConnectorSession, layerWithHttpClient } from "../dist/session.js";
 import { collectColumn, verifyProjection } from "./column-projection.mjs";
 import { profileIntervals } from "./interval-profile.mjs";
 import { profileJsonChunks } from "./json-chunks-profile.mjs";
+import { observeRequest } from "./response.mjs";
 import { verify } from "./typed-decode-fixture.mjs";
 import { profileTypedResult } from "./typed-result-profile.mjs";
 import { decimal128Reader } from "./typed.mjs";
@@ -148,7 +149,7 @@ const work = fixture.workloads
 
 let trace;
 
-const localFetch = async (input, init) => {
+const localFetch = (input, init) => {
   const url = new URL(input);
   const current = trace;
 
@@ -158,22 +159,10 @@ const localFetch = async (input, init) => {
   assert.equal(url.origin, storage ? origin : controlOrigin);
 
   if (current !== undefined && storage) {
-    const mark = { start: performance.now() };
+    const mark = {};
     current.objects.push(mark);
-    const response = await fetch(url, init);
-    assert.ok(response.body);
 
-    const body = response.body.pipeThrough(
-      new TransformStream({
-        flush() {
-          mark.end = performance.now();
-        },
-      })
-    );
-
-    Object.defineProperty(response, "body", { value: body });
-
-    return response;
+    return observeRequest(() => fetch(url, init), mark);
   }
 
   const sqlSubmit = url.pathname === "/queries/v1/query-request";
@@ -187,19 +176,11 @@ const localFetch = async (input, init) => {
     current.routes.push([init.method, url.pathname]);
   }
 
-  current.requestAt = performance.now();
-  const response = await fetch(origin + url.pathname + url.search, init);
-  current.headersAt = performance.now();
-  const read = response.arrayBuffer.bind(response);
-  response.arrayBuffer = async () => {
-    const bytes = await read();
-    current.bodyAt = performance.now();
-    current.capture?.(bytes);
-
-    return bytes;
-  };
-
-  return response;
+  return observeRequest(
+    () => fetch(origin + url.pathname + url.search, init),
+    current,
+    { capture: current.capture }
+  );
 };
 
 const http = FetchHttpClient.layer.pipe(
@@ -642,11 +623,11 @@ const connector = async (
       assert.equal(current.objects.length, workload.remoteChunks);
 
       const firstGet = Math.min(
-        ...current.objects.map((request) => request.start)
+        ...current.objects.map((request) => request.requestAt)
       );
 
       const lastBody = Math.max(
-        ...current.objects.map((request) => request.end)
+        ...current.objects.map((request) => request.bodyAt)
       );
 
       assert.ok(

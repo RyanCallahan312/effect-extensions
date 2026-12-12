@@ -17,6 +17,7 @@ import { readSnowflakeArrow } from "../dist/internal/arrow.js";
 // oxlint-disable-next-line anti-slop-effect/no-service-constructor-imports -- Compose the offline transport-only benchmark layer.
 import { makeSessionTransport } from "../dist/internal/session-transport.js";
 import { ConnectorSession, layerWithHttpClient } from "../dist/session.js";
+import { observeBody } from "./response.mjs";
 import { profileRowQueries } from "./row-cpu-profile.mjs";
 import { verify } from "./typed-decode-fixture.mjs";
 
@@ -268,15 +269,11 @@ export const profileTypedResult = async (
       }
 
       case "/queries/v1/query-request": {
-        const response = new Response();
-
-        response.arrayBuffer = () => {
-          bodyAt = performance.now();
-
-          return Promise.resolve(body);
-        };
-
-        return Promise.resolve(response);
+        return Promise.resolve(
+          observeBody(new Response(body), ({ bodyAt: end }) => {
+            bodyAt = end;
+          })
+        );
       }
 
       default: {

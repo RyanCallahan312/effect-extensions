@@ -9,6 +9,7 @@ import { FetchHttpClient } from "effect/http";
 import { SqlClient } from "effect/sql/SqlClient";
 
 import { poolLayerWithHttpClient } from "../dist/session-sql.js";
+import { observeRequest } from "./response.mjs";
 
 const rowsPerQuery = 250;
 const queriesPerBatch = 8;
@@ -18,7 +19,7 @@ const hostFetch = globalThis.fetch;
 
 let connectorTraces;
 
-const localFetch = async (input, init) => {
+const localFetch = (input, init) => {
   const url = new URL(input);
   assert.equal(url.origin, "https://emulator.snowflakecomputing.com");
 
@@ -37,18 +38,10 @@ const localFetch = async (input, init) => {
   assert.ok(trace);
   assert.equal(trace.requestMs, undefined);
   trace.requestId = url.searchParams.get("requestId");
-  trace.requestMs = performance.now() - trace.submittedAt;
-  const response = await hostFetch(target, init);
-  trace.headersMs = performance.now() - trace.submittedAt;
-  const arrayBuffer = response.arrayBuffer.bind(response);
-  response.arrayBuffer = async () => {
-    const bytes = await arrayBuffer();
-    trace.bodyMs = performance.now() - trace.submittedAt;
 
-    return bytes;
-  };
-
-  return response;
+  return observeRequest(() => hostFetch(target, init), trace, {
+    start: trace.submittedAt,
+  });
 };
 
 const metrics = async (query = "") => {
@@ -481,7 +474,7 @@ try {
         blocks,
         diagnostics: {
           methodology:
-            "Four counterbalanced traced batches per mode after throughput. Time starts at each query's submission to the client, before it waits for a lease. Connector request arrival at Fetch includes compilation/session work before HTTP and diagnostic SQL-body lookup. Headers and body completion use native Fetch and the consumed arrayBuffer before JSON/IPC parsing. Body-to-result includes materialization and lease release. Native ADBC exposes acquire/setup/execute-to-reader/pull-and-project/close boundaries; the execute and pull phases can include network and server work. Server wall ends at response emission, overlaps client timings, and is correlated by request only for the connector. Per-query phases overlap across queries; aggregate medians neither add to batch wall nor isolate CPU.",
+            "Four counterbalanced traced batches per mode after throughput. Time starts at each query's submission to the client, before it waits for a lease. Connector request arrival at Fetch includes compilation/session work before HTTP and diagnostic SQL-body lookup. Headers and body completion use native Fetch and stream EOF before JSON/IPC parsing. Body-to-result includes materialization and lease release. Native ADBC exposes acquire/setup/execute-to-reader/pull-and-project/close boundaries; the execute and pull phases can include network and server work. Server wall ends at response emission, overlaps client timings, and is correlated by request only for the connector. Per-query phases overlap across queries; aggregate medians neither add to batch wall nor isolate CPU.",
           results: diagnostics,
           traceBlocks,
         },

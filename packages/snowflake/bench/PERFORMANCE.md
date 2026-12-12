@@ -23,6 +23,8 @@ These timings include queueing, loopback and materialization. Overlapping handle
 
 ## Regression budgets
 
+The measurements below predate the current timing harness. New SDK reports summarize connector time divided by SDK time inside each measured pair. In the Fetch traces, body completion is the consumer’s final read. Aborting or cancelling a body leaves the completion time unset. Replay captures copy response bytes only when requested. Rerun both revisions with the same harness before comparing these fields.
+
 In each two-run comparison with a pinned SDK release, absolute completion medians varied with host conditions. The connector-to-SDK completion ratio for the 20,000-row stream moved from 0.88 to 0.94 with SDK 2.3.1 and from 0.90 to 0.97 with SDK 3.4.1. Compare candidate versus baseline using the paired ratio on the same machine. Use a 15% increase in the median ratio as the review budget for the small lookup, mixed projection, and stream completion. Use 25% for p95 because ten samples make its tail estimate much noisier. Re-run the baseline and candidate before treating a breach as a regression. Keep these as local review budgets until a dedicated runner has enough history for automatic gating.
 
 Ordered output, expected metadata and persisted state must match the verification fixtures. Review additions to the number of submissions and query payload bytes for the same workflow separately from latency. Keep process memory, CPU and short-sample tails as observations until the target host provides reproducible baselines. Fakesnow and replay isolate different work from a warehouse with external result storage, so compare the recorded conditions before attributing a change to the client.

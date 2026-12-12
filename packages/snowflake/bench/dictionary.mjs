@@ -15,6 +15,7 @@ import {
   layerWithHttpClient,
   streamArrowIpc,
 } from "../dist/session.js";
+import { observeBody } from "./response.mjs";
 import { verify } from "./typed-decode-fixture.mjs";
 
 const [directory] = process.argv.slice(2);
@@ -106,13 +107,9 @@ const localFetch = async (input, init) => {
   const response = await fetch(origin + url.pathname + url.search, init);
 
   if (current && url.pathname === "/queries/v1/query-request") {
-    const read = response.arrayBuffer.bind(response);
-    response.arrayBuffer = async () => {
-      const bytes = await read();
-      current.bodyAt = performance.now();
-
-      return bytes;
-    };
+    return observeBody(response, ({ bodyAt }) => {
+      current.bodyAt = bodyAt;
+    });
   }
 
   return response;

@@ -10,7 +10,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { SnowflakeTypes } from "../../effect-snowflake/dist/index.js";
 import { layerWithHttpClient, streamArrowIpc } from "../dist/session.js";
-import { measure, summarize, verifyPair } from "./measure.mjs";
+import { deliveryTimer, measure, summarize, verifyPair } from "./measure.mjs";
 import {
   exactIntegerReader,
   typedArrowRow,
@@ -294,17 +294,16 @@ const measureBatchDelivery = async (name, workload, expected) => {
   const batches = [];
   const phases = { batches: 0, projectionAndSinkMs: 0, pullMs: 0 };
   const cpuStart = cpuUsage();
-  const start = performance.now();
-  let firstBatchMs;
+  const delivery = deliveryTimer();
   await modes[name](
     workload,
     (batch) => {
-      firstBatchMs ??= performance.now() - start;
+      delivery.markFirst();
       batches.push(batch);
     },
     phases
   );
-  const deliveryMs = performance.now() - start;
+  const deliveryMs = delivery.elapsed();
   const deliveryCpuMs = elapsedCpuMs(cpuStart);
   assert.ok(batches.length > 0);
   let verificationCpuMs;
@@ -336,7 +335,7 @@ const measureBatchDelivery = async (name, workload, expected) => {
     batches: batches.length,
     deliveryCpuMs,
     deliveryMs,
-    firstBatchMs,
+    firstBatchMs: delivery.firstMs,
     name,
     responseBytes: after.bytes - before.bytes,
     rows: verified.rows,

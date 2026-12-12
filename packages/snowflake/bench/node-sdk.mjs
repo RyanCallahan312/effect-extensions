@@ -274,6 +274,16 @@ const run = async (driver) => {
       summary: {
         connector: summary(pairs.map(({ connector }) => connector)),
         official: summary(pairs.map(({ official }) => official)),
+        pairedRatio: summary(
+          pairs.map(({ connector, official }) => {
+            assert.ok(official.totalMs > 0 && official.firstRowMs > 0);
+
+            return {
+              firstRowMs: connector.firstRowMs / official.firstRowMs,
+              totalMs: connector.totalMs / official.totalMs,
+            };
+          })
+        ),
       },
       workload,
     });
@@ -294,8 +304,8 @@ try {
 
   const driver = await openSession({
     ...inputs,
+    parameters: { USE_CACHED_RESULT: false },
     resultFormat: "json",
-    sessionParameters: { USE_CACHED_RESULT: false },
   });
 
   try {

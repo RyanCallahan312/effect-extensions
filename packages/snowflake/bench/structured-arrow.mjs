@@ -12,6 +12,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { SnowflakeTypes } from "../../effect-snowflake/dist/index.js";
 import * as candidate from "../dist/session.js";
+import { observeRequest } from "./response.mjs";
 import { profileStructuredClient } from "./structured-client-profile.mjs";
 import { decimal128Reader } from "./typed.mjs";
 
@@ -39,7 +40,7 @@ const { AdbcDatabase, InfoCode } = await import(
 
 let current;
 
-const localFetch = async (input, init) => {
+const localFetch = (input, init) => {
   const url = new URL(input);
   assert.equal(url.origin, "https://fixture.snowflakecomputing.com");
   const target = origin + url.pathname + url.search;
@@ -49,23 +50,15 @@ const localFetch = async (input, init) => {
     return fetch(target, init);
   }
 
-  marks.requestAt = performance.now();
-
-  const response = marks.replay
-    ? new Response(bytes)
-    : await fetch(target, init);
-
-  marks.headersAt = performance.now();
-  const read = response.arrayBuffer.bind(response);
-  response.arrayBuffer = async () => {
-    const body = await read();
-    marks.bodyAt = performance.now();
-    marks.body = body;
-
-    return body;
-  };
-
-  return response;
+  return observeRequest(
+    () => (marks.replay ? new Response(bytes) : fetch(target, init)),
+    marks,
+    {
+      capture(body) {
+        marks.body = body;
+      },
+    }
+  );
 };
 
 const http = FetchHttpClient.layer.pipe(
@@ -381,6 +374,7 @@ try {
     if (mode !== "nativeAdbc") {
       phases.admissionToFetchMs = marks.requestAt - start;
       phases.fetchToHeadersMs = marks.headersAt - marks.requestAt;
+      assert.ok(marks.headersAt <= marks.bodyAt && marks.bodyAt <= end);
       phases.headersToBodyMs = marks.bodyAt - marks.headersAt;
       phases.bodyToRowsMs = end - marks.bodyAt;
       assert.equal(sha256(Buffer.from(marks.body)), workload.bodySha256);

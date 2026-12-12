@@ -210,10 +210,12 @@ export const profileNamedConnectorRows = (result, expected) => {
 };
 
 export const profileNamedRows = (bodies, expected, prepareDecoder) => {
-  // Fetch has already decompressed these bodies. Effect's Fetch response
-  // adapter runs TextDecoder and JSON.parse after reading arrayBuffer().
+  // Fetch has already decompressed these bodies. Match the driver's strict
+  // UTF-8 decoder and JSON parser after consuming the response stream.
   const parse = () =>
-    bodies.map((bytes) => JSON.parse(new TextDecoder().decode(bytes)));
+    bodies.map((bytes) =>
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    );
 
   const parsed = parse();
   const [first] = parsed;
