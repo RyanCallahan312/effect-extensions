@@ -31,5 +31,35 @@ export const effectServerFns = (): Plugin => {
     FileSystem.FileSystem.pipe(Effect.provide(NodeFileSystem.layer))
   );
 
-  return compilerPlugin(fs.readFile);
+  return {
+    ...compilerPlugin(fs.readFile),
+    configurePreviewServer({ middlewares }) {
+      // Vite 8's @polka/compression queues res.on("close") until the
+      // first write. Start needs that listener while the RPC is pending.
+      const encodings = new WeakMap<object, string>();
+      middlewares.use((request, _response, next) => {
+        const encoding = request.headers["accept-encoding"];
+
+        if (request.headers["x-tsr-serverfn"] === "true" && encoding) {
+          encodings.set(request, encoding);
+          request.headers["accept-encoding"] = "identity";
+        }
+
+        next();
+      });
+
+      // After Vite's built-ins, before Start reads the request headers.
+      return () => {
+        middlewares.use((request, _response, next) => {
+          const encoding = encodings.get(request);
+
+          if (encoding) {
+            request.headers["accept-encoding"] = encoding;
+          }
+
+          next();
+        });
+      };
+    },
+  };
 };

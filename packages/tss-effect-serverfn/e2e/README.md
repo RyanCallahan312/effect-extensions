@@ -26,6 +26,7 @@ Playwright manages four isolated servers (`reuseExistingServer: false`, configur
 ## What the suite covers
 
 - **[`basic.spec.ts`](basic.spec.ts)**:
+  - A live POST cancelled through Start's Promise API. A separate GET checks the original encoding header, request disconnect, downstream abort and one completed scope finalizer without intercepting the POST.
   - Initial SSR with JavaScript disabled (server-rendered greeting and disabled controls pre-hydration).
   - Hydration, real GET RPCs, encoded string-to-number decoding, and all five composition styles (`gen`, `pipe`, `flow`, `fn`, `do`) including piped Schema rejection and recovery.
   - Preset scenarios, pending UI state (disabling conflicting controls and hiding prior outcomes), mobile viewport visibility without horizontal overflow.

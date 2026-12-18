@@ -138,6 +138,174 @@ The adapter supplies:
 - `Scope.Scope` for input decoding and business execution.
 - `HttpServerRequest.HttpServerRequest` from `effect/http`, backed by the actual Start request. Use it for metadata; Start has already consumed the RPC body.
 
+## Forwarding cancellation
+
+An `AbortController` lets the caller cancel work. Its `signal` lets the work observe cancellation. Calling `controller.abort()` sets `signal.aborted` to `true`, records a reason and fires the `abort` event. A signal stays aborted. Create a new controller for a retry. Share one signal across calls only if you want to cancel them together.
+
+Use Start's native Promise API with `fn({ data, signal })`. The signal is a call option, so it sits alongside `data` and stays out of your input Schema. No Effect imports are needed in the client.
+
+### How cancellation reaches the handler
+
+| Stage | What happens |
+| --- | --- |
+| Browser | Start forwards the caller's signal to fetch. Aborting a pending request usually rejects the Promise with an `AbortError`. |
+| HTTP server | The host detects the disconnect and aborts its own `Request.signal`. The browser's signal object and custom reason do not travel over HTTP. |
+| Effect middleware | An already-aborted request skips the handler. During execution, the middleware interrupts the request's Effect work. |
+| Downstream I/O | Interruptible Effect operations stop. For Promise-based I/O, pass the signal supplied by `Effect.tryPromise` to the underlying operation. |
+| Cleanup | The server waits for request-scope finalizers before the adapted handler Promise settles. The browser may have stopped waiting earlier. |
+
+The following client examples use the [quick start's `getGreeting`](../README.md#3-define-a-server-function).
+
+### React Cancel button and unmount
+
+Keep the controller in a ref so the Cancel button and effect cleanup can reach the same request. This component allows one pending call at a time. It also checks the signal before displaying a late success.
+
+```tsx
+import { useEffect, useRef, useState } from "react";
+
+import { getGreeting } from "./greeting.functions";
+
+export function Greeting() {
+  const active = useRef<AbortController | null>(null);
+  const [status, setStatus] = useState("Ready");
+
+  useEffect(
+    () => () => {
+      active.current?.abort();
+      active.current = null;
+    },
+    []
+  );
+
+  async function start() {
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setStatus("Loading");
+
+    try {
+      const greeting = await getGreeting({
+        data: { name: "Ada" },
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setStatus(greeting.message);
+    } catch (error) {
+      if (active.current !== controller) return;
+      const cancelled =
+        controller.signal.aborted &&
+        error instanceof Error &&
+        error.name === "AbortError";
+      setStatus(cancelled ? "Cancelled" : "Request failed");
+    } finally {
+      if (active.current === controller) active.current = null;
+    }
+  }
+
+  return (
+    <>
+      <button type="button" onClick={start}>
+        Load
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          if (active.current) {
+            active.current.abort();
+            setStatus("Cancelled");
+          }
+        }}
+      >
+        Cancel
+      </button>
+      <output>{status}</output>
+    </>
+  );
+}
+```
+
+The default `abort()` reason is an `AbortError`. If you supply a custom reason or use a timeout signal, handle that reason explicitly. Avoid treating every rejected call as cancellation.
+
+### TanStack Router loader
+
+Router owns the loader's lifetime. Forward its signal so superseding navigation can cancel a pending browser RPC. A separate controller would miss Router's cancellation.
+
+```ts
+import { createFileRoute } from "@tanstack/react-router";
+
+import { getGreeting } from "./greeting.functions";
+
+export const Route = createFileRoute("/hello/$name")({
+  loader: ({ params, abortController }) =>
+    getGreeting({
+      data: { name: params.name },
+      signal: abortController.signal,
+    }),
+});
+```
+
+### TanStack Query
+
+Use the signal passed to `queryFn`. Calling `cancelQueries` on the same Query client then cancels the matching in-flight request.
+
+```ts
+import { queryOptions, type QueryClient } from "@tanstack/react-query";
+
+import { getGreeting } from "./greeting.functions";
+
+export const greetingQuery = (name: string) =>
+  queryOptions({
+    queryKey: ["greeting", name],
+    queryFn: ({ signal }) => getGreeting({ data: { name }, signal }),
+  });
+
+export const cancelGreeting = (client: QueryClient, name: string) =>
+  client.cancelQueries({ queryKey: greetingQuery(name).queryKey, exact: true });
+```
+
+### Server-side fetch and cleanup
+
+The handler runs inside the middleware's request scope. Register cleanup there and pass the signal from `Effect.tryPromise` into fetch. Keep the body read inside the callback so cancellation also covers a slow response body. Replace the example upstream URL with your service's URL.
+
+```ts
+import { Effect, Schema } from "effect";
+
+import { createEffectServerFn } from "./effect-server-fn";
+
+export const getGreeting = createEffectServerFn({ method: "GET" })
+  .validator(Schema.Struct({ name: Schema.NonEmptyString }))
+  .handler(({ data }) =>
+    Effect.gen(function* () {
+      yield* Effect.addFinalizer(() => Effect.logInfo("Greeting scope closed"));
+
+      const url = new URL("https://example.com/greeting");
+      url.searchParams.set("name", data.name);
+      const message = yield* Effect.tryPromise(async (signal) => {
+        const response = await fetch(url, { signal });
+        if (!response.ok) throw new Error(`Upstream HTTP ${response.status}`);
+        return response.text();
+      });
+      return { message };
+    })
+  );
+```
+
+The finalizer runs on success, failure and interruption. A cleanup log alone cannot tell you which happened. If your middleware's `resolve` performs request-specific I/O before the handler starts, forward its own [resolver signal](#execution-and-cancellation) as well.
+
+### Try it locally
+
+1. [Run the basic example](../examples/basic/README.md#run) and open [the cancellation page](http://localhost:3000/cancellation).
+2. Choose **Start request**, then **Check server**. Wait for `aborted: false`, `disconnected: false` and `finalizers: 0`. The handler is waiting on a simulated downstream operation.
+3. Choose **Cancel request** before the 30-second timeout. The page should show **Cancelled**.
+4. Choose **Check server** again. Once cleanup finishes, `disconnected: true` confirms the HTTP disconnect, `aborted: true` confirms downstream cancellation, and `finalizers: 1` confirms one cleanup run.
+
+Compare the [client component](../examples/basic/src/routes/cancellation.tsx) with the [server observations](../examples/basic/src/cancellation.functions.ts). If the browser cancels but the server keeps running, check whether the HTTP host and proxies forward disconnects to `Request.signal`. If the server stops but an upstream call continues, check that the upstream client accepts and honors the signal.
+
+Omitting the signal leaves the browser request running when a component unmounts. Cancellation cannot undo committed writes.
+
+### Vite preview
+
+Vite 8's compression middleware can delay the response close listener until the first write. The `effectServerFns()` plugin bypasses preview compression for requests marked by Start with `x-tsr-serverfn: true`, including native Start RPCs. It restores the original `Accept-Encoding` header before Start handles the call. This workaround only affects Vite preview. Test disconnect forwarding separately on your deployed host.
+
 ## Execution and cancellation
 
 1. Native middleware runs in its usual order.

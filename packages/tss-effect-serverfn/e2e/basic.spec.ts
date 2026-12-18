@@ -826,3 +826,45 @@ test("runs client-only and isomorphic Effects in the browser", async ({
     page.off("request", record);
   }
 });
+
+test("native Promise cancellation interrupts a live RPC and closes its request scope", async ({
+  page,
+}) => {
+  await page.goto("/cancellation");
+  const check = page.getByRole("button", { name: "Check server" });
+  const status = page.locator("output");
+
+  const [request] = await Promise.all([
+    page.waitForRequest(
+      (rpc) => rpc.method() === "POST" && rpc.url().includes("/_serverFn/")
+    ),
+    page.getByRole("button", { name: "Start request" }).click(),
+  ]);
+
+  // Full Playwright request headers can block until the POST settles.
+  // Check that Start sees Chromium's gzip support instead of the preview override.
+  const encoding = expect.stringContaining("gzip");
+
+  const observe = async () => {
+    await check.click();
+
+    const value = await status.textContent();
+
+    return value && value !== "null" ? readRenderedJson(status) : null;
+  };
+
+  await expect
+    .poll(observe)
+    .toEqual({ aborted: false, disconnected: false, encoding, finalizers: 0 });
+
+  const [failed] = await Promise.all([
+    page.waitForEvent("requestfailed", (rpc) => rpc === request),
+    page.getByRole("button", { name: "Cancel request" }).click(),
+  ]);
+
+  expect(failed.failure()?.errorText).toContain("ERR_ABORTED");
+  await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
+  await expect
+    .poll(observe)
+    .toEqual({ aborted: true, disconnected: true, encoding, finalizers: 1 });
+});

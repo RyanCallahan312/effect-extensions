@@ -28,6 +28,8 @@ bun run --cwd packages/tss-effect-serverfn/examples/basic typecheck
 
 ## What to try in the UI
 
+Open `/cancellation` and choose **Start request**, then **Check server**. Once the server shows zero finalizers, choose **Cancel request** and check again. The browser reports cancellation independently of server cleanup. After cleanup, both `disconnected` and `aborted` are true and `finalizers` is 1. The example keeps the last 64 observations in memory on one server and limits the wait to 30 seconds.
+
 - **SSR & hydration**: The `/` loader calls `getGreeting` on the server with `{ count: "1", name: "SSR" }`, rendering `Rendered on the server: Hello, SSR!` and `Hello, SSR! Count + 1 = 2` in **Server rendering & last success** before JavaScript hydrates. Interactive controls stay disabled until hydration completes.
 - **Schema decoding & safe failures**: `name` requires `Schema.NonEmptyString`; `count` uses `Schema.FiniteFromString.pipe(Schema.check(Schema.isGreaterThan(0)))`. The browser sends strings, and the handler receives a decoded positive number. Invalid inputs (including `"0"`, non-numeric strings, or an empty name) reject with HTTP 400 and `{ "code": "INVALID_INPUT", "message": "Invalid input" }` without exposing private Schema diagnostics.
 - **Try a scenario**: One-click presets (**Valid greeting**, **Invalid number**, **Zero count**, **Empty name**) populate the form and immediately submit using the currently selected composition.

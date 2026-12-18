@@ -1396,9 +1396,15 @@ describe("native execution boundary", () => {
         const finalizing = yield* Latch.make();
         const release = yield* Deferred.make<true>();
         const defect = new Error("private disconnect cleanup defect");
+        let cleanupRuns = 0;
         const reports: FailureReport[] = [];
 
         const cleanup = finalizing.open.pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              cleanupRuns += 1;
+            })
+          ),
           Effect.andThen(Deferred.await(release)),
           Effect.andThen(
             outcome === "success" ? Effect.void : Effect.die(defect)
@@ -1447,6 +1453,7 @@ describe("native execution boundary", () => {
         expect(reports).toHaveLength(0);
         yield* Deferred.succeed(release, true);
         const output = yield* Fiber.join(pending.fiber);
+        expect(cleanupRuns).toBe(1);
         const cause = getServerFnFailureCause(output.error) ?? Cause.empty;
         expect(Cause.hasInterrupts(cause)).toBe(true);
 
