@@ -94,6 +94,27 @@ loader: ({ abortController }) =>
   getGreeting({ data: { name: "Ada" }, signal: abortController.signal }),
 ```
 
+For a request you start yourself, keep the controller and pass its signal alongside `data`. Calling `abort()` cancels the pending call. You need a fresh controller for the next request.
+
+```ts
+const controller = new AbortController();
+const pending = getGreeting({
+  data: { name: "Ada" },
+  signal: controller.signal,
+});
+
+// For example, the user closed the dialog before the response arrived.
+controller.abort();
+await pending.catch((error) => {
+  if (error instanceof Error && error.name === "AbortError") return;
+  throw error;
+});
+```
+
+When the server receives the disconnect, the middleware interrupts the handler and waits for request-scope finalizers. The browser's Promise can reject before cleanup finishes.
+
+See [how abort signals work](docs/usage.md#forwarding-cancellation) for React, TanStack Router, TanStack Query and server-side fetch examples. Try the [interactive cancellation demo](docs/usage.md#try-it-locally) to watch both sides of a request.
+
 ## Exported entry points
 
 | Entry point | Exports | Purpose |
