@@ -1,5 +1,11 @@
 # @rc312/tss-effect-serverfn
 
+## 0.3.3
+
+### Patch Changes
+
+- 8f1e497: Fix cancellation of pending Start server functions in Vite preview by bypassing response compression for RPCs. The native Promise API is unchanged.
+
 ## 0.3.2
 
 ### Patch Changes
