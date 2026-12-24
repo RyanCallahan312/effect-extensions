@@ -1,5 +1,23 @@
 # @rc312/tss-effect-serverfn
 
+## 0.3.3
+
+### Patch Changes
+
+- 8f1e497: Fix cancellation of pending Start server functions in Vite preview by bypassing response compression for RPCs. The native Promise API is unchanged.
+
+## 0.3.2
+
+### Patch Changes
+
+- 5586e25: Raise the minimum supported Effect version to 4.2.1 and update the Effect Node platform and Vitest integrations to 4.2.1.
+
+## 0.3.1
+
+### Patch Changes
+
+- 81894ec: Raise the minimum supported Effect version to 4.2.0 and update the Effect Node platform and Vitest integrations to 4.2.0.
+
 ## 0.3.0
 
 ### Minor Changes

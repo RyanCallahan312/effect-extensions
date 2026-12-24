@@ -1,6 +1,6 @@
 {
   "name": "@rc312/effect-aws-imds",
-  "version": "0.2.2",
+  "version": "0.2.4",
   "description": "Effect-native client for the AWS EC2 Instance Metadata Service (IMDSv2).",
   "license": "MIT",
   "repository": {
@@ -40,7 +40,7 @@
     "vitest": "catalog:testing"
   },
   "peerDependencies": {
-    "effect": "^4.1.7"
+    "effect": "^4.2.1"
   },
   "engines": {
     "node": ">=22.19.0"

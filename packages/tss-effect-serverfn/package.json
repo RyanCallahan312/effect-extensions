@@ -1,6 +1,6 @@
 {
   "name": "@rc312/tss-effect-serverfn",
-  "version": "0.3.0",
+  "version": "0.3.3",
   "description": "Typed Effect execution and safe failure boundaries for TanStack Start server functions.",
   "license": "MIT",
   "repository": {
@@ -67,7 +67,7 @@
   "peerDependencies": {
     "@tanstack/react-start": "^1.169.2",
     "@tanstack/router-core": "^1.171.37",
-    "effect": "^4.1.7",
+    "effect": "^4.2.1",
     "vite": "^8.3.4"
   },
   "peerDependenciesMeta": {
