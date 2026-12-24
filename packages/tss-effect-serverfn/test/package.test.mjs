@@ -4,17 +4,27 @@ import { fileURLToPath } from "node:url";
 
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { Effect, FileSystem } from "effect";
+import effectManifest from "effect/package.json" with { type: "json" };
 
 import manifest from "../package.json" with { type: "json" };
 
-test("the public entry point resolves to built JavaScript", ({ signal }) =>
-  Effect.runPromise(
+await test("npm receives a concrete platform version matching the installed Effect version", () => {
+  assert.equal(
+    manifest.dependencies["@effect/platform-node-shared"],
+    effectManifest.version
+  );
+});
+
+await test("the public entry point resolves to built JavaScript", async ({
+  signal,
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* publicEntry() {
       const entry = manifest.exports["."];
       assert.equal(entry, "./dist/index.js");
 
       const api = yield* Effect.tryPromise(
-        () => import(new URL(`../${entry}`, import.meta.url))
+        async () => await import("@rc312/tss-effect-serverfn")
       );
 
       assert.deepEqual(Object.keys(api).toSorted(), [
@@ -23,12 +33,13 @@ test("the public entry point resolves to built JavaScript", ({ signal }) =>
       ]);
     }),
     { signal }
-  ));
+  );
+});
 
-test("the public entry point includes generated TypeScript declarations", ({
+await test("the public entry point includes generated TypeScript declarations", async ({
   signal,
-}) =>
-  Effect.runPromise(
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* declaration() {
       const fs = yield* FileSystem.FileSystem;
       const entry = manifest.exports["."].replace(/\.js$/u, ".d.ts");
@@ -40,16 +51,16 @@ test("the public entry point includes generated TypeScript declarations", ({
       assert.match(declarations, /export/u);
     }).pipe(Effect.provide(NodeFileSystem.layer)),
     { signal }
-  ));
+  );
+});
 
-test("the server-only entry point exposes only the provenance hooks", ({
+await test("the server-only entry point exposes only the provenance hooks", async ({
   signal,
-}) =>
-  Effect.runPromise(
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* serverEntry() {
       const hooks = yield* Effect.tryPromise(
-        () =>
-          import(new URL(`../${manifest.exports["./server"]}`, import.meta.url))
+        async () => await import("@rc312/tss-effect-serverfn/server")
       );
 
       assert.deepEqual(Object.keys(hooks).toSorted(), [
@@ -66,12 +77,13 @@ test("the server-only entry point exposes only the provenance hooks", ({
       ]);
     }),
     { signal }
-  ));
+  );
+});
 
-test("source and declaration maps resolve to shipped TypeScript source", ({
+await test("source and declaration maps resolve to shipped TypeScript source", async ({
   signal,
-}) =>
-  Effect.runPromise(
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* sourceMaps() {
       const fs = yield* FileSystem.FileSystem;
 
@@ -87,4 +99,5 @@ test("source and declaration maps resolve to shipped TypeScript source", ({
       assert.ok(manifest.files.includes("src"));
     }).pipe(Effect.provide(NodeFileSystem.layer)),
     { signal }
-  ));
+  );
+});

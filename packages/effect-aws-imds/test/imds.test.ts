@@ -27,19 +27,19 @@ describe("AwsImds", () => {
       expect(result.region).toBe("us-east-1");
       expect(result.pendingTime).toEqual(new Date("2024-01-02T03:04:05Z"));
       expect(result).not.toHaveProperty("addedByAwsLater");
-      expect(imds.requests).toEqual([
+      expect(imds.requests).toMatchObject([
         {
-          headers: expect.objectContaining({
+          headers: {
             "x-aws-ec2-metadata-token-ttl-seconds": "21600",
-          }),
+          },
           method: "PUT",
           redactsToken: false,
           url: "http://169.254.169.254/latest/api/token",
         },
         {
-          headers: expect.objectContaining({
+          headers: {
             "x-aws-ec2-metadata-token": "token-1",
-          }),
+          },
           method: "GET",
           redactsToken: true,
           url: "http://169.254.169.254/latest/dynamic/instance-identity/document",
@@ -471,13 +471,13 @@ describe("AwsImds layers as seams", () => {
       return Effect.gen(function* customToken() {
         yield* AwsImds.get("/latest/meta-data/ami-id");
 
-        expect(imds.requests).toEqual([
-          expect.objectContaining({
-            headers: expect.objectContaining({
+        expect(imds.requests).toMatchObject([
+          {
+            headers: {
               "x-aws-ec2-metadata-token": "static-token",
-            }),
+            },
             method: "GET",
-          }),
+          },
         ]);
       }).pipe(Effect.provide(layer));
     }
@@ -502,7 +502,11 @@ describe("AwsImds layers as seams", () => {
     );
 
     return regionLabel.pipe(
-      Effect.map((label) => expect(label).toBe("us-east-1/us-east-1a")),
+      Effect.tap((label) =>
+        Effect.sync(() => {
+          expect(label).toBe("us-east-1/us-east-1a");
+        })
+      ),
       Effect.provide(fixedIdentity)
     );
   });

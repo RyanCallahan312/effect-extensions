@@ -4,4 +4,4 @@ export {
   acceptServerFnErrorEvent,
   getServerFnFailureCause,
   getServerFnFailureDisposition,
-} from "./provenance.server.ts";
+} from "#provenance.server.ts";

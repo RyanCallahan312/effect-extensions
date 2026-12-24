@@ -14,6 +14,9 @@
   ],
   "type": "module",
   "sideEffects": false,
+  "imports": {
+    "#*.ts": "./dist/*.js"
+  },
   "exports": {
     ".": "./dist/index.js",
     "./package.json": "./package.json"
@@ -23,18 +26,18 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build": "tsc -b tsconfig.json",
-    "dev": "tsc -b tsconfig.json --watch",
-    "typecheck": "tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json",
+    "build": "tsrs -b tsconfig.json",
+    "dev": "tsrs -b tsconfig.json --watch",
+    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json",
     "test": "vitest run && node --test test/*.test.mjs",
     "prepack": "bun run build"
   },
   "devDependencies": {
-    "@effect/platform-node": "4.1.7",
-    "@effect/vitest": "^4.1.7",
-    "@types/node": "^26.6.5",
-    "effect": "^4.1.7",
-    "vitest": "^5.0.4"
+    "@effect/platform-node": "catalog:effect",
+    "@effect/vitest": "catalog:testing",
+    "@types/node": "catalog:typescript",
+    "effect": "catalog:effect",
+    "vitest": "catalog:testing"
   },
   "peerDependencies": {
     "effect": "^4.1.7"

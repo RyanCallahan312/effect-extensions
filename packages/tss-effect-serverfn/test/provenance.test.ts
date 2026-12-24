@@ -1,5 +1,6 @@
 import { describe, it } from "@effect/vitest";
 import { Cause } from "effect";
+import * as Schema from "effect/Schema";
 import { expect } from "vitest";
 
 import { bootstrapFailure } from "../src/bootstrap.server.ts";
@@ -27,13 +28,12 @@ describe("failure provenance", () => {
     });
     expect(acceptServerFnErrorEvent(failure)).toBe(true);
     expect(acceptServerFnErrorEvent(failure)).toBe(false);
-    expect(getServerFnFailureCause(failure)).toEqual(
-      expect.objectContaining({
-        reasons: expect.arrayContaining([
-          expect.objectContaining({ error: expect.any(Error) }),
-        ]),
-      })
-    );
+    expect(
+      getServerFnFailureCause(failure)?.reasons.some(
+        (reason) =>
+          "error" in reason && Schema.is(Schema.instanceOf(Error))(reason.error)
+      )
+    ).toBe(true);
   });
 
   it("suppresses expected failures while preserving independent event identities", () => {

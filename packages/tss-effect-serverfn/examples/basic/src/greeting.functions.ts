@@ -1,8 +1,8 @@
 import { redirect } from "@tanstack/react-router";
 import { Effect, flow, pipe, Schema } from "effect";
 
-import { createEffectServerFn } from "./effect-server-fn.ts";
-import { environment, greeting } from "./environment.ts";
+import { createEffectServerFn } from "#effect-server-fn.ts";
+import { environment, greeting } from "#environment.ts";
 
 const Input = Schema.Struct({
   count: Schema.FiniteFromString.pipe(Schema.check(Schema.isGreaterThan(0))),
@@ -53,7 +53,7 @@ export const getFlowGreeting = createEffectServerFn({ method: "GET" })
   .validator(Input)
   .handler(
     flow(
-      ({ data }: { data: typeof Input.Type }) => data,
+      ({ data }: { readonly data: typeof Input.Type }) => data,
       greetTogether,
       Effect.withSpan("Greeting.flow")
     )
@@ -63,7 +63,7 @@ export const getFnGreeting = createEffectServerFn({ method: "GET" })
   .validator(Input)
   .handler(
     Effect.fn("Greeting.fn")(
-      function* greet({ data }: { data: typeof Input.Type }) {
+      function* greet({ data }: { readonly data: typeof Input.Type }) {
         return {
           count: data.count,
           environment: yield* environment(),
@@ -77,11 +77,10 @@ export const getFnGreeting = createEffectServerFn({ method: "GET" })
 export const getDoGreeting = createEffectServerFn({ method: "GET" })
   .validator(Input)
   .handler(({ data }) =>
-    Effect.Do.pipe(
-      Effect.bind("message", () => greeting(data.name)),
-      Effect.bind("environment", () => environment()),
-      Effect.let("count", () => data.count)
-    )
+    Effect.all(
+      { message: greeting(data.name), environment: environment() },
+      { concurrency: 1 }
+    ).pipe(Effect.let("count", () => data.count))
   );
 
 export const visitAbout = createEffectServerFn().handler(() =>

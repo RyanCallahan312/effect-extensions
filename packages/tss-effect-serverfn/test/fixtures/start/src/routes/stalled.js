@@ -7,9 +7,9 @@ let cancelled = false;
 export const Route = createFileRoute("/stalled")({
   server: {
     handlers: {
-      GET: ({ request }) => {
+      GET: async ({ request }) => {
         if (new URL(request.url).searchParams.has("state")) {
-          return Effect.runPromise(
+          return await Effect.runPromise(
             reading.await.pipe(
               Effect.map(
                 () => new Response(cancelled ? "cancelled" : "reading")
@@ -32,7 +32,7 @@ export const Route = createFileRoute("/stalled")({
                 controller.enqueue(new TextEncoder().encode("first chunk"));
               },
             },
-            // No prefetch: pull means the consumer is waiting for a second chunk.
+            // Why: No prefetch: pull means the consumer is waiting for a second chunk.
             { highWaterMark: 0 }
           )
         );

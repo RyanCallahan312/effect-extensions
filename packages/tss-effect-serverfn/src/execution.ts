@@ -2,7 +2,7 @@ import { Context } from "effect";
 import type { Effect, Ref, Scope } from "effect";
 import type { HttpServerRequest } from "effect/http";
 
-import type { FailureReport } from "./effect-middleware.ts";
+import type { FailureReport } from "#effect-middleware.ts";
 
 /**
  * Native middleware-context key shared by the compiler bridge and runtime owner.
@@ -37,11 +37,14 @@ export class ExecutionPhase extends Context.Service<
  * @template R - Services supplied by the application runtime.
  * @internal
  */
-export interface ExecutionCapability<R> {
-  readonly [executionKey]: {
-    /** Run scoped work and await cleanup before resolving or rejecting the Promise. */
-    readonly run: <A, E>(
-      program: Effect.Effect<A, E, R | RequestServices | ExecutionPhase>
-    ) => Promise<A>;
-  };
-}
+export type ExecutionCapability<R> = Readonly<
+  Record<
+    typeof executionKey,
+    {
+      /** Run scoped work and await cleanup before resolving or rejecting the Promise. */
+      readonly run: <A, E>(
+        program: Effect.Effect<A, E, R | RequestServices | ExecutionPhase>
+      ) => Promise<A>;
+    }
+  >
+>;

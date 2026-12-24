@@ -7,7 +7,7 @@ A runnable CLI that consumes [`@rc312/effect-aws-imds`](../../README.md) through
 From the repository root, install dependencies and build the workspace packages:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 ```
 
@@ -78,8 +78,8 @@ Set `MOCK_IMDS_SCENARIO` to exercise different IMDSv2 behaviors locally:
 ## What the Source Demonstrates
 
 - [`src/main.ts`](src/main.ts) — Builds `AwsImdsConfig.layerConfig` and provides it to `AwsImds.layerFetch` with `Layer.provide`, reads `AwsImds.identityDocument` and four metadata paths concurrently (`Effect.all` with `concurrency: 5`), turns a `404` on `/latest/meta-data/spot/instance-action` into `null` via `AwsImds.optional`, and applies `Effect.provide` before `Effect.catchTags` so layer/config failures are reported alongside `AwsImdsTokenError` and `AwsImdsMetadataError`.
-- [`src/mock-imds.ts`](src/mock-imds.ts) — Strict in-process loopback IMDSv2 server enforcing `PUT /latest/api/token` with a TTL of `1`–`21600` seconds (`400` otherwise), `403` for `X-Forwarded-For`, `405` for wrong methods, `401` for missing/expired tokens, and `404` for unknown paths, with scoped teardown (`server.closeAllConnections()`).
-- [`src/mock-imds-server.ts`](src/mock-imds-server.ts) — Standalone entrypoint used by `bun run mock`.
+- [`mock/mock-imds.ts`](mock/mock-imds.ts) — Strict in-process loopback IMDSv2 server enforcing `PUT /latest/api/token` with a TTL of `1`–`21600` seconds (`400` otherwise), `403` for `X-Forwarded-For`, `405` for wrong methods, `401` for missing/expired tokens, and `404` for unknown paths, with scoped teardown (`server.closeAllConnections()`).
+- [`mock/mock-imds-server.ts`](mock/mock-imds-server.ts) — Standalone entrypoint used by `bun run mock`.
 
 ## End-to-End Tests
 
@@ -98,6 +98,6 @@ These tests also run as part of `bun run check`. Each case in [`e2e/instance-inf
 | `expire-tokens` | Concurrent `401`s trigger a single token refresh and all reads succeed (2 `PUT`s, 7 `GET`s). |
 | `malformed` | Invalid identity document fails with exit code `1`, `error: "metadata"`, and the document path. |
 | `hang` (bounded) | `IMDS_ATTEMPT_TIMEOUT=200 millis` and `IMDS_RETRIES=1` fail after 2 `PUT`s within budget. |
-| `SIGTERM` abort (POSIX) | Sending `SIGTERM` while stalled aborts the underlying `fetch` (`AbortError` via [`e2e/observe-request-error.mjs`](e2e/observe-request-error.mjs)) and exits with code `130`. |
+| `SIGTERM` abort | Sending `SIGTERM` while stalled (a native signal on POSIX, a Node signal event triggered over stdin on Windows) aborts the underlying `fetch` (`AbortError` via [`e2e/observe-request-error.mjs`](e2e/observe-request-error.mjs)) and exits with code `130`. |
 | No listener | Refused connection fails with `error: "token"` and no `status`. |
 | Mock strictness & cleanup | Unauthenticated reads (`401`), invalid/missing TTL (`400`), `X-Forwarded-For` (`403`), and port release on failed scoped assertions. |

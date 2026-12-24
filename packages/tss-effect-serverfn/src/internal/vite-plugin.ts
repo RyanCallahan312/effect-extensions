@@ -2,26 +2,32 @@ import * as babel from "@babel/core";
 import * as t from "@babel/types";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type { FileSystem } from "effect/FileSystem";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type { Plugin } from "vite";
 
 const runtimeModule = "@rc312/tss-effect-serverfn/compiler-runtime";
-const builderMethods = new Set(["middleware", "validator", "handler"]);
+
+const isBuilderMethod = Schema.is(
+  Schema.Literals(["middleware", "validator", "handler"])
+);
+
+const noTransform = undefined;
 const compilerConcurrency = 4;
 
-class CompilerDiagnostic extends Data.TaggedError("CompilerDiagnostic")<{
-  readonly message: string;
-}> {}
+class CompilerDiagnostic extends Schema.TaggedError<
+  CompilerDiagnostic,
+  { readonly brand: unique symbol }
+>()("CompilerDiagnostic", { message: Schema.String }) {}
 
 type CompilerFailure = CompilerDiagnostic | Cause.UnknownError;
 
 const foreignFailure = (cause: unknown) => new Cause.UnknownError(cause);
 
-// Keep Vite's original foreign errors and plain compiler errors.
+// Why: Keep Vite's original foreign errors and plain compiler errors.
 const unwrapFailure = (failure: CompilerFailure) =>
   Cause.isUnknownError(failure) ? failure.cause : new Error(failure.message);
 
@@ -39,14 +45,13 @@ const parseModule = Effect.fnUntraced(function* parseModule(
 ) {
   const ast = yield* Effect.tryPromise({
     catch: foreignFailure,
-    try: () =>
-      babel.parseAsync(code, {
-        babelrc: false,
-        configFile: false,
-        filename: id,
-        parserOpts: { plugins: ["typescript", "jsx"] },
-        sourceType: "module",
-      }),
+    try: babel.parseAsync.bind(babel, code, {
+      babelrc: false,
+      configFile: false,
+      filename: id,
+      parserOpts: { plugins: ["typescript", "jsx"] },
+      sourceType: "module",
+    }),
   });
 
   const program = yield* Effect.try({
@@ -77,6 +82,17 @@ const parseModule = Effect.fnUntraced(function* parseModule(
 });
 
 type ParsedModule = Effect.Success<ReturnType<typeof parseModule>>;
+
+const resolvedModule = Schema.Struct({ id: Schema.String });
+const resolutionOptions = Schema.Struct({ skipSelf: Schema.Literal(true) });
+
+interface CompilerContext {
+  readonly resolve: (
+    source: string,
+    importer: string,
+    options: typeof resolutionOptions.Type
+  ) => Promise<typeof resolvedModule.Type | null>;
+}
 
 type ResolveModule = (
   source: string,
@@ -180,13 +196,14 @@ const createFactoryResolver = (
       seen: ReadonlySet<string>
     ): Effect.fn.Return<boolean, CompilerFailure> {
       if (source === "@rc312/tss-effect-serverfn") {
-        return name === "createEffectServerFn";
+        return Schema.is(Schema.Literal("createEffectServerFn"))(name);
       }
 
       const id = yield* resolve(source, importer);
 
       if (
-        !id ||
+        id === undefined ||
+        id.length === 0 ||
         id.includes("/node_modules/") ||
         id.startsWith("\0") ||
         seen.has(`${id}:${name}`)
@@ -236,7 +253,7 @@ const createFactoryResolver = (
         }
       }
 
-      // Candidates already run concurrently. Forking here would multiply work at every depth.
+      // Why: Candidates already run concurrently. Forking here would multiply work at every depth.
       let found = false;
 
       for (const star of stars) {
@@ -259,7 +276,7 @@ const createFactoryResolver = (
         if (
           path.node.computed ||
           !t.isIdentifier(path.node.property) ||
-          !builderMethods.has(path.node.property.name)
+          !isBuilderMethod(path.node.property.name)
         ) {
           return yield* new CompilerDiagnostic({
             message: `Unsupported Effect builder composition in ${id}; use static .middleware(), .validator(), and .handler() calls`,
@@ -276,7 +293,8 @@ const createFactoryResolver = (
       if (
         !path.node.computed &&
         t.isIdentifier(path.node.property) &&
-        binding?.path.isImportNamespaceSpecifier() &&
+        binding !== undefined &&
+        binding.path.isImportNamespaceSpecifier() &&
         binding.path.parentPath.isImportDeclaration()
       ) {
         return yield* trace.imported(
@@ -303,7 +321,8 @@ const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
   const binding = argument.scope.getBinding(argument.node.callee.name);
 
   return (
-    binding?.path.isImportSpecifier() &&
+    binding !== undefined &&
+    binding.path.isImportSpecifier() &&
     t.isIdentifier(binding.path.node.imported, { name: helper }) &&
     binding.path.parentPath.isImportDeclaration() &&
     binding.path.parentPath.node.source.value === runtimeModule
@@ -319,7 +338,9 @@ const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
 
       if (
         t.isMemberExpression(callee) &&
-        ["validator", "handler"].includes(staticName(callee.property) ?? "")
+        Schema.is(Schema.Literals(["validator", "handler"]))(
+          staticName(callee.property) ?? ""
+        )
       ) {
         candidates.push(path);
       }
@@ -360,7 +381,11 @@ const lowerBuilderCalls = (
 
     const [argument] = call.get("arguments");
 
-    if (call.node.arguments.length !== 1 || !argument?.isExpression()) {
+    if (
+      call.node.arguments.length !== 1 ||
+      argument === undefined ||
+      !argument.isExpression()
+    ) {
       return Result.fail(
         new CompilerDiagnostic({
           message: `Effect builders require one schema or handler expression before TanStack compilation in ${id}`,
@@ -368,8 +393,9 @@ const lowerBuilderCalls = (
       );
     }
 
-    const helper =
-      callee.property.name === "validator" ? "prepareInput" : "effectHandler";
+    const helper = Schema.is(Schema.Literal("validator"))(callee.property.name)
+      ? "prepareInput"
+      : "effectHandler";
 
     if (isAlreadyLowered(argument, helper)) {
       continue;
@@ -402,25 +428,25 @@ const lowerBuilderCalls = (
   return Result.succeed(true);
 };
 
-export const compilerPlugin = (readFile: FileSystem["readFile"]): Plugin => {
-  // Keep a leading BOM so Babel's source offsets match the file on disk.
+export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
+  // Why: Keep a leading BOM so Babel's source offsets match the file on disk.
   const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
-  // Vite can run several transforms against the same module cache.
+  // Why: Vite can run several transforms against the same module cache.
   const moduleSlots = Semaphore.makeUnsafe(compilerConcurrency);
 
   const modules = Effect.runSync(
     Cache.make({
-      // Parsed modules live until Vite invalidates them, not until a timer fires.
+      // Why: Parsed modules live until Vite invalidates them, not until a timer fires.
       capacity: Number.POSITIVE_INFINITY,
       lookup: (id: string) =>
-        // Publish the pending entry before a read can trigger watch invalidation.
+        // Why: Publish the pending entry before a read can trigger watch invalidation.
         Effect.andThen(Effect.yieldNow, () =>
           readFile(id).pipe(
             Effect.mapError((failure) =>
               foreignFailure(failure.cause ?? failure)
             ),
             Effect.flatMap((bytes) => parseModule(utf8.decode(bytes), id)),
-            moduleSlots.withPermit
+            (operation) => moduleSlots.withPermit(operation)
           )
         ),
     })
@@ -444,7 +470,7 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]): Plugin => {
       resolve
     );
 
-    // Finish binding analysis before mutating paths shared by nested builder calls.
+    // Why: Finish binding analysis before mutating paths shared by nested builder calls.
     const effectCalls = yield* Effect.filter(
       candidates,
       (candidate) => {
@@ -463,24 +489,29 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]): Plugin => {
     }).pipe(Effect.flatMap(Effect.fromResult));
 
     if (!lowered) {
-      return;
+      return noTransform;
     }
 
     const result = yield* Effect.tryPromise({
       catch: foreignFailure,
-      try: () =>
-        babel.transformFromAstAsync(ast, code, {
-          babelrc: false,
-          configFile: false,
-          filename: cleanId,
-          sourceFileName: cleanId,
-          sourceMaps: true,
-        }),
+      try: babel.transformFromAstAsync.bind(babel, ast, code, {
+        babelrc: false,
+        configFile: false,
+        filename: cleanId,
+        sourceFileName: cleanId,
+        sourceMaps: true,
+      }),
     });
 
-    if (result?.code) {
+    if (
+      result?.code !== undefined &&
+      result.code !== null &&
+      result.code.length > 0
+    ) {
       return { code: result.code, map: result.map ?? null };
     }
+
+    return noTransform;
   });
 
   return {
@@ -489,25 +520,29 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]): Plugin => {
     },
     enforce: "pre",
     name: "@rc312/tss-effect-serverfn",
-    transform(code, id) {
+    transform(
+      this: CompilerContext,
+      code: string,
+      id: string
+    ): Promise<Effect.Success<ReturnType<typeof lower>>> | null {
       if (
         !/\.[cm]?[jt]sx?(?:\?|$)/u.test(id) ||
         !/(?:validator|handler)/u.test(code)
       ) {
-        return;
+        return null;
       }
 
       return Effect.runPromise(
         lower(code, id, (source, importer) =>
           Effect.tryPromise({
             catch: foreignFailure,
-            try: () => this.resolve(source, importer, { skipSelf: true }),
+            try: this.resolve.bind(this, source, importer, { skipSelf: true }),
           }).pipe(Effect.map((resolved) => resolved?.id))
-        ).pipe(Effect.mapError(unwrapFailure))
-      );
+        ).pipe(Effect.result)
+      ).then(Result.getOrThrowWith(unwrapFailure));
     },
     watchChange() {
       Effect.runSync(Cache.invalidateAll(modules));
     },
-  };
+  } satisfies Plugin;
 };

@@ -1,7 +1,7 @@
 import { Cache, Duration, Effect, Exit } from "effect";
 import { HttpClientError } from "effect/http";
 
-// Keep only the message and status: client errors retain the request headers.
+// Why: Keep only the message and status: client errors retain the request headers.
 const failureDetails = (cause: Error) => {
   const status = HttpClientError.isHttpClientError(cause)
     ? cause.response?.status
@@ -16,7 +16,7 @@ const cacheSuccessfulRead = <A, E>(
   read: Effect.Effect<A, E>,
   ttl: Duration.Duration
 ) =>
-  // Publish the pending cache entry before a custom transport can wake another reader.
+  // Why: Publish the pending cache entry before a custom transport can wake another reader.
   Cache.makeWith(() => Effect.andThen(Effect.yieldNow, read), {
     capacity: 1,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? ttl : Duration.zero),

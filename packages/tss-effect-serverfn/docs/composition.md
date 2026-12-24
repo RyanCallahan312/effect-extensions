@@ -116,7 +116,7 @@ export const getFnGreeting = createEffectServerFn({ method: "GET" })
 
 `Effect.fn` accepts a generator or an Effect-returning callback. Supply its result combinators as additional arguments, as above. When calling an existing Effect-returning function, pipe the returned Effect: `greetTogether(data).pipe(Effect.withSpan("Greeting.request"))`.
 
-## Build a record with do notation
+## Build a record with Effect.all and Effect.let
 
 Another export in the same module:
 
@@ -124,15 +124,14 @@ Another export in the same module:
 export const getDoGreeting = createEffectServerFn({ method: "GET" })
   .validator(Input)
   .handler(({ data }) =>
-    Effect.Do.pipe(
-      Effect.bind("message", () => greeting(data.name)),
-      Effect.bind("environment", () => environment()),
-      Effect.let("count", () => data.count)
-    )
+    Effect.all(
+      { message: greeting(data.name), environment: environment() },
+      { concurrency: 1 }
+    ).pipe(Effect.let("count", () => data.count))
   );
 ```
 
-Each step retains earlier fields. A later `bind` or `let` callback can use those fields. Use `Effect.map` at the end if you want to project a different response shape.
+The record from `Effect.all` supplies the named fields for `Effect.let`. Use `Effect.map` at the end if you want to project a different response shape.
 
 ## Pipe service work and recover a business error
 

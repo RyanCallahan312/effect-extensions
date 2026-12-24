@@ -1,4 +1,3 @@
-/* oxlint-disable anti-slop/no-unknown-parameters -- This boundary classifies arbitrary thrown values; parsing them first would lose native control flow and error identity. */
 import { setResponseStatus } from "@tanstack/react-start/server";
 import { isNotFound, isRedirect } from "@tanstack/router-core";
 import {
@@ -12,17 +11,16 @@ import {
 } from "effect";
 import type { HttpServerRequest } from "effect/http";
 
-import type {
-  EffectConfiguration,
-  FailureReport,
-} from "./effect-middleware.ts";
+import type { EffectConfiguration, FailureReport } from "#effect-middleware.ts";
 import {
   getServerFnFailureDisposition,
   ownFailure,
-} from "./provenance.server.ts";
+} from "#provenance.server.ts";
 
-const isControlFlow = (value: unknown) =>
-  value instanceof Response || isRedirect(value) || isNotFound(value);
+const isControlFlow = (value: Cause.UnknownError["cause"]) =>
+  Schema.is(Schema.instanceOf(Response))(value) ||
+  isRedirect(value) ||
+  isNotFound(value);
 
 /**
  * Extract a typed failure only when it is the Cause's sole reason.
@@ -37,7 +35,7 @@ const getSingleFailure = <E>(cause: Cause.Cause<E>): Option.Option<E> => {
     : Option.none();
 };
 
-const isOwnedFailure = (value: unknown) =>
+const isOwnedFailure = (value: Cause.UnknownError["cause"]) =>
   getServerFnFailureDisposition(value) !== undefined;
 
 const suppressInterruption = <E>(cause: Cause.Cause<E>) => {
@@ -45,7 +43,7 @@ const suppressInterruption = <E>(cause: Cause.Cause<E>) => {
 
   return Predicate.isObject(rejection)
     ? ownFailure(rejection, "suppress", cause)
-    : rejection;
+    : ownFailure(new Cause.UnknownError(rejection), "suppress", cause);
 };
 
 /**
@@ -67,7 +65,8 @@ export const runtimeFailure = <F extends object, E>(
     : ownFailure({ ...fallback }, "native", cause);
 
 const isPassthrough = Option.liftThrowable(
-  (value: unknown) => isControlFlow(value) || isOwnedFailure(value)
+  (value: Cause.UnknownError["cause"]) =>
+    isControlFlow(value) || isOwnedFailure(value)
 );
 
 /**
@@ -81,10 +80,11 @@ const isPassthrough = Option.liftThrowable(
  * @returns The recognized rejection or a registered fallback record.
  * @internal
  */
-export const middlewareFailure = <F extends object>(
-  fallback: F,
-  error: unknown
+export const middlewareFailure = (
+  fallback: Readonly<object>,
+  error: Cause.UnknownError["cause"]
 ) =>
+  Predicate.isObjectKeyword(error) &&
   Option.contains(isPassthrough(error), true)
     ? error
     : runtimeFailure(fallback, Cause.fail(error));
@@ -99,12 +99,13 @@ export const middlewareFailure = <F extends object>(
  * ignore annotation, or `native` when outer framework reporting is still needed.
  */
 const reportFailure = Effect.fnUntraced(function* reportFailure<
+  ReporterError,
   R,
   RuntimeError,
   P extends object,
 >(
   report: FailureReport,
-  configuration: EffectConfiguration<R, RuntimeError, P>,
+  configuration: EffectConfiguration<R, RuntimeError, P, ReporterError>,
   ignoredByNativeReporter: boolean
 ): Effect.fn.Return<
   "native" | "boundary" | "suppress",
@@ -153,15 +154,15 @@ const reportFailure = Effect.fnUntraced(function* reportFailure<
  * @internal
  */
 export const projectFailure = Effect.fnUntraced(function* projectFailure<
+  ReporterError,
   R,
   RuntimeError,
   P extends object,
-  F extends object,
 >(
   cause: Cause.Cause<unknown>,
   phase: FailureReport["phase"],
-  configuration: EffectConfiguration<R, RuntimeError, P>,
-  fallback: F,
+  configuration: EffectConfiguration<R, RuntimeError, P, ReporterError>,
+  fallback: Readonly<object>,
   serverFnMeta: FailureReport["serverFnMeta"]
 ) {
   if (Cause.hasInterruptsOnly(cause)) {
@@ -179,7 +180,8 @@ export const projectFailure = Effect.fnUntraced(function* projectFailure<
         ? {
             ignored: ErrorReporter.isIgnored(single.value),
             invalidInput:
-              phase === "input" && Schema.isSchemaError(single.value),
+              Schema.is(Schema.Literal("input"))(phase) &&
+              Schema.isSchemaError(single.value),
             passthrough:
               isControlFlow(single.value) || isOwnedFailure(single.value),
             value: single.value,
@@ -193,12 +195,14 @@ export const projectFailure = Effect.fnUntraced(function* projectFailure<
   } else if (inspectionExit.value) {
     const single = inspectionExit.value;
 
-    if (single.passthrough) {
+    if (single.passthrough && Predicate.isObjectKeyword(single.value)) {
       return single.value;
     }
 
     if (single.invalidInput) {
-      yield* Effect.sync(() => setResponseStatus(400));
+      yield* Effect.sync(() => {
+        setResponseStatus(400);
+      });
 
       return ownFailure(
         { code: "INVALID_INPUT", message: "Invalid input" },
@@ -209,7 +213,7 @@ export const projectFailure = Effect.fnUntraced(function* projectFailure<
 
     const { publicError } = configuration;
 
-    if (phase === "execution" && publicError) {
+    if (Schema.is(Schema.Literal("execution"))(phase) && publicError) {
       const encodingExit = yield* Effect.exit(
         Effect.suspend(() =>
           Schema.encodeUnknownEffect(publicError, {

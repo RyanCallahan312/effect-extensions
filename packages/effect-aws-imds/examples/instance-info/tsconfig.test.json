@@ -7,20 +7,10 @@
     "rootDir": ".",
     "lib": ["ES2024"],
     "types": ["node"],
-    "plugins": [
-      {
-        "name": "@effect/language-service",
-        "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": [
-          "@effect/platform-node/NodeRuntime#runMain",
-          "@effect/platform-node/NodeServices#layer",
-          "@effect/vitest",
-          "effect/http/FetchHttpClient",
-          "effect/http/HttpClient",
-          "effect/process/ChildProcess#make"
-        ]
-      }
-    ]
+    "paths": {
+      "#*.ts": ["./src/*.ts"],
+      "#*.tsx": ["./src/*.tsx"]
+    }
   },
-  "include": ["src", "e2e/**/*.ts", "vitest.config.ts"]
+  "include": ["src", "e2e/**/*.ts", "vitest.config.ts", "mock"]
 }

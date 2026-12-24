@@ -1,27 +1,27 @@
+import assert from "node:assert/strict";
+
 import { createMiddleware, executeMiddleware } from "@tanstack/react-start";
 import { createServerEntry } from "@tanstack/react-start/server";
 import { runWithStartContext } from "@tanstack/start-storage-context";
 import { Effect, FiberSet } from "effect";
 
+import { tryNative, nativeFailure } from "./native-failure.ts";
+
 const metadata = { filename: "fixture.ts", id: "fixture", name: "read" };
 
 type MiddlewareResult = Awaited<ReturnType<typeof executeMiddleware>>;
 
-export const executeEffect = Effect.fnUntraced(function* execute<
-  D = undefined,
-  C extends object = Record<never, never>,
->(
+export const executeEffect = Effect.fnUntraced(function* execute(
   middlewares: Parameters<typeof executeMiddleware>[0],
   request: Request = new Request("http://localhost"),
-  data?: D,
-  context?: C
+  data?: string | { count: string }
 ) {
   const middleware = yield* FiberSet.make();
   const runFetch = yield* FiberSet.runtimePromise(middleware)();
   let result: MiddlewareResult | undefined;
 
-  const runMiddleware = (nativeRequest: Request) =>
-    runWithStartContext(
+  const runMiddleware = async (nativeRequest: Request) =>
+    await runWithStartContext(
       {
         contextAfterGlobalMiddlewares: {},
         executedRequestMiddlewares: new Set(),
@@ -32,9 +32,9 @@ export const executeEffect = Effect.fnUntraced(function* execute<
         request: nativeRequest,
         startOptions: {},
       },
-      () =>
-        executeMiddleware(middlewares, "server", {
-          context: context ?? {},
+      async () =>
+        await executeMiddleware(middlewares, "server", {
+          context: {},
           data,
           method: "GET",
           serverFnMeta: metadata,
@@ -44,43 +44,40 @@ export const executeEffect = Effect.fnUntraced(function* execute<
     );
 
   const entry = createServerEntry({
-    fetch: (nativeRequest) =>
-      runFetch(
-        Effect.tryPromise(() => runMiddleware(nativeRequest)).pipe(
+    fetch: async (nativeRequest) =>
+      await runFetch(
+        tryNative(async () => await runMiddleware(nativeRequest)).pipe(
           Effect.map((output) => {
             result = output;
 
             return new Response("Done");
           }),
-          Effect.mapError((failure) => failure.cause)
+          Effect.mapError(nativeFailure)
         )
       ),
   });
 
-  yield* Effect.tryPromise((signal) =>
-    Promise.resolve(
-      entry.fetch(
+  yield* tryNative(
+    async (signal) =>
+      await entry.fetch(
         new Request(request, {
           signal: AbortSignal.any([request.signal, signal]),
         })
       )
-    )
   ).pipe(
-    Effect.mapError((failure) => failure.cause),
+    Effect.mapError(nativeFailure),
     // The Request signals cancellation; let Start finish unwinding the middleware.
     Effect.onInterrupt(() => FiberSet.awaitEmpty(middleware))
   );
 
   if (result === undefined) {
-    return yield* Effect.die(
-      new Error("Fixture server entry did not produce middleware output")
-    );
+    assert.fail("Fixture server entry did not produce middleware output");
   }
 
   return result;
 }, Effect.scoped);
 
-export const leaf = <A>(program: A) =>
+export const leaf = (program: string | Effect.Effect<void>) =>
   createMiddleware({ type: "function" }).server(async ({ next }) => ({
     ...(await next()),
     result: program,

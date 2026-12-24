@@ -1,29 +1,32 @@
-import path from "node:path";
+import assert from "node:assert/strict";
 
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
+import * as Path from "effect/Path";
 
 import type * as Environment from "./fixtures/start/src/environment.ts";
-import { importFixtureModule, readJavaScriptChunks } from "./start-fixture.ts";
+import { importEnvironment, readJavaScriptChunks } from "./start-fixture.ts";
 
 export const verifyEnvironmentFunctions = Effect.fnUntraced(
   function* verifyEnvironmentFunctions(
     root: string,
     environment: "client" | "server"
   ) {
-    const directory = path.join(
+    const directory = (yield* Path.Path).join(
       root,
       "dist",
       environment === "client" ? "client/assets" : "server"
     );
 
     // Execute actual environment-specific build output, not Start's uncompiled stubs.
-    const utilities: typeof Environment = yield* importFixtureModule(
-      path.join(directory, "environment.js")
-    );
+    const utilities: typeof Environment = yield* importEnvironment(directory);
 
     const messages: string[] = [];
-    const record = (message: string) => messages.push(message);
+
+    const record = (message: string) => {
+      messages.push(message);
+    };
+
     const expected = `environment-${environment}-private-implementation`;
 
     const own =
@@ -58,9 +61,7 @@ export const verifyEnvironmentFunctions = Effect.fnUntraced(
     expect(present).toBeDefined();
 
     if (!present) {
-      return yield* Effect.die(
-        new Error(`Missing ${environment} implementation`)
-      );
+      assert.fail(`Missing ${environment} implementation`);
     }
 
     expect(yield* present).toBe(expected);

@@ -11,9 +11,17 @@
  */
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as AwsImds from "@rc312/effect-aws-imds";
-import { Config, Console, Duration, Effect, Layer, Option } from "effect";
+import {
+  Config,
+  Console,
+  Duration,
+  Effect,
+  Layer,
+  Option,
+  Schema,
+} from "effect";
 
-// Settings reach the IMDS layers only through `Layer.provide`.
+// Why: Settings reach the IMDS layers only through `Layer.provide`.
 const ImdsConfig = AwsImds.AwsImdsConfig.layerConfig({
   attemptTimeout: Config.Duration("IMDS_ATTEMPT_TIMEOUT").pipe(
     Config.withDefault(Duration.seconds(1))
@@ -33,14 +41,14 @@ const instanceInfo = Effect.gen(function* instanceInfo() {
   const [document, instanceType, availabilityZone, localIpv4, spotAction] =
     yield* Effect.all(
       [
-        // Running this Effect returns the decoded, memoized document.
+        // Why: Running this Effect returns the decoded, memoized document.
         AwsImds.identityDocument,
-        // These extra requests demonstrate uncached reads with get(path).
-        // The document also has instanceType, availabilityZone, and privateIp.
+        // Why: These extra requests demonstrate uncached reads with get(path).
+        // Why: The document also has instanceType, availabilityZone, and privateIp.
         AwsImds.get("/latest/meta-data/instance-type"),
         AwsImds.get("/latest/meta-data/placement/availability-zone"),
         AwsImds.get("/latest/meta-data/local-ipv4"),
-        // Present only while a spot interruption is pending.
+        // Why: Present only while a spot interruption is pending.
         AwsImds.get("/latest/meta-data/spot/instance-action").pipe(
           AwsImds.optional,
           Effect.map(Option.getOrNull)
@@ -67,15 +75,28 @@ const report = (failure: {
   readonly message: string;
   readonly path?: string | undefined;
   readonly status?: number | undefined;
-}) => Console.error(JSON.stringify(failure)).pipe(Effect.as(1));
+}) =>
+  Console.error(
+    Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(failure)
+  ).pipe(Effect.as(1));
 
-// Provide before recovering, so failures building the layer (such as invalid
-// configuration) are reported too.
-const program = instanceInfo.pipe(
+// Why: Provide before recovering, so failures building the layer (such as invalid
+// Why: configuration) are reported too.
+const program = Effect.scoped(
+  Effect.gen(function* runInstanceInfo() {
+    const services = yield* Layer.build(ImdsLive);
+
+    return yield* Effect.provideContext(instanceInfo, services);
+  })
+).pipe(
   Effect.flatMap((info) =>
-    Console.log(JSON.stringify(info, null, 2)).pipe(Effect.as(0))
+    Console.log(
+      Schema.encodeSync(Schema.fromJsonString(Schema.Unknown, { space: 2 }))(
+        info
+      )
+    ).pipe(Effect.as(0))
   ),
-  Effect.provide(ImdsLive),
+
   Effect.catchTags({
     AwsImdsMetadataError: (failure) =>
       report({

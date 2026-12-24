@@ -1,4 +1,5 @@
 {
+  "extends": "../../../tsconfig.base.json",
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2024", "DOM"],
@@ -8,7 +9,10 @@
     "noEmit": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
-    "types": ["node", "@tanstack/router-core"]
+    "types": ["node", "@tanstack/router-core"],
+    "rootDir": "..",
+    "composite": false,
+    "incremental": false
   },
   "include": ["*.ts", "../playwright.config.ts"]
 }

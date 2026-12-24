@@ -10,7 +10,7 @@ import { Notes } from "./notes.server";
 const createEffectServerFn = base().middleware([
   createEffectMiddleware({
     fallbackFailure: { code: "INTERNAL", message: "Internal error" },
-    resolve: createServerOnlyFn(() => import("./notes.server")),
+    resolve: createServerOnlyFn(async () => await import("./notes.server")),
   }),
   createMiddleware({ type: "function" })
     .validator((data) => {
@@ -20,7 +20,7 @@ const createEffectServerFn = base().middleware([
 
       return data;
     })
-    .server(({ next }) => next({ context: { userId: "trusted" } })),
+    .server(async ({ next }) => await next({ context: { userId: "trusted" } })),
 ]);
 
 export const renameNote = createEffectServerFn({ method: "POST" })
@@ -30,7 +30,7 @@ export const renameNote = createEffectServerFn({ method: "POST" })
   .handler(({ data, context }) =>
     Effect.gen(function* rename() {
       if (context.userId !== "trusted") {
-        return yield* Effect.die("missing native context");
+        return yield* Effect.fail("missing native context").pipe(Effect.orDie);
       }
 
       if (Effect.isEffect(context.afterRename)) {

@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "incremental": false,
+    "rootDir": "..",
+    "lib": ["ES2024"],
+    "types": ["bun"],
+    "noEmit": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "*.ts",
+    "../.agents/skills/effect-ts/scripts/*.ts",
+    "../*config.ts"
+  ]
+}

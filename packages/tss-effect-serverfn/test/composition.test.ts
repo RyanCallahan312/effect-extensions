@@ -72,9 +72,7 @@ describe("native composition", () => {
         expectTypeOf<
           Effect.Services<ReturnType<typeof recovered>>
         >().toEqualTypeOf<Catalog>();
-        expectTypeOf<
-          Effect.Success<ReturnType<typeof recovered>>
-        >().toMatchTypeOf<{
+        expectTypeOf<Effect.Success<ReturnType<typeof recovered>>>().toExtend<{
           id: number;
           title: string;
         }>();
@@ -98,8 +96,8 @@ describe("native composition", () => {
           factory()
             .validator(Input)
             .handler(({ data }) =>
-              Effect.Do.pipe(
-                Effect.bind("item", () => lookup(data)),
+              lookup(data).pipe(
+                Effect.bindTo("item"),
                 Effect.let("title", ({ item }) => item.title),
                 Effect.map(({ title }) => title)
               )
@@ -118,21 +116,25 @@ describe("native composition", () => {
           Promise<string>
         >();
 
+        const emptyRuntime = yield* makeTestRuntime(Layer.empty);
+
         const emptyFactory = createEffectServerFn().middleware([
           createEffectMiddleware({
             fallbackFailure: { code: "INTERNAL" },
-            resolve: () => ({ runPromiseExit: Effect.runPromiseExit }),
+            resolve: () => ({ runPromiseExit: emptyRuntime.runPromiseExit }),
           }),
         ]);
 
-        const missingService = () =>
-          emptyFactory()
-            .validator(Input)
-            // @ts-expect-error Composing with flow must not erase the Catalog requirement.
-            // @effect-diagnostics-next-line missingEffectContext:off
-            .handler(handler);
+        const emptyBuilder = emptyFactory().validator(Input);
 
-        expect(missingService).toBeTypeOf("function");
+        type Allowed = Parameters<
+          typeof emptyBuilder.handler<
+            { id: number; title: string },
+            MissingFailure
+          >
+        >[0];
+
+        expectTypeOf(handler).not.toExtend<Allowed>();
 
         const result = yield* runProgramEffect(
           runtime,

@@ -83,9 +83,10 @@ const fakeImds = (routes: { readonly put?: Route; readonly get: Route }) => {
       return route(recorded, attempt, signal).pipe(
         Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
         Effect.mapError(
-          () =>
+          (cause) =>
             new HttpClientError.HttpClientError({
               reason: new HttpClientError.TransportError({
+                cause,
                 description: "connection reset",
                 request,
               }),

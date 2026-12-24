@@ -13,7 +13,7 @@ The Snowflake JavaScript and ADBC drivers, examples, and benchmarks moved to the
 
 ## Requirements
 
-- **Bun** `1.3.13` (`packageManager` in `package.json`)
+- **Bun** `1.5.0` (`packageManager` in `package.json`)
 - **Node.js** `22.19.0` or newer
 
 ## Credential-free local workflow
@@ -21,14 +21,14 @@ The Snowflake JavaScript and ADBC drivers, examples, and benchmarks moved to the
 Default workspace checks use local mocks and require no AWS credentials.
 
 ```sh
-bun install          # installs dependencies and runs the Effect tsgo TypeScript patch
-bun run check        # lint, typecheck, and test all workspaces
+bun install --frozen-lockfile  # installs dependencies and patches tsrs
+bun run check        # lint, typecheck, validate skills and boundaries, and test
 bun run build        # build all workspaces via Turbo
 bun run dev          # run workspace watchers and example dev servers
 bun run format       # apply formatting and safe lint fixes (alias: bun run fix)
 ```
 
-You can also run individual stages with `bun run lint`, `bun run typecheck`, and `bun run test`.
+You can also run individual stages with `bun run lint`, `bun run typecheck`, `bun run check:effect-skill`, `bun run boundaries`, and `bun run test`.
 
 ### Browser E2E
 
@@ -38,6 +38,7 @@ After [installing Chromium](packages/tss-effect-serverfn/e2e/README.md), run `bu
 
 - `packages/*` — published libraries.
 - `packages/*/examples/*` — private Bun workspaces exercising built package exports.
+- `tools/` — private `@extensions/tooling` workspace for lint, skill verification and integration fixture loading.
 - Root config — shared linting/formatting (`ultracite`, `oxlint`, `oxfmt`), Turbo pipeline, and TypeScript solution config. Add a project reference to [`tsconfig.json`](tsconfig.json) when adding a new package.
 
 ### Codex worktrees

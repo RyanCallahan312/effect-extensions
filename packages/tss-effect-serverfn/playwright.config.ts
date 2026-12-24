@@ -12,10 +12,12 @@ const targets = apps.flatMap((app) => [
 
 export default defineConfig({
   expect: { timeout: 10_000 },
-  forbidOnly: Boolean(process.env.CI),
+  forbidOnly: true,
   fullyParallel: false,
   projects: targets.map(({ app, mode, port }) => ({
     name: `${app}-${mode}`,
+    // Why: Both spec files mutate the same in-memory note on each services server.
+    workers: app === "services" ? 1 : 2,
     testMatch: [`${app}.spec.ts`, "request-lifetime.spec.ts"],
     use: { baseURL: `http://127.0.0.1:${port}` },
   })),

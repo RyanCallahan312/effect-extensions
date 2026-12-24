@@ -1,0 +1,19 @@
+{
+  "name": "@example/playground",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./runner": "./src/use-component-runner.ts",
+    "./style.css": "./playground.css"
+  },
+  "scripts": {
+    "typecheck": "tsrs --noEmit"
+  },
+  "dependencies": {
+    "effect": "catalog:effect",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0"
+  }
+}

@@ -1,6 +1,8 @@
-import nodePath from "node:path";
+import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
 import { beforeAll, describe, expect, it } from "@effect/vitest";
 import {
   Cause,
@@ -8,17 +10,17 @@ import {
   Effect,
   Exit,
   Fiber,
+  FiberSet,
   Latch,
-  Predicate,
   Scope,
 } from "effect";
-import type { FileSystem } from "effect/FileSystem";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { createServer, normalizePath } from "vite";
 import type { Plugin, ViteDevServer } from "vite";
-import { vi } from "vitest";
 
 import { compilerPlugin } from "../src/internal/vite-plugin.ts";
-import { effectServerFns } from "../src/vite.ts";
+import { tryNative, nativeFailure } from "./native-failure.ts";
 import { closeViteServer } from "./start-fixture.ts";
 
 const id = normalizePath(
@@ -26,15 +28,17 @@ const id = normalizePath(
 );
 
 let server: ViteDevServer;
+let serverRead: FileSystem.FileSystem["readFile"];
 
 const acquireServer = (plugins: Plugin[] = []) =>
   Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      createServer({
-        configFile: false,
-        plugins,
-        server: { middlewareMode: true, ws: false },
-      })
+    tryNative(
+      async () =>
+        await createServer({
+          configFile: false,
+          plugins,
+          server: { middlewareMode: true, ws: false },
+        })
     ),
     closeViteServer
   );
@@ -42,34 +46,41 @@ const acquireServer = (plugins: Plugin[] = []) =>
 beforeAll(() =>
   acquireServer().pipe(
     Effect.tap((vite) =>
-      Effect.sync(() => {
+      Effect.gen(function* init() {
         server = vite;
+        serverRead = (yield* FileSystem.FileSystem).readFile;
       })
-    )
+    ),
+    Effect.provide(NodeFileSystem.layer)
   )
 );
 
 const imports =
   'import { createEffectServerFn as base } from "@rc312/tss-effect-serverfn";';
 
+const resolveFixture = (source: string) => ({ id: `${id}/${source}` });
+
 const lower = (
   code: string,
-  plugin = effectServerFns(),
-  resolve = (source: string, importer: string) =>
-    server.environments.ssr.pluginContainer.resolveId(source, importer)
+  plugin?: ReturnType<typeof compilerPlugin>,
+  resolve: (
+    source: string,
+    importer: string
+  ) => { id: string } | null | Promise<{ id: string } | null> = async (
+    source,
+    importer
+  ) => await server.environments.ssr.pluginContainer.resolveId(source, importer)
 ) => {
-  const { transform } = plugin;
+  const transformPlugin = plugin ?? compilerPlugin(serverRead);
 
-  if (!Predicate.isFunction(transform)) {
-    return Effect.die(new TypeError("Expected a transform hook"));
-  }
+  const context = {
+    resolve: async (source: string, importer: string) =>
+      await resolve(source, importer),
+  };
 
-  // SAFETY: This transform uses only resolve from Vite's context; full builds exercise Vite itself.
-  const context = { resolve } as ThisParameterType<typeof transform>;
-
-  return Effect.tryPromise(() =>
-    Promise.resolve(transform.call(context, code, id))
-  ).pipe(Effect.mapError((failure) => failure.cause));
+  return tryNative(
+    async () => await transformPlugin.transform.call(context, code, id)
+  ).pipe(Effect.mapError(nativeFailure));
 };
 
 describe("binding-aware lowering", () => {
@@ -77,7 +88,7 @@ describe("binding-aware lowering", () => {
     "awaits Vite shutdown and preserves a rejected close hook as the sole defect",
     () =>
       Effect.gen(function* rejectedClose() {
-        const runClose = Effect.runPromiseWith(yield* Effect.context<never>());
+        const runClose = yield* FiberSet.makeRuntimePromise();
         const entered = yield* Latch.make();
         const release = yield* Latch.make();
         const rejection = new Error("Vite close hook failed");
@@ -86,8 +97,8 @@ describe("binding-aware lowering", () => {
         yield* Scope.provide(
           acquireServer([
             {
-              closeServer: () =>
-                runClose(
+              closeServer: async () =>
+                await runClose(
                   entered.open.pipe(
                     Effect.andThen(release.await),
                     Effect.andThen(Effect.fail(rejection))
@@ -125,14 +136,7 @@ describe("binding-aware lowering", () => {
           `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`
         );
 
-        if (
-          !output ||
-          Predicate.isString(output) ||
-          !Predicate.isString(output.code)
-        ) {
-          return yield* Effect.die(new Error("Missing generated code"));
-        }
-
+        assert.ok(output);
         expect(output.code).toContain("prepareInput(makeSchema())");
         expect(output.code).toContain("effectHandler(() => program)");
         expect(output.map).toMatchObject({ sources: [id] });
@@ -157,17 +161,19 @@ describe("binding-aware lowering", () => {
           'import * as Adapter from "@rc312/tss-effect-serverfn"; export const call = Adapter.createEffectServerFn().handler(() => program);'
         );
 
-        expect(namespace).toMatchObject({
-          code: expect.stringContaining("effectHandler"),
-        });
+        expect(namespace).toHaveProperty(
+          "code",
+          expect.stringContaining("effectHandler")
+        );
 
         const reexport = yield* lower(
           'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);'
         );
 
-        expect(reexport).toMatchObject({
-          code: expect.stringContaining("effectHandler"),
-        });
+        expect(reexport).toHaveProperty(
+          "code",
+          expect.stringContaining("effectHandler")
+        );
       })
   );
 
@@ -184,22 +190,37 @@ describe("binding-aware lowering", () => {
       );
 
       expect(failure).toBeInstanceOf(Error);
-      expect(failure).toMatchObject({
-        message: expect.stringMatching(/unsupported|not supported/iu),
-      });
+      expect(failure).toHaveProperty(
+        "message",
+        expect.stringMatching(/unsupported|not supported/iu)
+      );
     })
   );
 
   it.effect("follows explicit re-exports before export stars", () =>
     Effect.gen(function* explicitReexports() {
-      expect(
-        yield* lower(
-          'import { configured } from "./exports.js"; export const call = configured().handler(() => program);'
+      const plugin = compilerPlugin((file) =>
+        Effect.succeed(
+          Buffer.from(
+            file.endsWith("exports.js")
+              ? 'export * from "./factory.js"; export {createEffectServerFn as configured} from "./factory.js"; export {createServerFn as createEffectServerFn} from "@tanstack/react-start";'
+              : `${imports}\nexport const createEffectServerFn = base;`
+          )
         )
-      ).toMatchObject({ code: expect.stringContaining("effectHandler") });
+      );
+
       expect(
         yield* lower(
-          'import { createEffectServerFn } from "./exports.js"; export const call = createEffectServerFn().handler(() => program);'
+          'import { configured } from "./exports.js"; export const call = configured().handler(() => program);',
+          plugin,
+          resolveFixture
+        )
+      ).toHaveProperty("code", expect.stringContaining("effectHandler"));
+      expect(
+        yield* lower(
+          'import { createEffectServerFn } from "./exports.js"; export const call = createEffectServerFn().handler(() => program);',
+          plugin,
+          resolveFixture
         )
       ).toBeUndefined();
     })
@@ -220,12 +241,13 @@ describe("binding-aware lowering", () => {
       const output = yield* lower(
         'import { factory } from "./entry.js"; factory().handler(() => program);',
         plugin,
-        (source) => Promise.resolve({ id: `${id}/${source}` })
+        (source) => ({ id: `${id}/${source}` })
       );
 
-      expect(output).toMatchObject({
-        code: expect.stringContaining("effectHandler"),
-      });
+      expect(output).toHaveProperty(
+        "code",
+        expect.stringContaining("effectHandler")
+      );
     })
   );
 
@@ -283,9 +305,9 @@ describe("binding-aware lowering", () => {
       );
 
       const transform = (prefix: string) =>
-        lower(entry(prefix), plugin, (source, importer) =>
-          Promise.resolve({ id: `${importer}/${source}` })
-        );
+        lower(entry(prefix), plugin, (source, importer) => ({
+          id: `${importer}/${source}`,
+        }));
 
       const outputs = yield* Effect.all(
         [transform("first"), transform("second")],
@@ -296,14 +318,16 @@ describe("binding-aware lowering", () => {
 
       for (const output of outputs) {
         for (const i of candidates) {
-          expect(output).toMatchObject({
-            code: expect.stringContaining(
+          expect(output).toHaveProperty(
+            "code",
+            expect.stringContaining(
               `f${i}().handler(_effectHandler(() => ${i}))`
-            ),
-          });
-          expect(output).toMatchObject({
-            code: expect.stringContaining(`o${i}().handler(() => ${i})`),
-          });
+            )
+          );
+          expect(output).toHaveProperty(
+            "code",
+            expect.stringContaining(`o${i}().handler(() => ${i})`)
+          );
         }
       }
     })
@@ -317,7 +341,7 @@ describe("binding-aware lowering", () => {
           yield* lower(
             `${imports}\nconst configured = (${expression}); export const call = configured().handler(() => program);`
           )
-        ).toMatchObject({ code: expect.stringContaining("effectHandler") });
+        ).toHaveProperty("code", expect.stringContaining("effectHandler"));
       })
   );
 
@@ -330,9 +354,10 @@ describe("binding-aware lowering", () => {
       );
 
       expect(failure).toBeInstanceOf(Error);
-      expect(failure).toMatchObject({
-        message: expect.stringContaining("Mutable Effect factory"),
-      });
+      expect(failure).toHaveProperty(
+        "message",
+        expect.stringContaining("Mutable Effect factory")
+      );
     })
   );
 
@@ -344,8 +369,10 @@ describe("binding-aware lowering", () => {
         yield* Effect.flip(
           lower(
             'import { factory } from "./local.js"; factory().handler(() => program);',
-            effectServerFns(),
-            () => Promise.reject(error)
+            undefined,
+            () => {
+              throw error;
+            }
           )
         )
       ).toBe(error);
@@ -368,14 +395,16 @@ describe("binding-aware lowering", () => {
       const failure = yield* Effect.flip(
         lower(
           'import { factory } from "./missing.js"; factory().handler(() => program);',
-          effectServerFns(),
-          () => Promise.resolve({ id: resolvedId })
+          undefined,
+          () => ({ id: resolvedId })
         )
       );
 
       expect(failure).toMatchObject({
         code: "ENOENT",
-        path: nodePath.normalize(resolvedId),
+        path: (yield* Effect.provide(Path.Path, NodePath.layer)).normalize(
+          resolvedId
+        ),
         syscall: "open",
       });
     })
@@ -391,41 +420,32 @@ describe("binding-aware lowering", () => {
       factory().handler(() => first);`;
 
         const parallel = `${code}\nfactory().handler(() => second);`;
-        const resolve = () => Promise.resolve({ id: moduleId });
+        const resolve = () => ({ id: moduleId });
         const started = yield* Deferred.make<true>();
         const pending = yield* Latch.make();
 
-        const load = vi
-          .fn<FileSystem["readFile"]>()
-          .mockReturnValueOnce(
-            Effect.gen(function* read() {
+        const reads: string[] = [];
+
+        const load: FileSystem.FileSystem["readFile"] = Effect.fnUntraced(
+          function* read(file: string) {
+            reads.push(file);
+
+            if (reads.length === 1) {
               yield* Deferred.succeed(started, true);
               yield* pending.await;
 
               return Buffer.from("export const factory = () => ordinary;");
-            })
-          )
-          .mockReturnValue(
-            Effect.succeed(
-              Buffer.from(`${imports}\nexport const factory = base;`)
-            )
-          );
+            }
+
+            return Buffer.from(`${imports}\nexport const factory = base;`);
+          }
+        );
 
         const plugin = compilerPlugin(load);
-        const { watchChange } = plugin;
-
-        if (!Predicate.isFunction(watchChange)) {
-          return yield* Effect.die(
-            new TypeError("Expected a watchChange hook")
-          );
-        }
 
         const transform = (input: string) => lower(input, plugin, resolve);
 
         const original = yield* Effect.forkScoped(transform(code));
-
-        // SAFETY: The hook only invalidates the cache; it does not use its Vite context.
-        const context = {} as ThisParameterType<typeof watchChange>;
 
         yield* Effect.gen(function* invalidate() {
           yield* Deferred.await(started);
@@ -434,23 +454,21 @@ describe("binding-aware lowering", () => {
             yield* Effect.yieldNow;
           }
 
-          yield* Effect.tryPromise(() =>
-            Promise.resolve(
-              watchChange.call(context, moduleId, { event: "update" })
-            )
+          plugin.watchChange();
+          expect(yield* transform(parallel)).toHaveProperty(
+            "code",
+            expect.stringContaining("effectHandler(() => second)")
           );
-          expect(yield* transform(parallel)).toMatchObject({
-            code: expect.stringContaining("effectHandler(() => second)"),
-          });
           expect(original.pollUnsafe()).toBeUndefined();
-          expect(load.mock.calls).toEqual([[moduleId], [moduleId]]);
+          expect(reads).toEqual([moduleId, moduleId]);
         }).pipe(Effect.ensuring(pending.open));
 
         expect(yield* Fiber.join(original)).toBeUndefined();
-        expect(yield* transform(code)).toMatchObject({
-          code: expect.stringContaining("effectHandler(() => first)"),
-        });
-        expect(load.mock.calls).toEqual([[moduleId], [moduleId]]);
+        expect(yield* transform(code)).toHaveProperty(
+          "code",
+          expect.stringContaining("effectHandler(() => first)")
+        );
+        expect(reads).toEqual([moduleId, moduleId]);
       })
   );
 });

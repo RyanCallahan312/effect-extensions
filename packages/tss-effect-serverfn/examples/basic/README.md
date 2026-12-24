@@ -7,7 +7,7 @@ A service-free TanStack React Start app demonstrating raw Effect Schema validati
 From the **repository root**:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 bun run --cwd packages/tss-effect-serverfn/examples/basic dev
 ```
@@ -42,7 +42,7 @@ Open `/cancellation` and choose **Start request**, then **Check server**. Once t
   | `pipe + flatMap + map` | `getPipedGreeting` | Standalone `pipe`, `.pipe`, dependent Effects, pure `map` |
   | `flow + Effect.all` | `getFlowGreeting` | Composed handler function with bounded concurrency (`concurrency: 2`) |
   | `Effect.fn` | `getFnGreeting` | Named traced handler with `Effect.annotateLogs` |
-  | `Do + bind + let` | `getDoGreeting` | `Effect.Do` with `Effect.bind` and pure `Effect.let` |
+  | `Effect.all + let` | `getDoGreeting` | Named results from `Effect.all` with pure `Effect.let` |
 
   See the [composition guide](../../docs/composition.md) for annotated snippets and guidance on choosing operators.
 
@@ -51,7 +51,7 @@ Open `/cancellation` and choose **Start request**, then **Check server**. Once t
   - **Server redirect** calls `visitAbout({ signal })` and resolves Start's native `redirect({ to: "/about" })` inside the mounted component's Effect rather than via `useServerFn`, so leaving the page interrupts the RPC and prevents a buffered redirect from navigating later.
 - **Navigation, unmount & loader cancellation**:
   - Top nav links (**Greeting** `/` and **About** `/about`) exercise client-side navigation.
-  - Event-handler requests run through [`../use-component-runner.ts`](../use-component-runner.ts), which closes its `Scope` on unmount. Leaving `/` interrupts any pending greeting or redirect RPC; a late response arriving after unmount cannot update the greeting, update **Latest request**, or trigger navigation.
+  - Event-handler requests run through [`../playground/src/use-component-runner.ts`](../playground/src/use-component-runner.ts), which closes its `Scope` on unmount. Leaving `/` interrupts any pending greeting or redirect RPC; a late response arriving after unmount cannot update the greeting, update **Latest request**, or trigger navigation.
   - The `/` route loader passes `abortController.signal` to `getGreeting`, so superseding navigation cancels an in-flight loader RPC.
 
 ## Code walkthrough

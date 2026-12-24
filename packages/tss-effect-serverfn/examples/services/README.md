@@ -7,7 +7,7 @@ An in-memory notes app backed by one application-owned `ManagedRuntime` and a `C
 From the **repository root**:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 bun run --cwd packages/tss-effect-serverfn/examples/services dev
 ```
@@ -42,7 +42,7 @@ bun run --cwd packages/tss-effect-serverfn/examples/services typecheck
 - **Typed recovery with `catchTag`**: Enabling **Recover missing notes with catchTag** routes the form to `renameNoteIfPresent`, which turns `NoteMissing` into a successful `{ saved: false, title: null }` response. Schema rejections (empty title) and defects (`"crash"`) still reject. See [pipe service work and recover a business error](../../docs/composition.md#pipe-service-work-and-recover-a-business-error).
 - **Latest request vs. saved state**: **Current service state** displays the persisted title separately from **Latest request** (which shows `Ready` / `Running…` / `Success` / `Failure`, `POST · renameNote` or `POST · renameNoteIfPresent`, submitted input, and exact client-visible JSON), so failed or skipped requests are never mistaken for mutations. Private diagnostics (such as `services-private-diagnostic`) never reach the browser.
 - **Unmount & loader cancellation**:
-  - Mutations run through [`../use-component-runner.ts`](../use-component-runner.ts). Leaving the page interrupts a pending rename so a late reply cannot refresh the router or update **Latest request**; a rename already applied on the server is not rolled back.
+  - Mutations run through [`../playground/src/use-component-runner.ts`](../playground/src/use-component-runner.ts). Leaving the page interrupts a pending rename so a late reply cannot refresh the router or update **Latest request**; a rename already applied on the server is not rolled back.
   - The `/` loader passes `abortController.signal` to `getNote`, so a superseding navigation cancels a pending read.
 
 ## Runtime lifecycle

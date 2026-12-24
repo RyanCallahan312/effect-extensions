@@ -2,21 +2,24 @@
   "name": "@example/imds-instance-info",
   "private": true,
   "type": "module",
+  "imports": {
+    "#*.ts": "./dist/*.js"
+  },
   "scripts": {
-    "build": "tsc -b tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json",
+    "build": "tsrs -b tsconfig.json tsconfig.mock.json",
+    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json",
     "test": "vitest run",
     "start": "node dist/main.js",
     "mock": "node dist/mock-imds-server.js"
   },
   "dependencies": {
-    "@effect/platform-node": "4.1.7",
+    "@effect/platform-node": "catalog:effect",
     "@rc312/effect-aws-imds": "workspace:*",
-    "effect": "^4.1.7"
+    "effect": "catalog:effect"
   },
   "devDependencies": {
-    "@effect/vitest": "^4.1.7",
-    "@types/node": "^26.6.5",
-    "vitest": "^5.0.4"
+    "@effect/vitest": "catalog:testing",
+    "@types/node": "catalog:typescript",
+    "vitest": "catalog:testing"
   }
 }

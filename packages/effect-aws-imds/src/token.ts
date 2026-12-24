@@ -11,10 +11,10 @@ import {
 import { HttpClient } from "effect/http";
 import { PreventSchedulerYield } from "effect/Scheduler";
 
-import { AwsImdsConfig } from "./config.ts";
-import { cacheSuccessfulRead, failureDetails } from "./internal.ts";
-import { AwsImdsTokenError } from "./token-error.ts";
-import { imdsTransport, TOKEN_HEADER } from "./transport.ts";
+import { AwsImdsConfig } from "#config.ts";
+import { cacheSuccessfulRead, failureDetails } from "#internal.ts";
+import { AwsImdsTokenError } from "#token-error.ts";
+import { imdsTransport, TOKEN_HEADER } from "#transport.ts";
 
 const TOKEN_PATH = "/latest/api/token";
 const TOKEN_TTL_HEADER = "x-aws-ec2-metadata-token-ttl-seconds";
@@ -32,7 +32,7 @@ const ttlSeconds = (ttl: Duration.Duration) =>
     Math.max(MIN_TTL_SECONDS, Math.floor(Duration.toSeconds(ttl)))
   );
 
-// Refresh 30 seconds early, or halfway through a short-lived token.
+// Why: Refresh 30 seconds early, or halfway through a short-lived token.
 const refreshAfter = (ttl: Duration.Duration) =>
   Duration.max(
     Duration.subtract(ttl, REFRESH_MARGIN),
@@ -41,6 +41,45 @@ const refreshAfter = (ttl: Duration.Duration) =>
 
 const toTokenError = (cause: Error) =>
   new AwsImdsTokenError(failureDetails(cause));
+
+const make = Effect.gen(function* make() {
+  const settings = yield* AwsImdsConfig;
+  const seconds = ttlSeconds(settings.tokenTtl);
+
+  const client = (yield* HttpClient.HttpClient).pipe(imdsTransport(settings));
+
+  const fetchToken = client
+    .put(TOKEN_PATH, { headers: { [TOKEN_TTL_HEADER]: String(seconds) } })
+    .pipe(
+      Effect.flatMap((response) => response.text),
+      Effect.flatMap((text) => decodeToken(text)),
+      Effect.map((token) => Redacted.make(token, { label: TOKEN_HEADER })),
+      Effect.mapError(toTokenError),
+      Effect.withSpan("AwsImdsToken.fetch")
+    );
+
+  const tokens = yield* cacheSuccessfulRead(
+    fetchToken,
+    refreshAfter(Duration.seconds(seconds))
+  );
+
+  const current = Cache.get(tokens, TOKEN_PATH);
+  const clear = Cache.invalidate(tokens, TOKEN_PATH);
+
+  return {
+    clear,
+    get: current,
+    invalidate: (rejected: Redacted.Redacted) =>
+      Cache.getSuccess(tokens, TOKEN_PATH).pipe(
+        Effect.flatMap((cached) =>
+          Option.contains(cached, rejected) ? clear : Effect.void
+        ),
+        // Why: Atomically check and remove the completed entry; invalidateWhen also awaits pending PUTs.
+        Effect.provideService(PreventSchedulerYield, true),
+        Effect.withSpan("AwsImdsToken.invalidate")
+      ),
+  };
+});
 
 /**
  * IMDSv2 session tokens.
@@ -57,61 +96,14 @@ const toTokenError = (cause: Error) =>
  */
 class AwsImdsToken extends Context.Service<
   AwsImdsToken,
-  {
-    readonly get: Effect.Effect<Redacted.Redacted<string>, AwsImdsTokenError>;
-    readonly invalidate: (
-      rejected: Redacted.Redacted<string>
-    ) => Effect.Effect<void>;
-    readonly clear: Effect.Effect<void>;
-  }
+  Effect.Success<typeof make>
 >()("@rc312/effect-aws-imds/AwsImdsToken") {
-  /** Requests tokens through the `HttpClient`, configured by `AwsImdsConfig`. */
+  static readonly make = make;
   static readonly layer: Layer.Layer<
     AwsImdsToken,
     never,
     HttpClient.HttpClient
-  > = Layer.effect(
-    AwsImdsToken,
-    Effect.gen(function* make() {
-      const settings = yield* AwsImdsConfig;
-      const seconds = ttlSeconds(settings.tokenTtl);
-
-      const client = (yield* HttpClient.HttpClient).pipe(
-        imdsTransport(settings)
-      );
-
-      const fetchToken = client
-        .put(TOKEN_PATH, { headers: { [TOKEN_TTL_HEADER]: String(seconds) } })
-        .pipe(
-          Effect.flatMap((response) => response.text),
-          Effect.flatMap((text) => decodeToken(text)),
-          Effect.map((token) => Redacted.make(token, { label: TOKEN_HEADER })),
-          Effect.mapError(toTokenError),
-          Effect.withSpan("AwsImdsToken.fetch")
-        );
-
-      const tokens = yield* cacheSuccessfulRead(
-        fetchToken,
-        refreshAfter(Duration.seconds(seconds))
-      );
-
-      const current = Cache.get(tokens, TOKEN_PATH);
-      const clear = Cache.invalidate(tokens, TOKEN_PATH);
-
-      return AwsImdsToken.of({
-        clear,
-        get: current,
-        invalidate: (rejected) =>
-          Cache.getSuccess(tokens, TOKEN_PATH).pipe(
-            Effect.flatMap((cached) =>
-              Option.contains(cached, rejected) ? clear : Effect.void
-            ),
-            // Atomically check and remove the completed entry; invalidateWhen also awaits pending PUTs.
-            Effect.provideService(PreventSchedulerYield, true)
-          ),
-      });
-    })
-  );
+  > = Layer.effect(this, this.make);
 }
 
 export { AwsImdsToken };

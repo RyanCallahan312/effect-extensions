@@ -8,7 +8,6 @@ import { Schema } from "effect";
  *
  * @since 0.1.0
  */
-// oxlint-disable-next-line unicorn/throw-new-error -- TaggedError is a class factory.
 export class AwsImdsTokenError extends Schema.TaggedError<
   AwsImdsTokenError,
   { readonly brand: unique symbol }

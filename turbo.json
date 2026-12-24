@@ -1,21 +1,73 @@
 {
   "$schema": "https://turborepo.com/schema.json",
-  "globalDependencies": [
-    "tsconfig.json",
-    "tsconfig.base.json",
-    "packages/tss-effect-serverfn/examples/playground.css",
-    "packages/tss-effect-serverfn/examples/use-component-runner.ts"
-  ],
+  "globalDependencies": ["bunfig.toml", "tsconfig.json", "tsconfig.base.json"],
+  "boundaries": {
+    "tags": {
+      "app": {
+        "dependents": {
+          "allow": []
+        }
+      }
+    }
+  },
   "tasks": {
     "//#lint": {
+      "dependsOn": ["^build"],
+      "outputs": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "packages/**",
+        "tools/**",
+        "!**/dist/**",
+        "!**/.cache/**",
+        "!**/node_modules/**",
+        "!**/.turbo/**"
+      ]
+    },
+    "//#skill:docs": {
+      "inputs": [
+        ".agents/skills/**",
+        "tools/**",
+        "package.json",
+        "bun.lock",
+        "oxlint.config.ts",
+        "AGENTS.md",
+        "README.md"
+      ],
       "outputs": []
     },
-    "//#fix": {
-      "cache": false
+    "//#skill:examples": {
+      "inputs": [
+        ".agents/skills/**",
+        "tools/**",
+        "package.json",
+        "bun.lock",
+        "oxlint.config.ts",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "outputs": []
+    },
+    "//#skill:tests": {
+      "inputs": [
+        ".agents/skills/**",
+        "tools/**",
+        "package.json",
+        "bun.lock",
+        "oxlint.config.ts",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "outputs": []
     },
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".cache/build.tsbuildinfo"]
+      "outputs": [
+        "dist/**",
+        ".cache/build.tsbuildinfo",
+        ".cache/mock.tsbuildinfo",
+        "src/routeTree.gen.ts"
+      ]
     },
     "dev": {
       "cache": false,
@@ -28,6 +80,10 @@
     "test": {
       "dependsOn": ["build"],
       "outputs": []
+    },
+    "@rc312/tss-effect-serverfn#typecheck": {
+      "dependsOn": ["build"],
+      "outputs": ["test/type-fixtures/routeTree.gen.ts"]
     }
   }
 }

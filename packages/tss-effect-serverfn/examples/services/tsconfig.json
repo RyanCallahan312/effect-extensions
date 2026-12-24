@@ -1,4 +1,5 @@
 {
+  "extends": "../../../../tsconfig.base.json",
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
@@ -9,7 +10,14 @@
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "rootDir": "..",
+    "composite": false,
+    "incremental": false,
+    "paths": {
+      "#*.ts": ["./src/*.ts"],
+      "#*.tsx": ["./src/*.tsx"]
+    }
   },
   "include": ["src", "vite.config.ts"]
 }

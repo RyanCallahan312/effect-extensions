@@ -1,20 +1,33 @@
 import { Effect, Schema } from "effect";
 import { HttpServerRequest } from "effect/http";
 
-import { createEffectServerFn } from "./effect-server-fn.ts";
+import { createEffectServerFn } from "#effect-server-fn.ts";
 
 const Id = Schema.String.check(Schema.isUUID());
 
-// Bounded, process-local observations for the single-server example.
-const observations = new Map<
-  string,
-  {
-    finalizers: number;
-    disconnected: boolean;
-    aborted: boolean;
-    encoding: string | null;
+// Why: Bounded, process-local observations for the single-server example.
+const Observation = Schema.Struct({
+  aborted: Schema.mutableKey(Schema.Boolean),
+  disconnected: Schema.mutableKey(Schema.Boolean),
+  encoding: Schema.NullOr(Schema.String),
+  finalizers: Schema.mutableKey(Schema.Int),
+});
+
+class RequestObservations extends Map<string, typeof Observation.Type> {
+  track(id: string, state: typeof Observation.Type) {
+    if (this.size >= 64) {
+      const oldest = this.keys().next().value;
+
+      if (oldest !== undefined) {
+        this.delete(oldest);
+      }
+    }
+
+    this.set(id, state);
   }
->();
+}
+
+const observations = new RequestObservations();
 
 export const slowRequest = createEffectServerFn({ method: "POST" })
   .validator(Id)
@@ -22,43 +35,32 @@ export const slowRequest = createEffectServerFn({ method: "POST" })
     Effect.gen(function* runSlowRequest() {
       const request = yield* HttpServerRequest.HttpServerRequest;
 
-      const state = {
+      const state = Observation.make({
         aborted: false,
         disconnected: false,
         encoding: request.headers["accept-encoding"] ?? null,
         finalizers: 0,
-      };
+      });
 
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           state.disconnected =
-            request.source instanceof Request && request.source.signal.aborted;
+            Schema.is(Schema.instanceOf(Request))(request.source) &&
+            request.source.signal.aborted;
           state.finalizers += 1;
         })
       );
 
-      yield* Effect.tryPromise((signal) => {
-        if (observations.size >= 64) {
-          const oldest = observations.keys().next().value;
+      yield* Effect.callback<never>((_resume, signal) => {
+        observations.track(data, state);
 
-          if (oldest) {
-            observations.delete(oldest);
-          }
-        }
-
-        observations.set(data, state);
-
-        // oxlint-disable-next-line promise/avoid-new -- Simulate a foreign operation that only settles on abort.
-        return new Promise<void>((resolve) => {
-          signal.addEventListener(
-            "abort",
-            () => {
-              state.aborted = true;
-              resolve();
-            },
-            { once: true }
-          );
-        });
+        signal.addEventListener(
+          "abort",
+          () => {
+            state.aborted = true;
+          },
+          { once: true }
+        );
       }).pipe(Effect.timeoutOption("30 seconds"));
 
       return "Finished";
@@ -67,4 +69,10 @@ export const slowRequest = createEffectServerFn({ method: "POST" })
 
 export const checkRequest = createEffectServerFn({ method: "GET" })
   .validator(Id)
-  .handler(({ data }) => Effect.sync(() => observations.get(data) ?? null));
+  .handler(({ data }) =>
+    Effect.sync(() => {
+      const state = observations.get(data);
+
+      return state ?? null;
+    })
+  );

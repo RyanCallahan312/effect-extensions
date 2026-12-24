@@ -1,4 +1,4 @@
-import { Predicate } from "effect";
+import { Predicate, Schema } from "effect";
 import type { Cause } from "effect";
 
 /**
@@ -7,10 +7,13 @@ import type { Cause } from "effect";
  */
 type Disposition = "suppress" | "boundary" | "native";
 
+const isSuppressed = Schema.is(Schema.Literal("suppress"));
+const isNative = Schema.is(Schema.Literal("native"));
+
 interface FailureState {
   readonly disposition: Disposition;
   readonly cause?: Cause.Cause<unknown>;
-  accepted: boolean;
+  readonly accepted: boolean;
 }
 
 const makeRegistry = () => ({
@@ -23,17 +26,35 @@ const makeRegistry = () => ({
  * rejections recognizable when this module is replaced.
  */
 const registry: ReturnType<typeof makeRegistry> = (() => {
-  if (import.meta.hot) {
-    import.meta.hot.data.effectServerFnProvenance ??= makeRegistry();
+  if (import.meta.hot !== undefined) {
+    const data: unknown = import.meta.hot.data;
 
-    return import.meta.hot.data.effectServerFnProvenance;
+    if (!Predicate.isObject(data)) {
+      return makeRegistry();
+    }
+
+    const key = "effectServerFnProvenance";
+    const stored = data[key];
+
+    if (
+      Predicate.hasProperty(stored, "failures") &&
+      Schema.is(Schema.instanceOf(WeakMap<object, FailureState>))(
+        stored.failures
+      )
+    ) {
+      return { failures: stored.failures };
+    }
+
+    const initial = makeRegistry();
+    data[key] = initial;
+
+    return initial;
   }
 
   return makeRegistry();
 })();
 
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Lookup accepts arbitrary rejection values and narrows before touching the identity registry.
-const getFailureState = (error: unknown) =>
+const getFailureState = (error: Cause.UnknownError["cause"]) =>
   Predicate.isObject(error) ? registry.failures.get(error) : undefined;
 
 /**
@@ -75,13 +96,15 @@ export const ownFailure = <P extends object>(
  * @param error - The original rejection object, not a deserialized copy.
  * @returns A policy snapshot, or `undefined` for an unrecognized value.
  */
-export const getServerFnFailureDisposition = <E>(error: E) => {
+export const getServerFnFailureDisposition = (
+  error: Cause.UnknownError["cause"]
+) => {
   const state = getFailureState(error);
 
   return state
     ? {
-        capture: state.disposition !== "suppress",
-        handled: state.disposition !== "native",
+        capture: !isSuppressed(state.disposition),
+        handled: !isNative(state.disposition),
       }
     : undefined;
 };
@@ -94,8 +117,8 @@ export const getServerFnFailureDisposition = <E>(error: E) => {
  * @param error - The original rejection identity observed on the server.
  * @returns Its registered Cause, or `undefined` when none is available.
  */
-export const getServerFnFailureCause = <E>(
-  error: E
+export const getServerFnFailureCause = (
+  error: Cause.UnknownError["cause"]
 ): Cause.Cause<unknown> | undefined => getFailureState(error)?.cause;
 
 /**
@@ -108,18 +131,22 @@ export const getServerFnFailureCause = <E>(
  * @returns `false` for suppressed or already-accepted registered failures;
  * `true` for the first allowed event or any unrecognized value.
  */
-export const acceptServerFnErrorEvent = <E>(error: E) => {
+export const acceptServerFnErrorEvent = (
+  error: Cause.UnknownError["cause"]
+) => {
   const state = getFailureState(error);
 
   if (!state) {
     return true;
   }
 
-  if (state.disposition === "suppress" || state.accepted) {
+  if (isSuppressed(state.disposition) || state.accepted) {
     return false;
   }
 
-  state.accepted = true;
+  if (Predicate.isObject(error)) {
+    registry.failures.set(error, { ...state, accepted: true });
+  }
 
   return true;
 };

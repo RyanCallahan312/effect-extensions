@@ -15,9 +15,8 @@ it.effect(
       const features: string[] = [];
 
       const logger = Logger.make((options) => {
-        features.push(
-          String(Logger.formatStructured.log(options).annotations.feature)
-        );
+        const { feature } = Logger.formatStructured.log(options).annotations;
+        features.push(String(feature));
       });
 
       let reports = 0;

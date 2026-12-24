@@ -1,9 +1,10 @@
 import * as NodeFileSystem from "@effect/platform-node-shared/NodeFileSystem";
+import { Schema } from "effect";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import type { Plugin } from "vite";
 
-import { compilerPlugin } from "./internal/vite-plugin.ts";
+import { compilerPlugin } from "#internal/vite-plugin.ts";
 
 /**
  * Adapt Effect Schemas and handlers before TanStack Start compiles server functions.
@@ -34,13 +35,18 @@ export const effectServerFns = (): Plugin => {
   return {
     ...compilerPlugin(fs.readFile),
     configurePreviewServer({ middlewares }) {
-      // Vite 8's @polka/compression queues res.on("close") until the
-      // first write. Start needs that listener while the RPC is pending.
+      // Why: Vite 8's @polka/compression queues res.on("close") until the
+      // Why: first write. Start needs that listener while the RPC is pending.
       const encodings = new WeakMap<object, string>();
       middlewares.use((request, _response, next) => {
         const encoding = request.headers["accept-encoding"];
 
-        if (request.headers["x-tsr-serverfn"] === "true" && encoding) {
+        if (
+          Schema.is(Schema.Literal("true"))(
+            request.headers["x-tsr-serverfn"]
+          ) &&
+          encoding !== undefined
+        ) {
           encodings.set(request, encoding);
           request.headers["accept-encoding"] = "identity";
         }
@@ -48,12 +54,12 @@ export const effectServerFns = (): Plugin => {
         next();
       });
 
-      // After Vite's built-ins, before Start reads the request headers.
+      // Why: After Vite's built-ins, before Start reads the request headers.
       return () => {
         middlewares.use((request, _response, next) => {
           const encoding = encodings.get(request);
 
-          if (encoding) {
+          if (encoding !== undefined) {
             request.headers["accept-encoding"] = encoding;
           }
 
@@ -61,5 +67,5 @@ export const effectServerFns = (): Plugin => {
         });
       };
     },
-  };
+  } satisfies Plugin;
 };

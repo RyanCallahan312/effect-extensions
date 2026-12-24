@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.test.json",
   "include": ["test/type-fixtures/**/*.ts"],
-  "exclude": []
+  "exclude": [],
+  "compilerOptions": {
+    "moduleResolution": "Bundler",
+    "module": "ESNext",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"]
+  }
 }

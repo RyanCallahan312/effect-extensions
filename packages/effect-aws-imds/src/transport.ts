@@ -1,4 +1,4 @@
-import { Effect, Redacted } from "effect";
+import { Effect, Redacted, Schema } from "effect";
 import {
   Headers,
   HttpClient,
@@ -6,13 +6,13 @@ import {
   HttpClientRequest,
 } from "effect/http";
 
-import type { AwsImdsSettings } from "./config.ts";
-import type { AwsImdsToken } from "./token.ts";
+import type { AwsImdsSettings } from "#config.ts";
+import type { AwsImdsToken } from "#token.ts";
 
 const TOKEN_HEADER = "x-aws-ec2-metadata-token";
 const UNAUTHORIZED = 401;
 
-// Redacts the session token from client spans that capture request headers.
+// Why: Redacts the session token from client spans that capture request headers.
 const redactTokenHeader = Effect.updateService(
   Headers.CurrentRedactedNames,
   (names) => [...names, TOKEN_HEADER]
@@ -32,25 +32,27 @@ const imdsTransport =
       HttpClient.withScope,
       HttpClient.mapRequest(HttpClientRequest.prependUrl(settings.endpoint)),
       HttpClient.filterStatusOk,
-      // HTTP responses memoize their text, so callers can read it again after
-      // the complete download has succeeded within the attempt's deadline.
+      // Why: HTTP responses memoize their text, so callers can read it again after
+      // Why: the complete download has succeeded within the attempt's deadline.
       HttpClient.tap((response) => response.text),
       HttpClient.transformResponse(Effect.timeout(settings.attemptTimeout)),
-      // Release unread error bodies before retrying or returning a terminal status.
+      // Why: Release unread error bodies before retrying or returning a terminal status.
       HttpClient.transformResponse(Effect.scoped),
       HttpClient.retryTransient({
         schedule: settings.retrySchedule,
-        // Reading the text body can fail after headers have already arrived.
-        // Schema/JSON decoding happens outside this transport policy.
+        // Why: Reading the text body can fail after headers have already arrived.
+        // Why: Schema/JSON decoding happens outside this transport policy.
         while: (error) =>
           HttpClientError.isHttpClientError(error) &&
-          error.reason instanceof HttpClientError.DecodeError,
+          Schema.is(Schema.instanceOf(HttpClientError.DecodeError))(
+            error.reason
+          ),
       })
     );
 
-const isUnauthorized = <E>(error: E) =>
-  HttpClientError.isHttpClientError(error) &&
-  error.response?.status === UNAUTHORIZED;
+const isUnauthorized = (cause: unknown) =>
+  HttpClientError.isHttpClientError(cause) &&
+  cause.response?.status === UNAUTHORIZED;
 
 /**
  * Wraps a client so every request carries a session token. The token is

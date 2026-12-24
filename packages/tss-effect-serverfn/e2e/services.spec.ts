@@ -1,7 +1,8 @@
 import { expect } from "@playwright/test";
 import type { Locator, Page, Response } from "@playwright/test";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
+import { tryNative } from "../test/native-failure.ts";
 import { clickForResponse, readRenderedJson, test } from "./fixtures.ts";
 
 const isMutation = (response: Response) =>
@@ -30,6 +31,7 @@ test("mobile presets bring the actual result into view without horizontal overfl
 
 test("scenario buttons display exact public failures, recovery, and successful saves", async ({
   page,
+  run,
 }) => {
   await page.goto("/");
   const status = page.getByRole("status", { name: "Request status" });
@@ -41,50 +43,63 @@ test("scenario buttons display exact public failures, recovery, and successful s
 
   const before = (await savedTitle.textContent()) ?? "";
 
-  // oxlint-disable eslint/no-await-in-loop -- Run scenarios sequentially against the same service state.
-  for (const scenario of [
-    {
-      id: "1",
-      label: "Invalid input",
-      payload: { code: "INVALID_INPUT", message: "Invalid input" },
-      title: "",
-    },
-    {
-      id: "missing",
-      label: "Missing note",
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- Assert the serialized public wire contract, not an Effect error instance.
-      payload: { _tag: "NoteMissing", message: "Note does not exist" },
-      title: "Missing note example",
-    },
-    {
-      id: "1",
-      label: "Server defect",
-      payload: { code: "INTERNAL", message: "Something went wrong" },
-      title: "crash",
-    },
-  ]) {
-    await page
-      .getByRole("button", { exact: true, name: scenario.label })
-      .click();
-    await expect(status).toHaveText("Failure");
-    await expect(page.getByRole("alert")).toHaveText(scenario.payload.message);
-    expect(await readRenderedJson(payload)).toEqual(scenario.payload);
-    expect(await readRenderedJson(page.getByLabel("Submitted input"))).toEqual({
-      id: scenario.id,
-      title: scenario.title,
-    });
-    await expect(page.getByLabel("Note ID")).toHaveValue(scenario.id);
-    await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
-      scenario.title
-    );
-    await expect(savedTitle).toHaveText(before);
-    await expect(recovery).not.toBeChecked();
-    await expect(saveStatus).toHaveCount(0);
-    await expect(page.locator("body")).not.toContainText(
-      "services-private-diagnostic"
-    );
-  }
-  // oxlint-enable eslint/no-await-in-loop
+  const Missing = Schema.TaggedStruct("NoteMissing", {
+    message: Schema.String,
+  });
+
+  await run(
+    Effect.forEach(
+      [
+        {
+          id: "1",
+          label: "Invalid input",
+          payload: { code: "INVALID_INPUT", message: "Invalid input" },
+          title: "",
+        },
+        {
+          id: "missing",
+          label: "Missing note",
+
+          payload: Missing.make({ message: "Note does not exist" }),
+          title: "Missing note example",
+        },
+        {
+          id: "1",
+          label: "Server defect",
+          payload: { code: "INTERNAL", message: "Something went wrong" },
+          title: "crash",
+        },
+      ],
+      (scenario) =>
+        tryNative(async () => {
+          await page
+            .getByRole("button", { exact: true, name: scenario.label })
+            .click();
+          await expect(status).toHaveText("Failure");
+          await expect(page.getByRole("alert")).toHaveText(
+            scenario.payload.message
+          );
+          expect(await readRenderedJson(payload)).toEqual(scenario.payload);
+          expect(
+            await readRenderedJson(page.getByLabel("Submitted input"))
+          ).toEqual({
+            id: scenario.id,
+            title: scenario.title,
+          });
+          await expect(page.getByLabel("Note ID")).toHaveValue(scenario.id);
+          await expect(page.getByLabel("Title", { exact: true })).toHaveValue(
+            scenario.title
+          );
+          await expect(savedTitle).toHaveText(before);
+          await expect(recovery).not.toBeChecked();
+          await expect(saveStatus).toHaveCount(0);
+          await expect(page.locator("body")).not.toContainText(
+            "services-private-diagnostic"
+          );
+        }),
+      { concurrency: 1, discard: true }
+    )
+  );
 
   await page
     .getByRole("button", { exact: true, name: "Recover missing note" })
@@ -250,11 +265,11 @@ for (const scenario of [
   });
 }
 
-test("keeps service implementation out of delivered browser JavaScript", ({
+test("keeps service implementation out of delivered browser JavaScript", async ({
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* deliveredScripts() {
       const scripts: Response[] = [];
 
@@ -268,16 +283,19 @@ test("keeps service implementation out of delivered browser JavaScript", ({
         Effect.sync(() => page.on("response", record)),
         () => Effect.sync(() => page.off("response", record))
       );
-      yield* Effect.tryPromise(() => page.goto("/"));
-      yield* Effect.tryPromise(() =>
-        expect(page.getByRole("button", { name: "Save note" })).toBeEnabled()
-      );
+      yield* tryNative(async () => await page.goto("/"));
+      yield* tryNative(async () => {
+        await expect(
+          page.getByRole("button", { name: "Save note" })
+        ).toBeEnabled();
+      });
       expect(scripts.length).toBeGreaterThan(0);
 
       for (const script of scripts) {
-        const source = yield* Effect.tryPromise(() => script.text());
+        const source = yield* tryNative(async () => await script.text());
         expect(source).not.toContain("services-private-diagnostic");
         expect(source).not.toContain("example/Notes");
       }
     }).pipe(Effect.scoped)
-  ));
+  );
+});

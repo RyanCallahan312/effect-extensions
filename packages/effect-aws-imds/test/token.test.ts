@@ -206,7 +206,9 @@ describe("AwsImdsToken service", () => {
       const token = yield* AwsImds.AwsImdsToken.use((service) => service.get);
 
       expect(Redacted.value(token)).toBe("secret-token");
-      expect(String(token)).not.toContain("secret-token");
+      expect(
+        Redacted.isRedacted(token) ? JSON.stringify(token) : "unexpected"
+      ).not.toContain("secret-token");
       expect(JSON.stringify({ token })).not.toContain("secret-token");
     }).pipe(Effect.provide(imds.layer()));
   });

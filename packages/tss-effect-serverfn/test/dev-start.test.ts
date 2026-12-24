@@ -1,9 +1,10 @@
+import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
-import path from "node:path";
+import { mock } from "node:test";
 
-import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import {
@@ -19,9 +20,11 @@ import {
   Scope,
 } from "effect";
 import { FetchHttpClient, HttpClient, HttpServer } from "effect/http";
+import * as Path from "effect/Path";
 import { createServer, isRunnableDevEnvironment } from "vite";
 
 import { effectServerFns } from "../src/vite.ts";
+import { tryNative } from "./native-failure.ts";
 import {
   acquireFixtureServer,
   closeViteServer,
@@ -44,14 +47,15 @@ const reloadDevFixture = Effect.fnUntraced(function* reloadDevFixture(
   const runtimes = yield* Scope.fork(yield* Effect.scope, "sequential");
 
   const dev = yield* Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      createServer({
-        configFile: false,
-        logLevel: "silent",
-        plugins: [effectServerFns(), tanstackStart()],
-        root,
-        server: { host: "127.0.0.1", port: 0 },
-      })
+    tryNative(
+      async () =>
+        await createServer({
+          configFile: false,
+          logLevel: "silent",
+          plugins: [effectServerFns(), tanstackStart()],
+          root,
+          server: { host: "127.0.0.1", port: 0 },
+        })
     ),
     closeViteServer
   );
@@ -59,52 +63,61 @@ const reloadDevFixture = Effect.fnUntraced(function* reloadDevFixture(
   const { ssr } = dev.environments;
 
   if (!isRunnableDevEnvironment(ssr)) {
-    return yield* Effect.die(new Error("Dev server has no SSR runner"));
+    assert.fail("Dev server has no SSR runner");
   }
 
   const currentApp = acquireFixtureServer(
-    Effect.tryPromise(() =>
-      ssr.runner.import<FixtureServerModule>("/src/server.js")
+    tryNative(
+      async () => await ssr.runner.import<FixtureServerModule>("/src/server.js")
     )
   ).pipe(Scope.provide(runtimes));
 
   const originalApp = yield* currentApp;
-  yield* Effect.tryPromise(() => dev.listen()).pipe(Effect.uninterruptible);
+  yield* tryNative(async () => await dev.listen()).pipe(Effect.uninterruptible);
   const address = dev.httpServer?.address();
 
-  if (!address || Predicate.isString(address)) {
-    return yield* Effect.die(new Error("Dev server has no address"));
+  if (
+    address === undefined ||
+    address === null ||
+    Predicate.isString(address)
+  ) {
+    assert.fail("Dev server has no address");
   }
 
   const origin = `http://127.0.0.1:${address.port}`;
 
   const html = yield* readPage(origin);
 
-  const endpoint = /id="endpoint" href="(?<endpoint>[^"]+)"/u.exec(html)?.groups
-    ?.endpoint;
+  const { endpoint } =
+    /id="endpoint" href="(?<endpoint>[^"]+)"/u.exec(html)?.groups ?? {};
 
-  if (!endpoint) {
-    return yield* Effect.die(new Error(`Missing dev endpoint: ${html}`));
+  if (endpoint === undefined) {
+    assert.fail(`Missing dev endpoint: ${html}`);
   }
 
   const call = (id: string) =>
-    Effect.tryPromise((signal) =>
-      invokeClientRpc("dev-fixture", { id, title: "before" }, (_url, init) => {
-        const headers = new Headers(init?.headers);
-        headers.set("origin", origin);
-        headers.set("sec-fetch-site", "same-origin");
+    tryNative(
+      async (signal) =>
+        await invokeClientRpc(
+          "dev-fixture",
+          { id, title: "before" },
+          async (_url, init) => {
+            const headers = new Headers(init?.headers);
+            headers.set("origin", origin);
+            headers.set("sec-fetch-site", "same-origin");
 
-        return fetch(new URL(endpoint, origin), {
-          ...init,
-          headers,
-          signal,
-        });
-      })
+            return await fetch(new URL(endpoint, origin), {
+              ...init,
+              headers,
+              signal,
+            });
+          }
+        )
     );
 
   expect(yield* call("1")).toEqual({ result: { id: "1", title: "before" } });
   expect(originalApp.runtimeEvents).toEqual(["layer acquired"]);
-  const source = path.join(root, "src/notes.functions.js");
+  const source = (yield* Path.Path).join(root, "src/notes.functions.js");
 
   const fs = yield* FileSystem.FileSystem;
   const original = yield* fs.readFileString(source);
@@ -130,14 +143,22 @@ it.effect(
   "executes the API through Start's dev provider after invalidation",
   () =>
     Effect.gen(function* devStart() {
-      const root = yield* copyStartFixture("dev-");
-      const { call, originalApp, reloadedApp } = yield* reloadDevFixture(root);
-      expect(yield* call("1")).toEqual({ result: { id: "1", title: "after" } });
-      expect(reloadedApp.runtimeEvents).toEqual(["layer acquired"]);
+      const scope = yield* Scope.fork(yield* Scope.Scope);
 
-      return [originalApp, reloadedApp];
+      return yield* Effect.gen(function* withDevServer() {
+        const root = yield* copyStartFixture("dev-");
+
+        const { call, originalApp, reloadedApp } =
+          yield* reloadDevFixture(root);
+
+        expect(yield* call("1")).toEqual({
+          result: { id: "1", title: "after" },
+        });
+        expect(reloadedApp.runtimeEvents).toEqual(["layer acquired"]);
+
+        return [originalApp, reloadedApp];
+      }).pipe(Scope.use(scope));
     }).pipe(
-      Effect.scoped,
       Effect.andThen((apps) =>
         Effect.sync(() => {
           for (const app of apps) {
@@ -148,7 +169,7 @@ it.effect(
           }
         })
       ),
-      Effect.provide([NodeFileSystem.layer, FetchHttpClient.layer])
+      Effect.provide([NodeServices.layer, FetchHttpClient.layer])
     ),
   60_000
 );
@@ -157,6 +178,14 @@ it.effect(
   "cancels an active reloaded RPC before releasing its runtime and directory",
   () =>
     Effect.gen(function* interruptReloadedRequest() {
+      const report = yield* Effect.acquireRelease(
+        Effect.sync(() => mock.method(console, "error", () => {})),
+        (spy) =>
+          Effect.sync(() => {
+            spy.mock.restore();
+          })
+      );
+
       const fs = yield* FileSystem.FileSystem;
 
       const entered = yield* Deferred.make<{
@@ -205,8 +234,8 @@ it.effect(
           Deferred.await(entered),
           Fiber.join(owner).pipe(
             Effect.andThen(
-              Effect.die(
-                new Error(
+              Effect.sync(() =>
+                assert.fail(
                   "Reloaded RPC returned without entering its finalizer"
                 )
               )
@@ -218,9 +247,9 @@ it.effect(
         expect(pending.signal.aborted).toBe(false);
 
         const disconnect = yield* Effect.forkChild(
-          Effect.tryPromise((signal) =>
-            once(pending.signal, "abort", { signal })
-          ),
+          tryNative(async (signal) => {
+            await once(pending.signal, "abort", { signal });
+          }),
           { startImmediately: true }
         );
 
@@ -247,8 +276,11 @@ it.effect(
         present: true,
       });
       expect(events).toEqual(settled);
+      expect(report.mock.calls.map((entry) => entry.arguments)).toMatchObject([
+        [{ name: "AbortError" }],
+      ]);
       expect(yield* fs.exists(root)).toBe(false);
-    }).pipe(Effect.provide([NodeFileSystem.layer, FetchHttpClient.layer])),
+    }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
   60_000
 );
 
@@ -260,7 +292,9 @@ it.live(
       const disconnected = yield* Latch.make();
 
       const stalled = createHttpServer((request, response) => {
-        request.socket.once("close", () => disconnected.openUnsafe());
+        request.socket.once("close", () => {
+          disconnected.openUnsafe();
+        });
         response.write("<html>");
       });
 
@@ -271,7 +305,9 @@ it.live(
 
       // Teardown must also finish when the socket-close assertion fails.
       yield* Effect.addFinalizer(() =>
-        Effect.sync(() => stalled.closeAllConnections())
+        Effect.sync(() => {
+          stalled.closeAllConnections();
+        })
       );
 
       const reader = yield* readPage(

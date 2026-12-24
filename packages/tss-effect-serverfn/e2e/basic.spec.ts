@@ -4,6 +4,7 @@ import { expect } from "@playwright/test";
 import type { Page, Request, Response } from "@playwright/test";
 import { Cause, Deferred, Effect, Exit, Fiber, Latch, Scope } from "effect";
 
+import { tryNative, nativeFailure } from "../test/native-failure.ts";
 import {
   browserErrorsFixture,
   click,
@@ -66,22 +67,23 @@ test("repeated RPC probe teardown retains no release callbacks on the same docum
 
 const acquireOriginalRouterFunctions = (page: Page) =>
   Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      page.evaluateHandle(() => {
-        const router = window.__TSR_ROUTER__;
+    tryNative(
+      async () =>
+        await page.evaluateHandle(() => {
+          const router = window.__TSR_ROUTER__;
 
-        if (!router) {
-          throw new Error("Expected the hydrated Start router");
-        }
+          if (!router) {
+            throw new Error("Expected the hydrated Start router");
+          }
 
-        const { navigate, invalidate } = router;
+          const { navigate, invalidate } = router;
 
-        return () => ({
-          invalidate: router.invalidate === invalidate,
-          navigate: router.navigate === navigate,
-        });
-      })
-    ).pipe(Effect.mapError((failure) => failure.cause)),
+          return () => ({
+            invalidate: router.invalidate === invalidate,
+            navigate: router.navigate === navigate,
+          });
+        })
+    ).pipe(Effect.mapError(nativeFailure)),
     disposeHandle
   );
 
@@ -156,16 +158,17 @@ test("closing the greeting probe leaves an overlapping redirect held until its o
   await expect(disposedHandle.evaluate((check) => check())).rejects.toThrow();
 });
 
-const wrapFetch = (page: Page, owner: string) =>
-  page.evaluate((label) => {
-    const { fetch } = window;
-    window.fetch = (input, init) => {
+const wrapFetch = async (page: Page, owner: string) => {
+  await page.evaluate((label) => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
       const headers = new Headers(init?.headers);
       headers.append("x-fetch-owner", label);
 
-      return fetch(input, { ...init, headers });
+      return await fetch(input, { ...init, headers });
     };
   }, owner);
+};
 
 test("closing an intercepted RPC probe preserves a later fetch wrapper", async ({
   holdNextRpc,
@@ -179,14 +182,14 @@ test("closing an intercepted RPC probe preserves a later fetch wrapper", async (
   await run(
     Effect.gen(function* interceptGreeting() {
       const { expectNotAborted } = yield* holdNextRpc;
-      yield* Effect.tryPromise(async () => {
+      yield* tryNative(async () => {
         await wrapFetch(page, "before-interception");
         await greet.click();
-      }).pipe(Effect.mapError((failure) => failure.cause));
+      }).pipe(Effect.mapError(nativeFailure));
       yield* expectNotAborted();
-      yield* Effect.tryPromise(() =>
-        wrapFetch(page, "after-interception")
-      ).pipe(Effect.mapError((failure) => failure.cause));
+      yield* tryNative(async () => {
+        await wrapFetch(page, "after-interception");
+      }).pipe(Effect.mapError(nativeFailure));
     }).pipe(Effect.scoped)
   );
 
@@ -201,24 +204,24 @@ test("closing an intercepted RPC probe preserves a later fetch wrapper", async (
 
 const installOuterRpcRoute = (page: Page) =>
   Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      page.route("**/_serverFn/**", (route) =>
-        route.fulfill({
-          json: {
-            result: {
-              count: 2,
-              environment: "fixture",
-              message: "Outer handler",
+    tryNative(
+      async () =>
+        await page.route("**/_serverFn/**", async (route) => {
+          await route.fulfill({
+            json: {
+              result: {
+                count: 2,
+                environment: "fixture",
+                message: "Outer handler",
+              },
             },
-          },
+          });
         })
-      )
-    ).pipe(Effect.mapError((failure) => failure.cause)),
+    ).pipe(Effect.mapError(nativeFailure)),
     (registration) =>
-      Effect.tryPromise(() => registration.dispose()).pipe(
-        Effect.mapError((failure) => failure.cause),
-        Effect.orDie
-      )
+      tryNative(async () => {
+        await registration.dispose();
+      }).pipe(Effect.mapError(nativeFailure), Effect.orDie)
   );
 
 test("outer RPC route cleanup succeeds when its page already closed", async ({
@@ -233,11 +236,11 @@ test("outer RPC route cleanup succeeds when its page already closed", async ({
   );
 });
 
-test("outer RPC route cleanup retains a dispose rejection as the original defect", ({
+test("outer RPC route cleanup retains a dispose rejection as the original defect", async ({
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* rejectedDisposal() {
       const scope = yield* Scope.fork(yield* Scope.Scope);
 
@@ -258,7 +261,8 @@ test("outer RPC route cleanup retains a dispose rejection as the original defect
       expect(reasons).toHaveLength(1);
       expect(reasons.find(Cause.isDieReason)?.defect).toBe(failure);
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
 for (const rejectFirst of [false, true]) {
   const title = rejectFirst
@@ -273,7 +277,7 @@ for (const rejectFirst of [false, true]) {
     await run(
       Effect.gen(function* drainBeforeDisposal() {
         const bothHeld = yield* Latch.make();
-        const firstSettled = yield* Deferred.make<unknown, unknown>();
+        const firstSettled = yield* Deferred.make<undefined, object>();
         const releaseSecond = yield* Latch.make();
         const secondSettled = yield* Latch.make();
 
@@ -288,7 +292,7 @@ for (const rejectFirst of [false, true]) {
         const register: Page["route"] = async (url, handler, options) => {
           const registration = await page.route(
             url,
-            (route, request) => {
+            async (route, request) => {
               count += 1;
               const index = count;
               const resume = route.continue.bind(route);
@@ -306,28 +310,32 @@ for (const rejectFirst of [false, true]) {
                 }
               };
 
-              const handled: Promise<void> = handler(route, request);
+              const handled: unknown = handler(route, request);
 
-              const outcome = Effect.tryPromise(() => handled).pipe(
-                Effect.mapError((failure) => failure.cause)
-              );
+              const outcome = tryNative(async () => {
+                await handled;
+              }).pipe(Effect.mapError(nativeFailure));
 
               if (index === 2) {
                 bothHeld.openUnsafe();
 
-                return run(outcome.pipe(Effect.andThen(secondSettled.open)));
+                return await run(
+                  outcome.pipe(Effect.andThen(secondSettled.open))
+                );
               }
 
-              return run(outcome.pipe(Deferred.into(firstSettled)));
+              return await run(
+                outcome.pipe(Effect.as(undefined), Deferred.into(firstSettled))
+              );
             },
             options
           );
 
           const dispose = registration.dispose.bind(registration);
-          registration.dispose = () => {
+          registration.dispose = async () => {
             events.push("dispose");
 
-            return dispose();
+            await dispose();
           };
 
           return registration;
@@ -335,7 +343,7 @@ for (const rejectFirst of [false, true]) {
 
         const scope = yield* Scope.fork(yield* Scope.Scope);
 
-        const intercepted = yield* Scope.provide(
+        const { intercepted } = yield* Scope.provide(
           holdRpcRoute({ route: register }),
           scope
         );
@@ -344,12 +352,13 @@ for (const rejectFirst of [false, true]) {
         const first = yield* intercepted;
 
         const second = yield* Effect.forkScoped(
-          Effect.tryPromise(() =>
-            page.evaluate(async (url) => {
-              const response = await fetch(url);
+          tryNative(
+            async () =>
+              await page.evaluate(async (url) => {
+                const response = await fetch(url);
 
-              return response.status;
-            }, first.url())
+                return response.status;
+              }, first.url())
           )
         );
 
@@ -374,7 +383,12 @@ for (const rejectFirst of [false, true]) {
           const firstOutcome = Deferred.await(firstSettled);
 
           const result = yield* Effect.raceFirst(
-            rejectFirst ? Effect.flip(firstOutcome) : firstOutcome,
+            firstOutcome.pipe(
+              Effect.match({
+                onFailure: (error) => error,
+                onSuccess: () => {},
+              })
+            ),
             Fiber.await(closing)
           );
 
@@ -410,7 +424,7 @@ test("a failed RPC hold leaves an independent route on the same URL pattern acti
       const innerFailure = new Error("intentional inner scope failure");
 
       const outcome = yield* Effect.gen(function* failWhileHeld() {
-        const intercepted = yield* holdRpcRoute(page);
+        const { intercepted } = yield* holdRpcRoute(page);
         yield* click(submit);
         yield* intercepted;
 
@@ -419,24 +433,25 @@ test("a failed RPC hold leaves an independent route on the same URL pattern acti
 
       expect(outcome).toBe(innerFailure);
 
-      yield* Effect.tryPromise(async () => {
+      yield* tryNative(async () => {
         await expect(greeting).toContainText("Hello, Ada!");
         await submit.click();
         await expect(greeting).toContainText("Outer handler");
-      }).pipe(Effect.mapError((failure) => failure.cause));
+      }).pipe(Effect.mapError(nativeFailure));
     }).pipe(Effect.scoped)
   );
 });
 
-const sendBrowserErrors = (page: Page, label: "first" | "second") =>
-  page.setContent(
+const sendBrowserErrors = async (page: Page, label: "first" | "second") => {
+  await page.setContent(
     `<script>console.error("hydration ${label}"); throw new Error("${label}")</script>`
   );
+};
 
 testWithRun(
   "a rejected run fixture callback interrupts its pending work before rejecting",
-  ({ page, run }) =>
-    run(
+  async ({ page, run }) => {
+    await run(
       Effect.gen(function* rejectedRunUse() {
         const rejection = new Error("run fixture callback failed");
         const started = yield* Latch.make();
@@ -452,25 +467,26 @@ testWithRun(
         );
 
         const failure = yield* Effect.flip(
-          Effect.tryPromise(() =>
-            runFixture({ page }, (start) =>
-              run(
+          tryNative(async () => {
+            await runFixture({ page }, async (start) => {
+              await run(
                 Effect.all(
                   [
-                    Effect.tryPromise(() => start(worker)),
+                    tryNative(async () => await start(worker)),
                     started.await.pipe(Effect.andThen(Effect.fail(rejection))),
                   ],
                   { concurrency: 2, discard: true }
                 )
-              )
-            )
-          )
+              );
+            });
+          })
         );
 
         expect(failure.cause).toBe(rejection);
         expect(interrupted).toBe(true);
       })
-    )
+    );
+  }
 );
 
 testWithRun(
@@ -600,7 +616,7 @@ test("pending requests hide previous outcomes and disable conflicting controls",
   await run(
     Effect.gen(function* suspendRpc() {
       yield* holdRpcRoute(page);
-      yield* Effect.tryPromise(async () => {
+      yield* tryNative(async () => {
         await page
           .getByRole("button", { exact: true, name: "Valid greeting" })
           .click();
@@ -612,7 +628,7 @@ test("pending requests hide previous outcomes and disable conflicting controls",
         await expect(page.getByLabel("Composition")).toBeDisabled();
         await expect(alert).toHaveCount(0);
         await expect(page.getByLabel("Response payload")).toHaveCount(0);
-      }).pipe(Effect.mapError((failure) => failure.cause));
+      }).pipe(Effect.mapError(nativeFailure));
     }).pipe(Effect.scoped)
   );
 
@@ -744,7 +760,7 @@ test("uses client-side navigation and native server redirects", async ({
   ).toBeEnabled();
   const document = page.locator("html");
   await document.evaluate((element) => {
-    element.dataset.navigation = "same-document";
+    element.dataset["navigation"] = "same-document";
   });
   await page.getByRole("link", { exact: true, name: "About" }).click();
   await expect(page).toHaveURL(/\/about$/u);
@@ -782,14 +798,14 @@ test("an unmounted redirect cannot navigate away after its response arrives", as
       yield* click(redirect);
       yield* expectNotAborted();
       yield* navigateProbe("/about");
-      yield* Effect.tryPromise(() => expect(redirect).toHaveCount(0)).pipe(
-        Effect.mapError((failure) => failure.cause)
-      );
+      yield* tryNative(async () => {
+        await expect(redirect).toHaveCount(0);
+      }).pipe(Effect.mapError(nativeFailure));
       expect(yield* readAborted).toBe(true);
       yield* navigateProbe("/");
-      yield* Effect.tryPromise(() => expect(redirect).toBeEnabled()).pipe(
-        Effect.mapError((failure) => failure.cause)
-      );
+      yield* tryNative(async () => {
+        await expect(redirect).toBeEnabled();
+      }).pipe(Effect.mapError(nativeFailure));
       yield* release;
       yield* expectDelivered();
       expect(yield* readNavigations).toBe(0);
@@ -850,7 +866,9 @@ test("native Promise cancellation interrupts a live RPC and closes its request s
 
     const value = await status.textContent();
 
-    return value && value !== "null" ? readRenderedJson(status) : null;
+    return value !== null && value !== "" && value !== "null"
+      ? await readRenderedJson(status)
+      : null;
   };
 
   await expect

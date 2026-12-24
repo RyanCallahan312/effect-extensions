@@ -1,9 +1,9 @@
 import { Effect, Layer } from "effect";
 import { FetchHttpClient } from "effect/http";
 
-import { AwsImds } from "./aws-imds.ts";
-import { InstanceIdentity } from "./instance-identity.ts";
-import { AwsImdsToken } from "./token.ts";
+import { AwsImds } from "#aws-imds.ts";
+import { InstanceIdentity } from "#instance-identity.ts";
+import { AwsImdsToken } from "#token.ts";
 
 /**
  * Provides `InstanceIdentity`, `AwsImds`, and `AwsImdsToken` from the

@@ -1,6 +1,6 @@
 import { Cause } from "effect";
 
-import { ownFailure } from "./provenance.server.ts";
+import { ownFailure } from "#provenance.server.ts";
 
 /**
  * Create a safe rejection when the lazy execution boundary cannot be loaded.

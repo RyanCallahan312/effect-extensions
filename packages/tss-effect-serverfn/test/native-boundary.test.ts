@@ -1,8 +1,12 @@
+import assert from "node:assert/strict";
+
 import { describe, it } from "@effect/vitest";
 import { createMiddleware } from "@tanstack/react-start";
 import { notFound, redirect } from "@tanstack/router-core";
 import {
   Cause,
+  Result,
+  identity,
   Context,
   Deferred,
   Effect,
@@ -40,16 +44,16 @@ import {
   runHandlerThenNext,
   runProgramEffect,
 } from "./effect-fixture.ts";
+import { tryNative, nativeFailure } from "./native-failure.ts";
 import { executeEffect, leaf } from "./tanstack-start-fixture.ts";
 
-// oxlint-disable-next-line unicorn/throw-new-error -- Effect's TaggedError is a class factory, not an Error constructor.
 class Missing extends Schema.TaggedError<
   Missing,
   { readonly brand: unique symbol }
 >()("Missing", { message: Schema.String }) {}
 
 const fromNativePromise = <A>(call: () => Promise<A>) =>
-  Effect.tryPromise(call).pipe(Effect.mapError((failure) => failure.cause));
+  tryNative(call).pipe(Effect.mapError(nativeFailure));
 
 const captureScheduledBoundary = Effect.fnUntraced(
   function* captureScheduledBoundary(
@@ -60,20 +64,28 @@ const captureScheduledBoundary = Effect.fnUntraced(
   ) {
     const captured = yield* Deferred.make<ExecutionCapability<never>>();
     const run = yield* FiberSet.makeRuntimePromise();
-    const services = yield* Effect.context<never>();
-    const runBoundary = Effect.runPromiseWith(services);
-    const runProgram = Effect.runPromiseExitWith(services);
+    const runBoundary = yield* FiberSet.makeRuntimePromise();
+    const executeProgram = yield* FiberSet.makeRuntimePromise();
+
+    const runProgram = async <A, E>(
+      work: Effect.Effect<A, E>,
+      options?: Effect.RunOptions
+    ) => await executeProgram(Effect.exit(work), options);
+
     const starts: string[] = [];
 
-    const runPromiseExit: typeof runProgram = (program, options) => {
+    const runPromiseExit: typeof runProgram = async (program, options) => {
       starts.push("runner");
 
-      return runProgram(program, { ...options, scheduler: programScheduler });
+      return await runProgram(program, {
+        ...options,
+        scheduler: programScheduler,
+      });
     };
 
     const middleware = createMiddleware({ type: "function" }).server(
-      ({ context, method, serverFnMeta, next }) =>
-        runBoundary(
+      async ({ context, method, serverFnMeta, next }) =>
+        await runBoundary(
           execute(
             {
               fallbackFailure: fallback,
@@ -85,8 +97,8 @@ const captureScheduledBoundary = Effect.fnUntraced(
             },
             { method, serverFnMeta },
             context,
-            (capability) =>
-              run(
+            async (capability) =>
+              await run(
                 Deferred.succeed(captured, capability).pipe(
                   Effect.andThen(returnWhen),
                   Effect.andThen(() => fromNativePromise(next))
@@ -107,7 +119,7 @@ const captureScheduledBoundary = Effect.fnUntraced(
 );
 
 const forkRequest = <A, E>(
-  run: (request: Request) => Effect.Effect<A, E>,
+  run: (request: Request) => Effect.Effect<A, E, Scope.Scope>,
   release: Deferred.Deferred<true>
 ) =>
   Effect.acquireRelease(
@@ -241,7 +253,9 @@ describe("native execution boundary", () => {
     "encodes with application services after cleanup (fault=%s)",
     (fault) =>
       Effect.gen(function* encodeAfterCleanup() {
-        const Messages = Context.Service<"messages", string>("messages");
+        class Messages extends Context.Service<Messages, string>()(
+          "test/Messages"
+        ) {}
 
         const runtime = yield* makeTestRuntime(
           Layer.succeed(Messages, "Approved")
@@ -272,7 +286,9 @@ describe("native execution boundary", () => {
                   expect(closed).toBe(true);
 
                   if (fault) {
-                    return yield* Effect.die("private encoding failure");
+                    return yield* Effect.fail("private encoding failure").pipe(
+                      Effect.orDie
+                    );
                   }
 
                   const message = yield* Messages;
@@ -334,7 +350,12 @@ describe("native execution boundary", () => {
 
       expect(result.error).toBe(flow);
       expect(reports).toEqual([]);
-      const defect = yield* runProgramEffect(runtime, Effect.die(flow));
+
+      const defect = yield* runProgramEffect(
+        runtime,
+        Effect.fail(flow).pipe(Effect.orDie)
+      );
+
       expect(defect.error).toEqual(fallback);
     })
   );
@@ -360,9 +381,9 @@ describe("native execution boundary", () => {
           ? runProgramEffect(runtime, Effect.fail(fault))
           : executeEffect([
               boundary,
-              createMiddleware({ type: "function" }).server(() => {
-                throw fault;
-              }),
+              createMiddleware({ type: "function" }).server(() =>
+                Result.getOrThrowWith(Result.fail(fault), identity)
+              ),
             ]);
 
         expect(result.error).toEqual(fallback);
@@ -421,9 +442,7 @@ describe("native execution boundary", () => {
         const controlFlow = redirect({ href: "/private" });
         const runtime = yield* makeTestRuntime(Layer.empty);
 
-        const runMiddleware = Effect.runPromiseWith(
-          yield* Effect.context<never>()
-        );
+        const runMiddleware = yield* FiberSet.makeRuntimePromise();
 
         let executed = false;
 
@@ -437,13 +456,14 @@ describe("native execution boundary", () => {
           fallbackFailure: fallback,
           resolve: () => {
             if (stage === "configuration") {
-              throw controlFlow;
+              return Result.getOrThrowWith(Result.fail(controlFlow), identity);
             }
 
             return {
               runPromiseExit:
                 stage === "runner"
-                  ? (): Promise<never> => Promise.reject(controlFlow)
+                  ? async (): Promise<never> =>
+                      await runMiddleware(Effect.fail(controlFlow))
                   : runtime.runPromiseExit,
             };
           },
@@ -451,15 +471,16 @@ describe("native execution boundary", () => {
 
         const handler = createMiddleware({ type: "function" })
           .middleware([boundary])
-          .server(({ context, next }) =>
-            runMiddleware(
-              stage === "middleware"
-                ? Effect.fail(controlFlow)
-                : runHandlerThenNext(
-                    () => context[executionKey].run(program),
-                    next
-                  )
-            )
+          .server(
+            async ({ context, next }) =>
+              await runMiddleware(
+                stage === "middleware"
+                  ? Effect.fail(controlFlow)
+                  : runHandlerThenNext(
+                      async () => await context[executionKey].run(program),
+                      next
+                    )
+              )
           );
 
         const output = yield* executeEffect([handler]);
@@ -550,7 +571,7 @@ describe("native execution boundary", () => {
     (connectionState) =>
       Effect.gen(function* revokedCapability() {
         const captured = yield* Deferred.make<ExecutionCapability<never>>();
-        const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+
         const connection = yield* Scope.fork(yield* Scope.Scope);
 
         const request = new Request("http://localhost", {
@@ -558,34 +579,36 @@ describe("native execution boundary", () => {
         });
 
         let resolved = false;
+        const emptyRuntime = yield* makeTestRuntime(Layer.empty);
 
         const boundary = createEffectMiddleware({
           fallbackFailure: fallback,
           resolve: () => {
             resolved = true;
 
-            return { runPromiseExit: Effect.runPromiseExit };
+            return { runPromiseExit: emptyRuntime.runPromiseExit };
           },
         });
 
         const handler = createMiddleware({ type: "function" })
           .middleware([boundary])
-          .server(({ context, next }) => {
-            runSync(Deferred.succeed(captured, context));
+          .server(async ({ context, next }) => {
+            Deferred.doneUnsafe(captured, Effect.succeed(context));
 
             if (connectionState === "disconnected") {
-              runSync(Scope.close(connection, Exit.void));
+              Scope.closeUnsafe(connection, Exit.void);
             }
 
-            return next();
+            return await next();
           });
 
         const output = yield* executeEffect([handler], request);
         expect(output.error).toBeUndefined();
         const capability = yield* Deferred.await(captured);
 
-        const rejection = yield* Effect.tryPromise(() =>
-          capability[executionKey].run(Effect.succeed("too late"))
+        const rejection = yield* tryNative(
+          async () =>
+            await capability[executionKey].run(Effect.succeed("too late"))
         ).pipe(Effect.flip);
 
         expect(rejection.cause).toEqual(fallback);
@@ -610,13 +633,14 @@ describe("native execution boundary", () => {
         );
 
         const first = yield* Effect.forkScoped(
-          Effect.tryPromise(() =>
-            capability[executionKey].run(
-              entered.open.pipe(
-                Effect.andThen(Effect.never),
-                Effect.onInterrupt(() => Deferred.succeed(revoking, true))
+          tryNative(
+            async () =>
+              await capability[executionKey].run(
+                entered.open.pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(revoking, true))
+                )
               )
-            )
           ).pipe(Effect.flip)
         );
 
@@ -637,13 +661,13 @@ describe("native execution boundary", () => {
           return true;
         };
 
-        const late = yield* Effect.tryPromise(() =>
-          capability[executionKey].run(
+        const late = yield* tryNative(async () => {
+          await capability[executionKey].run(
             Effect.sync(() => {
               starts.push("handler");
             })
-          )
-        ).pipe(Effect.flip);
+          );
+        }).pipe(Effect.flip);
 
         expect(late.cause).toEqual(fallback);
         expect(
@@ -688,10 +712,11 @@ describe("native execution boundary", () => {
         };
 
         const pending = yield* Effect.forkChild(
-          Effect.tryPromise(() =>
-            capability[executionKey].run(
-              Effect.sync(() => starts.push("handler"))
-            )
+          tryNative(
+            async () =>
+              await capability[executionKey].run(
+                Effect.sync(() => starts.push("handler"))
+              )
           ).pipe(Effect.flip),
           { startImmediately: true }
         );
@@ -699,10 +724,8 @@ describe("native execution boundary", () => {
         // Both race fibers exist: the caller has passed admission, but neither contender ran.
         const [stop, resolver] = held;
 
-        if (!stop || !resolver) {
-          return yield* Effect.die(
-            new Error("Configuration race did not start")
-          );
+        if (stop === undefined || resolver === undefined) {
+          assert.fail("Configuration race did not start");
         }
 
         if (reason === "disconnect followed by revocation") {
@@ -747,10 +770,11 @@ describe("native execution boundary", () => {
           request
         );
 
-        const call = Effect.tryPromise(() =>
-          capability[executionKey].run(
-            Effect.sync(() => starts.push("handler"))
-          )
+        const call = tryNative(
+          async () =>
+            await capability[executionKey].run(
+              Effect.sync(() => starts.push("handler"))
+            )
         );
 
         let caller: Fiber.Fiber<unknown, unknown> | undefined;
@@ -837,9 +861,9 @@ describe("native execution boundary", () => {
         );
 
         const pending = yield* Effect.forkScoped(
-          Effect.tryPromise(() => capability[executionKey].run(handler)).pipe(
-            Effect.flip
-          )
+          tryNative(
+            async () => await capability[executionKey].run(handler)
+          ).pipe(Effect.flip)
         );
 
         // The scheduler installed by the handler is reached after the body's admission check.
@@ -943,10 +967,10 @@ describe("native execution boundary", () => {
       );
 
       const configuration = {
-        runPromiseExit: (program, options) =>
-          run(
-            fromNativePromise(() =>
-              runtime.runPromiseExit(program, options)
+        runPromiseExit: async (program, options) =>
+          await run(
+            fromNativePromise(
+              async () => await runtime.runPromiseExit(program, options)
             ).pipe(
               Effect.tap((exit) =>
                 Exit.hasInterrupts(exit) ? waiterInterrupted.open : Effect.void
@@ -963,9 +987,9 @@ describe("native execution boundary", () => {
 
       const boundary = createEffectMiddleware({
         fallbackFailure: fallback,
-        resolve: (signal) => {
+        resolve: async (signal) => {
           if (finalizing && entered.isOpen()) {
-            return run(
+            return await run(
               witnessStarted.open.pipe(
                 Effect.andThen(Deferred.await(release)),
                 Effect.as(policy)
@@ -976,7 +1000,7 @@ describe("native execution boundary", () => {
           if (stage === "configuration") {
             lookupSignal = signal;
 
-            return run(wait.pipe(Effect.as(policy)), { signal });
+            return await run(wait.pipe(Effect.as(policy)), { signal });
           }
 
           return policy;
@@ -985,14 +1009,17 @@ describe("native execution boundary", () => {
 
       const handler = createMiddleware({ type: "function" })
         .middleware([boundary])
-        .server(({ context, next }) =>
-          run(
-            Deferred.succeed(captured, context).pipe(
-              Effect.andThen(entered.await),
-              Effect.andThen(witnessStarted.await),
-              Effect.andThen(() => fromNativePromise(() => next()))
+        .server(
+          async ({ context, next }) =>
+            await run(
+              Deferred.succeed(captured, context).pipe(
+                Effect.andThen(entered.await),
+                Effect.andThen(witnessStarted.await),
+                Effect.andThen(() =>
+                  fromNativePromise(async () => await next())
+                )
+              )
             )
-          )
         );
 
       const connection = yield* Scope.fork(yield* Scope.Scope);
@@ -1004,8 +1031,8 @@ describe("native execution boundary", () => {
       const chain = rejectedNext
         ? [
             handler,
-            createMiddleware({ type: "function" }).server(() =>
-              Promise.reject(rejectedNext)
+            createMiddleware({ type: "function" }).server(
+              async () => await run(Effect.fail(rejectedNext))
             ),
           ]
         : [handler];
@@ -1038,8 +1065,12 @@ describe("native execution boundary", () => {
                 yield* cleaned.open;
 
                 if (cleanupDefect) {
-                  return yield* Effect.die("private cleanup defect");
+                  return yield* Effect.fail("private cleanup defect").pipe(
+                    Effect.orDie
+                  );
                 }
+
+                return yield* Effect.void;
               })
             )
           );
@@ -1050,8 +1081,8 @@ describe("native execution boundary", () => {
         );
       });
 
-      const pending = yield* Effect.tryPromise(() =>
-        capability[executionKey].run(program)
+      const pending = yield* tryNative(
+        async () => await capability[executionKey].run(program)
       ).pipe(Effect.forkScoped);
 
       yield* Effect.addFinalizer(() => Deferred.succeed(release, true));
@@ -1061,9 +1092,9 @@ describe("native execution boundary", () => {
         // Observe revocation on a second pending call before allowing the first to finish cleanup.
         yield* entered.await;
 
-        const witness = yield* Effect.tryPromise(() =>
-          capability[executionKey].run(Effect.void)
-        ).pipe(Effect.flip, Effect.timeout("2 seconds"), TestClock.withLive);
+        const witness = yield* tryNative(async () => {
+          await capability[executionKey].run(Effect.void);
+        }).pipe(Effect.flip, Effect.timeout("2 seconds"), TestClock.withLive);
 
         expect(witness.cause).toEqual(fallback);
       }
@@ -1147,11 +1178,11 @@ describe("native execution boundary", () => {
       if (stage === "runtime") {
         const next = yield* runProgramEffect(
           {
-            runPromiseExit: (operation, options) => {
+            runPromiseExit: async (operation, options) => {
               const waiting = runtime.runPromiseExit(operation, options);
               Deferred.doneUnsafe(release, Effect.succeed(true));
 
-              return waiting;
+              return await waiting;
             },
           },
           Effect.succeed("second request")
@@ -1181,8 +1212,8 @@ describe("native execution boundary", () => {
 
         const boundary = createEffectMiddleware({
           fallbackFailure: fallback,
-          resolve: (signal) =>
-            run(
+          resolve: async (signal) =>
+            await run(
               entered.open.pipe(
                 Effect.andThen(Deferred.await(release)),
                 Effect.as({ runPromiseExit: runtime.runPromiseExit }),
@@ -1196,13 +1227,14 @@ describe("native execution boundary", () => {
 
         const handler = createMiddleware({ type: "function" })
           .middleware([boundary])
-          .server(({ context, next }) =>
-            run(
-              runHandlerThenNext(
-                () => context[executionKey].run(business.open),
-                next
+          .server(
+            async ({ context, next }) =>
+              await run(
+                runHandlerThenNext(
+                  async () => await context[executionKey].run(business.open),
+                  next
+                )
               )
-            )
           );
 
         const pending = yield* forkRequest(
@@ -1239,9 +1271,9 @@ describe("native execution boundary", () => {
 
   it.effect("shares runtime acquisition when one waiting request aborts", () =>
     Effect.gen(function* sharedRuntime() {
-      const Service = Context.Service<"initialization", number>(
-        "initialization"
-      );
+      class Service extends Context.Service<Service, number>()(
+        "test/Service"
+      ) {}
 
       let acquired = 0;
       let disposed = 0;
@@ -1278,15 +1310,14 @@ describe("native execution boundary", () => {
           yield* Deferred.await(ready);
 
           const registered = yield* Latch.make();
-          const runSync = Effect.runSyncWith(yield* Effect.context<never>());
 
           const second = yield* runProgramEffect(
             {
-              runPromiseExit: (program, options) => {
+              runPromiseExit: async (program, options) => {
                 const pending = runtime.runPromiseExit(program, options);
-                runSync(registered.open);
+                registered.openUnsafe();
 
-                return pending;
+                return await pending;
               },
             },
             Service
@@ -1346,7 +1377,7 @@ describe("native execution boundary", () => {
         method: "POST",
       });
 
-      yield* Effect.tryPromise(() => request.text());
+      yield* tryNative(async () => await request.text());
       expect(request.bodyUsed).toBe(true);
 
       const failure = yield* Effect.flip(executeEffect([], request));
@@ -1407,7 +1438,9 @@ describe("native execution boundary", () => {
           ),
           Effect.andThen(Deferred.await(release)),
           Effect.andThen(
-            outcome === "success" ? Effect.void : Effect.die(defect)
+            outcome === "success"
+              ? Effect.void
+              : Effect.fail(defect).pipe(Effect.orDie)
           )
         );
 
@@ -1416,10 +1449,8 @@ describe("native execution boundary", () => {
             yield* Effect.acquireRelease(Effect.void, () => cleanup);
           }
 
-          const stalled = Effect.tryPromise((signal) => {
+          const stalled = Effect.callback<never>((_resume, signal) => {
             Deferred.doneUnsafe(entered, Effect.succeed(signal));
-
-            return Promise.withResolvers<never>().promise;
           });
 
           return yield* outcome === "inline defect"
@@ -1479,7 +1510,7 @@ describe("native execution boundary", () => {
 
       const program = Effect.gen(function* program() {
         yield* Effect.acquireRelease(Effect.void, () =>
-          Effect.die("private cleanup")
+          Effect.fail("private cleanup").pipe(Effect.orDie)
         );
 
         return yield* original;
@@ -1539,10 +1570,10 @@ describe("native execution boundary", () => {
     "runs awaited reporting with application services after cleanup",
     () =>
       Effect.gen(function* reportAfterCleanup() {
-        const Reporter = Context.Service<
-          "test/Reporter",
+        class Reporter extends Context.Service<
+          Reporter,
           { readonly record: () => void }
-        >("test/Reporter");
+        >()("test/Reporter") {}
 
         const events: string[] = [];
 
@@ -1564,7 +1595,7 @@ describe("native execution boundary", () => {
             })
           );
 
-          return yield* Effect.die("private");
+          return yield* Effect.fail("private").pipe(Effect.orDie);
         });
 
         const output = yield* runProgramEffect(runtime, program, {
@@ -1620,15 +1651,19 @@ describe("native execution boundary", () => {
     Effect.gen(function* reporterFault() {
       const runtime = yield* makeTestRuntime(Layer.empty);
 
-      const output = yield* runProgramEffect(runtime, Effect.die("business"), {
-        reportFailure: () => {
-          if (kind === "throw") {
-            throw new Error("reporter");
-          }
+      const output = yield* runProgramEffect(
+        runtime,
+        Effect.fail("business").pipe(Effect.orDie),
+        {
+          reportFailure: () => {
+            if (kind === "throw") {
+              throw new Error("reporter");
+            }
 
-          return Effect.die("reporter");
-        },
-      });
+            return Effect.fail("reporter").pipe(Effect.orDie);
+          },
+        }
+      );
 
       expect(output.error).toEqual(fallback);
       const reason = getServerFnFailureCause(output.error)?.reasons[0];
@@ -1667,10 +1702,12 @@ describe("native execution boundary", () => {
       expect(spans).toHaveLength(1);
       const status = spans[0]?.status;
 
-      if (!status || !("exit" in status) || !Exit.isFailure(status.exit)) {
-        return yield* Effect.die(
-          new Error("Operation span did not end with a failure")
-        );
+      if (
+        status === undefined ||
+        !("exit" in status) ||
+        !Exit.isFailure(status.exit)
+      ) {
+        assert.fail("Operation span did not end with a failure");
       }
 
       expect(Cause.findErrorOption(status.exit.cause)).toEqual(
@@ -1688,13 +1725,11 @@ describe("native execution boundary", () => {
 
         const pending = yield* runProgramEffect(
           runtime,
-          Effect.die("business"),
+          Effect.fail("business").pipe(Effect.orDie),
           {
             reportFailure: () =>
-              Effect.tryPromise((signal) => {
+              Effect.callback<never>((_resume, signal) => {
                 Deferred.doneUnsafe(entered, Effect.succeed(signal));
-
-                return Promise.withResolvers<never>().promise;
               }),
           }
         ).pipe(Effect.forkScoped);

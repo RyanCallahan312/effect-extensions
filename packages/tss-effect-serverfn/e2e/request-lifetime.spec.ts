@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { ServerResponse } from "node:http";
 import { mock } from "node:test";
@@ -7,6 +8,7 @@ import type { JSHandle, Page } from "@playwright/test";
 import { Cause, Deferred, Effect, Exit, Fiber, Latch, Scope } from "effect";
 import { HttpServer } from "effect/http";
 
+import { tryNative, nativeFailure } from "../test/native-failure.ts";
 import {
   click,
   expect,
@@ -23,45 +25,62 @@ import { bindRpcProbes, disposeHandle, holdRpcRoute } from "./hold-next-rpc.ts";
 
 const waitForCondition = (page: Page, predicate: () => boolean) =>
   Effect.acquireRelease(
-    Effect.tryPromise(() => page.waitForFunction(predicate)).pipe(
-      Effect.mapError((failure) => failure.cause)
+    tryNative(async () => await page.waitForFunction(predicate)).pipe(
+      Effect.mapError(nativeFailure)
     ),
     disposeHandle
   ).pipe(Effect.asVoid, Effect.scoped);
 
 const navigate = (page: Page, to: string) =>
-  Effect.tryPromise(() =>
-    page.evaluate((path) => window.__TSR_ROUTER__?.navigate({ to: path }), to)
-  ).pipe(Effect.mapError((failure) => failure.cause));
+  tryNative(
+    async () =>
+      await page.evaluate(
+        async (path) => await window.__TSR_ROUTER__?.navigate({ to: path }),
+        to
+      )
+  ).pipe(Effect.mapError(nativeFailure));
 
 const expectRejectedEvaluationDisposesHandle = Effect.fnUntraced(
   function* expectRejectedEvaluationDisposesHandle(
     page: Page,
     scope: Scope.Closeable,
     handle: JSHandle,
-    evaluate: Effect.Effect<unknown, unknown>
+    evaluate: Effect.Effect<unknown, object>
   ) {
     const rejection = new Error("handle evaluation failed");
-    mock.method(handle, "evaluate", () => Promise.reject(rejection), {
-      times: 1,
-    });
-    const failure = yield* evaluate.pipe(Scope.use(scope), Effect.flip);
+    mock.method(
+      handle,
+      "evaluate",
+      async () => {
+        await Promise.reject(rejection);
+      },
+      {
+        times: 1,
+      }
+    );
+
+    const failure = yield* evaluate.pipe(
+      Scope.use(scope),
+      Effect.asVoid,
+      Effect.flip
+    );
+
     expect(failure).toBe(rejection);
 
     expect(page.isClosed()).toBe(false);
-    expect(yield* Effect.flip(evaluate)).toMatchObject({
+    expect(yield* Effect.flip(Effect.asVoid(evaluate))).toMatchObject({
       message:
         "jsHandle.evaluate: Target page, context or browser has been closed",
     });
   }
 );
 
-test("unmount interrupts the pending RPC before its late success can update the route", ({
+test("unmount interrupts the pending RPC before its late success can update the route", async ({
   holdNextRpc,
   page,
   run,
-}, testInfo) =>
-  run(
+}, testInfo) => {
+  await run(
     Effect.gen(function* scenario() {
       const rename = testInfo.project.name.startsWith("services-");
       yield* goto(page, "/");
@@ -114,13 +133,14 @@ test("unmount interrupts the pending RPC before its late success can update the 
         expect(yield* readInvalidations).toBe(rename ? 1 : 0);
       }).pipe(Effect.scoped);
     })
-  ));
+  );
+});
 
-test("probe teardown delivers the held response after its caller aborts", ({
+test("probe teardown delivers the held response after its caller aborts", async ({
   page,
   run,
-}, testInfo) =>
-  run(
+}, testInfo) => {
+  await run(
     Effect.gen(function* teardownAfterAbort() {
       yield* goto(page, "/");
 
@@ -133,22 +153,23 @@ test("probe teardown delivers the held response after its caller aborts", ({
 
       yield* expectEnabled(submit);
       const scope = yield* Scope.fork(yield* Scope.Scope);
-      const holdNextRpc = yield* Scope.provide(bindRpcProbes(page), scope);
+      const { holdNextRpc } = yield* Scope.provide(bindRpcProbes(page), scope);
       const probe = yield* holdNextRpc;
 
       // Keep a read-only witness past disposal of the probe's own handle.
       const witnessScope = yield* Scope.fork(yield* Scope.Scope);
 
       const witness = yield* Effect.acquireRelease(
-        Effect.tryPromise(() =>
-          probe.handle.evaluateHandle((state) => () => state.delivered)
-        ).pipe(Effect.mapError((failure) => failure.cause)),
+        tryNative(
+          async () =>
+            await probe.handle.evaluateHandle((state) => () => state.delivered)
+        ).pipe(Effect.mapError(nativeFailure)),
         disposeHandle
       ).pipe(Scope.provide(witnessScope));
 
-      const readWitness = Effect.tryPromise(() =>
-        witness.evaluate((read) => read())
-      ).pipe(Effect.mapError((failure) => failure.cause));
+      const readWitness = tryNative(
+        async () => await witness.evaluate((read) => read())
+      ).pipe(Effect.mapError(nativeFailure));
 
       yield* click(submit);
       yield* probe.expectNotAborted();
@@ -165,7 +186,8 @@ test("probe teardown delivers the held response after its caller aborts", ({
         readWitness
       );
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
 const installProbeFailure = (
   handle: JSHandle<{
@@ -173,12 +195,14 @@ const installProbeFailure = (
   }>,
   phase: "navigate" | "fetch" | "drain"
 ) =>
-  Effect.tryPromise(() =>
-    handle.evaluate((state, failAt) => {
+  tryNative(async () => {
+    await handle.evaluate((state, failAt) => {
       const failure = new Error(`intentional probe ${failAt} failure`);
 
       if (failAt === "drain") {
-        state.drain = () => Promise.reject(failure);
+        state.drain = async () => {
+          await Promise.reject(failure);
+        };
 
         return;
       }
@@ -197,15 +221,15 @@ const installProbeFailure = (
           throw failure;
         },
       });
-    }, phase)
-  ).pipe(Effect.mapError((failure) => failure.cause));
+    }, phase);
+  }).pipe(Effect.mapError(nativeFailure));
 
 for (const valid of [true, false]) {
-  test(`closing a probe drains an active JSON body read before handle disposal (${valid ? "valid" : "invalid"} JSON)`, ({
+  test(`closing a probe drains an active JSON body read before handle disposal (${valid ? "valid" : "invalid"} JSON)`, async ({
     page,
     run,
-  }) =>
-    run(
+  }) => {
+    await run(
       Effect.gen(function* heldBody() {
         yield* goto(page, "/about");
         yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
@@ -230,65 +254,70 @@ for (const valid of [true, false]) {
         mock.method(
           page,
           "exposeFunction",
-          (name: string, wait: (id: number) => Promise<void>) =>
-            expose(name, (id: number) => {
+          async (name: string, wait: (id: number) => Promise<void>) =>
+            await expose(name, async (id: number) => {
               bindings += 1;
 
-              return wait(id);
+              await wait(id);
             }),
           { times: 1 }
         );
-        const hold = yield* bindRpcProbes(page);
+        const { holdNextRpc: hold } = yield* bindRpcProbes(page);
         const scope = yield* Scope.fork(yield* Scope.Scope);
         const probe = yield* Scope.provide(hold, scope);
         yield* Effect.addFinalizer(() =>
-          Effect.sync(() => http.closeAllConnections())
+          Effect.sync(() => {
+            http.closeAllConnections();
+          })
         );
         const url = `${HttpServer.formatAddress(server.address)}/_serverFn/held`;
 
         const reader = yield* Effect.acquireRelease(
-          Effect.tryPromise(() =>
-            probe.handle.evaluateHandle(async (state, target) => {
-              const response = await fetch(target);
-              let settled = false;
+          tryNative(
+            async () =>
+              await probe.handle.evaluateHandle(async (state, target) => {
+                const response = await fetch(target);
+                let settled = false;
 
-              const outcome = async () => {
-                const [read] = await Promise.allSettled([response.json()]);
+                const outcome = async () => {
+                  try {
+                    const value: unknown = await response.json();
 
-                return read.status === "fulfilled"
-                  ? read.value
-                  : read.reason.name;
-              };
+                    return value;
+                  } catch (error) {
+                    return Error.prototype.toString.call(error).split(":")[0];
+                  }
+                };
 
-              const readFirst = async () => {
-                const value = await outcome();
-                settled = true;
+                const readFirst = async () => {
+                  const value = await outcome();
+                  settled = true;
 
-                return value;
-              };
+                  return value;
+                };
 
-              const result = readFirst();
+                const result = readFirst();
 
-              // A rejected second read must not displace the first one in the probe's scope.
-              const duplicate = await outcome();
-              const draining = Promise.withResolvers<boolean>();
-              const { drain } = state;
-              let drained = false;
-              state.drain = async () => {
-                draining.resolve(true);
-                await drain();
-                drained = true;
-              };
+                // A rejected second read must not displace the first one in the probe's scope.
+                const duplicate = await outcome();
+                let draining = false;
+                const drain = state.drain.bind(state);
+                let drained = false;
+                state.drain = async () => {
+                  draining = true;
+                  await drain();
+                  drained = true;
+                };
 
-              return {
-                bodyUsed: response.bodyUsed,
-                drained: () => drained,
-                draining: draining.promise,
-                duplicate,
-                result,
-                settled: () => settled,
-              };
-            }, url)
+                return {
+                  bodyUsed: response.bodyUsed,
+                  drained: () => drained,
+                  draining: () => draining,
+                  duplicate,
+                  result,
+                  settled: () => settled,
+                };
+              }, url)
           ),
           disposeHandle
         );
@@ -299,11 +328,11 @@ for (const valid of [true, false]) {
         mock.method(
           probe.handle,
           "dispose",
-          () =>
-            run(
+          async () => {
+            await run(
               Effect.gen(function* atDisposal() {
-                const settled = yield* Effect.promise(() =>
-                  reader.evaluate((read) => read.settled())
+                const settled = yield* tryNative(
+                  async () => await reader.evaluate((read) => read.settled())
                 );
 
                 events.push(
@@ -311,28 +340,36 @@ for (const valid of [true, false]) {
                     ? "dispose after settlement"
                     : "dispose before settlement"
                 );
-                yield* Effect.promise(dispose);
+                yield* tryNative(dispose);
               })
-            ),
+            );
+          },
           { times: 1 }
         );
         expect(
-          yield* Effect.promise(() =>
-            reader.evaluate((read) => [
-              read.bodyUsed,
-              read.duplicate,
-              read.settled(),
-            ])
+          yield* tryNative(
+            async () =>
+              await reader.evaluate((read) => [
+                read.bodyUsed,
+                read.duplicate,
+                read.settled(),
+              ])
           )
         ).toEqual([true, "TypeError", false]);
         expect(bindings).toBe(0);
         const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
 
         yield* Effect.gen(function* whileHeld() {
-          yield* Effect.promise(() => reader.evaluate((read) => read.draining));
+          yield* tryNative(async () => {
+            await expect
+              .poll(
+                async () => await reader.evaluate((read) => read.draining())
+              )
+              .toBe(true);
+          });
           expect(
-            yield* Effect.promise(() =>
-              reader.evaluate((read) => read.drained())
+            yield* tryNative(
+              async () => await reader.evaluate((read) => read.drained())
             )
           ).toBe(false);
           expect(closing.pollUnsafe()).toBeUndefined();
@@ -347,19 +384,22 @@ for (const valid of [true, false]) {
 
         yield* Fiber.join(closing);
         expect(
-          yield* Effect.promise(() => reader.evaluate((read) => read.result))
+          yield* tryNative(
+            async () => await reader.evaluate(async (read) => await read.result)
+          )
         ).toEqual(valid ? { held: true } : "SyntaxError");
         expect(events).toEqual(["release body", "dispose after settlement"]);
         expect(bindings).toBe(0);
       }).pipe(Effect.scoped)
-    ));
+    );
+  });
 }
 
-test("failed navigate restoration waits for the held response before disposing its handle", ({
+test("failed navigate restoration waits for the held response before disposing its handle", async ({
   page,
   run,
-}, testInfo) =>
-  run(
+}, testInfo) => {
+  await run(
     Effect.gen(function* heldAcknowledgement() {
       yield* goto(page, "/");
 
@@ -379,20 +419,22 @@ test("failed navigate restoration waits for the held response before disposing i
       mock.method(
         page,
         "exposeFunction",
-        (name: string, wait: (id: number) => Promise<void>) =>
-          expose(name, (id: number) =>
-            run(
-              Effect.promise(() => wait(id)).pipe(
+        async (name: string, wait: (id: number) => Promise<void>) =>
+          await expose(name, async (id: number) => {
+            await run(
+              tryNative(async () => {
+                await wait(id);
+              }).pipe(
                 Effect.andThen(gateOpened.open),
                 Effect.andThen(acknowledge.await)
               )
-            )
-          ),
+            );
+          }),
         { times: 1 }
       );
 
       const scope = yield* Scope.fork(yield* Scope.Scope);
-      const hold = yield* bindRpcProbes(page);
+      const { holdNextRpc: hold } = yield* bindRpcProbes(page);
       const probe = yield* Scope.provide(hold, scope);
       yield* Effect.addFinalizer(() => acknowledge.open);
       yield* click(submit);
@@ -404,13 +446,14 @@ test("failed navigate restoration waits for the held response before disposing i
       const disposal = mock.method(
         probe.handle,
         "dispose",
-        () =>
-          run(
+        async () => {
+          await run(
             Effect.gen(function* observeDisposal() {
               deliveredAtDisposal = yield* probe.readDelivered;
-              yield* Effect.promise(dispose);
+              yield* tryNative(dispose);
             })
-          ),
+          );
+        },
         { times: 1 }
       );
 
@@ -419,14 +462,14 @@ test("failed navigate restoration waits for the held response before disposing i
       yield* Effect.gen(function* beforeAcknowledgement() {
         yield* gateOpened.await;
         // Wait for the closer's next action: drain the browser read or dispose too early.
-        yield* Effect.promise(() =>
-          expect
+        yield* tryNative(async () => {
+          await expect
             .poll(
               () =>
                 evaluate.mock.callCount() >= 2 || disposal.mock.callCount() > 0
             )
-            .toBe(true)
-        );
+            .toBe(true);
+        });
         expect(disposal.mock.callCount()).toBe(0);
         expect(closing.pollUnsafe()).toBeUndefined();
         expect(yield* probe.readDelivered).toBe(false);
@@ -439,67 +482,72 @@ test("failed navigate restoration waits for the held response before disposing i
       expect(error).toMatchObject({
         message: expect.stringContaining("intentional probe navigate failure"),
       });
-      yield* Effect.promise(() =>
-        expect(evaluate.mock.calls[0]?.result).rejects.toBe(error)
-      );
+      yield* tryNative(async () => {
+        await expect(evaluate.mock.calls[0]?.result).rejects.toBe(error);
+      });
       expect(deliveredAtDisposal).toBe(true);
       expect(yield* Effect.flip(probe.readDelivered)).toMatchObject({
         message:
           "jsHandle.evaluate: Target page, context or browser has been closed",
       });
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
-test("failed invalidate installation restores navigate before returning the error", ({
+test("failed invalidate installation restores navigate before returning the error", async ({
   holdNextRpc,
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* partialProbe() {
       yield* goto(page, "/about");
       yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
 
       const witness = yield* Effect.acquireRelease(
-        Effect.tryPromise(() =>
-          page.evaluateHandle(() => {
-            const router = window.__TSR_ROUTER__;
+        tryNative(
+          async () =>
+            await page.evaluateHandle(() => {
+              const router = window.__TSR_ROUTER__;
 
-            const descriptor =
-              router && Object.getOwnPropertyDescriptor(router, "invalidate");
+              const descriptor =
+                router && Object.getOwnPropertyDescriptor(router, "invalidate");
 
-            if (!router || !descriptor) {
-              throw new Error("Expected router.invalidate");
-            }
+              if (!router || !descriptor) {
+                throw new Error("Expected router.invalidate");
+              }
 
-            const { invalidate, navigate: original } = router;
-            let replaced = false;
+              const { invalidate, navigate: original } = router;
+              let replaced = false;
 
-            const rejectInvalidate = () => {
-              replaced = router.navigate !== original;
-              Object.defineProperty(router, "invalidate", descriptor);
-              throw new RangeError(
-                "intentional invalidate installation failure"
-              );
-            };
+              const rejectInvalidate = () => {
+                replaced = router.navigate !== original;
+                Object.defineProperty(router, "invalidate", descriptor);
+                throw new RangeError(
+                  "intentional invalidate installation failure"
+                );
+              };
 
-            Object.defineProperty(router, "invalidate", {
-              configurable: true,
-              get: () => invalidate,
-              set: rejectInvalidate,
-            });
+              Object.defineProperty(router, "invalidate", {
+                configurable: true,
+                get: () => invalidate,
+                set: rejectInvalidate,
+              });
 
-            return () => ({ replaced, restored: router.navigate === original });
-          })
+              return () => ({
+                replaced,
+                restored: router.navigate === original,
+              });
+            })
         ),
         disposeHandle
       );
 
       const attach = mock.method(page, "evaluate", { times: 1 });
       const failure = yield* Effect.flip(holdNextRpc);
-      yield* Effect.promise(() =>
-        expect(attach.mock.calls[0]?.result).rejects.toBe(failure)
-      );
+      yield* tryNative(async () => {
+        await expect(attach.mock.calls[0]?.result).rejects.toBe(failure);
+      });
       expect(failure).toMatchObject({
         message: expect.stringContaining(
           "intentional invalidate installation failure"
@@ -507,20 +555,21 @@ test("failed invalidate installation restores navigate before returning the erro
         stack: expect.stringContaining("rejectInvalidate"),
       });
       expect(
-        yield* Effect.tryPromise(() => witness.evaluate((read) => read()))
+        yield* tryNative(async () => await witness.evaluate((read) => read()))
       ).toEqual({
         replaced: true,
         restored: true,
       });
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
-test("rejected restore hook setup preserves the error and disposes the probe handle", ({
+test("rejected restore hook setup preserves the error and disposes the probe handle", async ({
   holdNextRpc,
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* rejectedSetup() {
       yield* goto(page, "/about");
       yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
@@ -534,43 +583,49 @@ test("rejected restore hook setup preserves the error and disposes the probe han
         installProbeFailure(handle, "navigate")
       );
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
 for (const phase of ["navigate", "fetch", "drain"] as const) {
-  test(`probe teardown after a ${phase} failure restores other hooks, disposes the handle and preserves the error`, ({
+  test(`probe teardown after a ${phase} failure restores other hooks, disposes the handle and preserves the error`, async ({
     holdNextRpc,
     page,
     run,
-  }) =>
-    run(
+  }) => {
+    await run(
       Effect.gen(function* failedFinalization() {
         yield* goto(page, "/about");
         yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
 
         const originals = yield* Effect.acquireRelease(
-          Effect.tryPromise(() =>
-            page.evaluateHandle(() => {
-              const router = window.__TSR_ROUTER__;
+          tryNative(
+            async () =>
+              await page.evaluateHandle(() => {
+                const router = window.__TSR_ROUTER__;
 
-              if (!router) {
-                throw new Error("Expected the hydrated Start router");
-              }
+                if (!router) {
+                  throw new Error("Expected the hydrated Start router");
+                }
 
-              const { fetch } = window;
-              const { invalidate, navigate: originalNavigate } = router;
+                const originalFetch: unknown = Object.getOwnPropertyDescriptor(
+                  window,
+                  "fetch"
+                )?.value;
 
-              return () => ({
-                fetch: window.fetch === fetch,
-                invalidate: router.invalidate === invalidate,
-                navigate: router.navigate === originalNavigate,
-              });
-            })
+                const { invalidate, navigate: originalNavigate } = router;
+
+                return () => ({
+                  fetch: window.fetch === originalFetch,
+                  invalidate: router.invalidate === invalidate,
+                  navigate: router.navigate === originalNavigate,
+                });
+              })
           ),
           disposeHandle
         );
 
-        const restored = Effect.tryPromise(() =>
-          originals.evaluate((read) => read())
+        const restored = tryNative(
+          async () => await originals.evaluate((read) => read())
         );
 
         const scope = yield* Scope.fork(yield* Scope.Scope);
@@ -593,12 +648,12 @@ for (const phase of ["navigate", "fetch", "drain"] as const) {
 
         evaluate.mock.restore();
 
-        if (!(rejected instanceof Promise)) {
-          return yield* Effect.die(`Probe ${phase} did not run`);
+        if (rejected === undefined) {
+          assert.fail(`Probe ${phase} did not run`);
         }
 
         const { cause: nativeError } = yield* Effect.flip(
-          Effect.tryPromise(() => rejected)
+          Effect.asVoid(tryNative(async () => await rejected))
         );
 
         expect(nativeError).toBeInstanceOf(Error);
@@ -622,15 +677,16 @@ for (const phase of ["navigate", "fetch", "drain"] as const) {
           navigate: phase !== "navigate",
         });
       }).pipe(Effect.scoped)
-    ));
+    );
+  });
 }
 
-test("probe disposal after successful restoration preserves the rejected error as the sole defect", ({
+test("probe disposal after successful restoration preserves the rejected error as the sole defect", async ({
   holdNextRpc,
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* failedDisposal() {
       yield* goto(page, "/about");
       yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
@@ -638,15 +694,16 @@ test("probe disposal after successful restoration preserves the rejected error a
       const fetchScope = yield* Scope.fork(yield* Scope.Scope);
 
       const originalFetch = yield* Effect.acquireRelease(
-        Effect.tryPromise(() => page.evaluateHandle(() => window.fetch)).pipe(
-          Effect.mapError((failure) => failure.cause)
-        ),
+        tryNative(
+          async () => await page.evaluateHandle(() => window.fetch)
+        ).pipe(Effect.mapError(nativeFailure)),
         disposeHandle
       ).pipe(Scope.provide(fetchScope));
 
-      const fetchIsRestored = Effect.tryPromise(() =>
-        originalFetch.evaluate((original) => window.fetch === original)
-      ).pipe(Effect.mapError((failure) => failure.cause));
+      const fetchIsRestored = tryNative(
+        async () =>
+          await originalFetch.evaluate((original) => window.fetch === original)
+      ).pipe(Effect.mapError(nativeFailure));
 
       const rejection = new Error("intentional probe disposal failure");
 
@@ -657,8 +714,8 @@ test("probe disposal after successful restoration preserves the rejected error a
       mock.method(
         handle,
         "dispose",
-        () =>
-          run(
+        async () =>
+          await run(
             Effect.gen(function* rejectDisposal() {
               expect(yield* fetchIsRestored).toBe(true);
 
@@ -683,14 +740,15 @@ test("probe disposal after successful restoration preserves the rejected error a
         fetchIsRestored
       );
     }).pipe(Effect.scoped)
-  ));
+  );
+});
 
-test("reads and navigation on a disposed probe fail with the Playwright handle error", ({
+test("reads and navigation on a disposed probe fail with the Playwright handle error", async ({
   holdNextRpc,
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* disposedProbe() {
       yield* goto(page, "/about");
       yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
@@ -715,16 +773,19 @@ test("reads and navigation on a disposed probe fail with the Playwright handle e
         });
       }
     })
-  ));
+  );
+});
 
-test("a successful condition wait disposes its handle even when the next step fails", ({
+test("a successful condition wait disposes its handle even when the next step fails", async ({
   page,
   run,
-}) =>
-  run(
+}) => {
+  await run(
     Effect.gen(function* failedAfterWait() {
       const acquisition = page.waitForFunction(() => true);
-      mock.method(page, "waitForFunction", () => acquisition, { times: 1 });
+      mock.method(page, "waitForFunction", async () => await acquisition, {
+        times: 1,
+      });
       const nextFailure = new Error("failed after the condition was met");
 
       const failure = yield* waitForCondition(page, () => true).pipe(
@@ -734,27 +795,31 @@ test("a successful condition wait disposes its handle even when the next step fa
 
       expect(failure).toBe(nextFailure);
 
-      const handle = yield* Effect.tryPromise(() => acquisition).pipe(
-        Effect.mapError((error) => error.cause)
+      const handle = yield* tryNative(async () => await acquisition).pipe(
+        Effect.mapError(nativeFailure)
       );
 
       expect(page.isClosed()).toBe(false);
-      yield* Effect.tryPromise(() =>
-        expect(handle.evaluate(() => true)).rejects.toThrow(
+      yield* tryNative(async () => {
+        await expect(handle.evaluate(() => true)).rejects.toThrow(
           "jsHandle.evaluate: Target page, context or browser has been closed"
-        )
-      ).pipe(Effect.mapError((error) => error.cause));
+        );
+      }).pipe(Effect.mapError(nativeFailure));
     })
-  ));
+  );
+});
 
-test("superseding navigation aborts the home loader RPC", ({ page, run }) =>
-  run(
+test("superseding navigation aborts the home loader RPC", async ({
+  page,
+  run,
+}) => {
+  await run(
     Effect.gen(function* scenario() {
       yield* goto(page, "/about");
       yield* waitForCondition(page, () => Boolean(window.__TSR_ROUTER__));
 
       yield* Effect.gen(function* supersedeLoader() {
-        const intercepted = yield* holdRpcRoute(page);
+        const { intercepted } = yield* holdRpcRoute(page);
 
         const pending = yield* Effect.forkScoped(navigate(page, "/"));
 
@@ -762,14 +827,15 @@ test("superseding navigation aborts the home loader RPC", ({ page, run }) =>
         expect(request.failure()).toBeNull();
 
         yield* navigate(page, "/about");
-        yield* Effect.tryPromise(() =>
-          expect
+        yield* tryNative(async () => {
+          await expect
             .poll(() => request.failure()?.errorText)
-            .toBe("net::ERR_ABORTED")
-        ).pipe(Effect.mapError((failure) => failure.cause));
+            .toBe("net::ERR_ABORTED");
+        }).pipe(Effect.mapError(nativeFailure));
         yield* Fiber.join(pending);
         yield* expectUrl(page, /\/about$/u);
         yield* expectAbsent(page.getByLabel("Request status"));
       }).pipe(Effect.scoped);
     })
-  ));
+  );
+});

@@ -14,8 +14,8 @@ const optionalNullable = <S extends Schema.Top>(schema: S) =>
  *
  * @since 0.1.0
  */
-// oxlint-disable-next-line no-redeclare -- The decoded type below intentionally shares the schema's name.
-export const IdentityDocument = Schema.Struct({
+
+const DocumentSchema = Schema.Struct({
   accountId: Schema.String.check(Schema.isPattern(/^\d{12}$/u)).annotateKey({
     description: "The ID of the AWS account that launched the instance.",
   }),
@@ -83,4 +83,6 @@ export const IdentityDocument = Schema.Struct({
  *
  * @since 0.1.0
  */
-export type IdentityDocument = typeof IdentityDocument.Type;
+export type IdentityDocument = typeof DocumentSchema.Type;
+
+export { DocumentSchema as IdentityDocument };

@@ -7,7 +7,7 @@ export class Notes extends Context.Service<
   }
 >()("gate/Notes") {}
 
-export const { runPromiseExit } = ManagedRuntime.make(
+export const application = ManagedRuntime.make(
   Layer.succeed(
     Notes,
     Notes.of({

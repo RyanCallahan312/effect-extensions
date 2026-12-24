@@ -1,7 +1,6 @@
 # Foreign API Adapters
 
-Use this only when adapting synchronous, Promise, callback, event, stream, or
-async-iterable APIs into Effect. Keep the adapter small: translate failure,
+Keep the adapter small: translate failure,
 cancellation, and lifetime once, then keep the feature Effect-native.
 
 ## Choose the Boundary Adapter
@@ -14,31 +13,33 @@ cancellation, and lifetime once, then keep the feature Effect-native.
 | Reports one callback result | `Effect.callback` |
 | Reports many values | `Stream.callback` |
 
-Map every unknown cause immediately into a domain error, normally a local
-`Data.TaggedError`. Use `Schema.TaggedError` instead when the adapter error
-is serialized across an HTTP, RPC, workflow, persistence, or other boundary.
+Normalize unknown failures immediately using the [boundary error rules](../SKILL.md#boundary-rules).
 
 ```ts
-import { Data, Effect } from "effect"
+import { Effect, Redacted, Schema } from "effect"
 
-class RequestError extends Data.TaggedError("RequestError")<{
-  readonly url: string
-  readonly cause: unknown
-}> {}
+class RequestError extends Schema.TaggedError<
+  RequestError,
+  { readonly brand: unique symbol }
+>()("RequestError", {
+  url: Schema.String,
+  cause: Schema.Redacted(Schema.Unknown)
+}) {}
 
-declare const request: (url: string, signal: unknown) => Promise<unknown>
+type RequestSignal = Parameters<Parameters<typeof Effect.promise>[0]>[0]
+
+declare const request: (url: string, signal: RequestSignal) => Promise<string>
 
 export const response = Effect.tryPromise({
-  try: (signal) => request("https://example.test", signal),
+  try: request.bind(null, "https://example.test"),
   catch: (cause) => new RequestError({
     url: "https://example.test",
-    cause
+    cause: Redacted.make(cause)
   })
 })
 ```
 
-Prefer `tryPromise` for foreign
-Promises, even if an API claims it cannot reject. Pass its supplied `AbortSignal`
+Use `tryPromise` even if an API claims it cannot reject. Pass its supplied `AbortSignal`
 to cancellation-aware APIs. Do not wrap an Effect-native API or yieldable query
 builder.
 

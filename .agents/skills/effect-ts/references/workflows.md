@@ -2,7 +2,7 @@
 
 Read this only for work that must survive suspension or process restart.
 Use `effect/workflow`; verify every constructor, Layer, and
-storage requirement against installed 4.1.2 source.
+storage requirement against installed 4.2.2 source.
 
 ## Choose
 
@@ -41,6 +41,6 @@ storage requirement against installed 4.1.2 source.
 
 Pinned starting points:
 
-- `packages/tss-effect-serverfn/node_modules/effect/src/workflow/Workflow.ts`
-- `packages/tss-effect-serverfn/node_modules/effect/src/workflow/Activity.ts`
-- `packages/tss-effect-serverfn/node_modules/effect/src/workflow/WorkflowEngine.ts`
+- `node_modules/effect/src/workflow/Workflow.ts`
+- `node_modules/effect/src/workflow/Activity.ts`
+- `node_modules/effect/src/workflow/WorkflowEngine.ts`

@@ -25,16 +25,20 @@ them with `while`. Exhaustion remains a failure unless a boundary has a truthful
 fallback.
 
 ```ts
-import { Effect, Schedule } from "effect"
+import { Effect, Schedule, Schema } from "effect"
 
-declare const request: Effect.Effect<string, { readonly retryable: boolean }>
+class RequestFailed extends Schema.TaggedError<RequestFailed, {
+  readonly brand: unique symbol
+}>()("RequestFailed", { retryable: Schema.Boolean }) {}
+
+declare const request: Effect.Effect<string, RequestFailed>
 
 const policy = Schedule.exponential("100 millis").pipe(
   Schedule.jittered,
   Schedule.upTo({ times: 4 })
 )
 
-const resilientRequest = request.pipe(
+export const resilientRequest = request.pipe(
   Effect.retry({ while: (error) => error.retryable, schedule: policy })
 )
 ```
@@ -43,9 +47,14 @@ When a provider supplies a retry delay, read it from schedule metadata and wait
 for the greater of provider delay and local backoff:
 
 ```ts
-import { Duration, Effect, Schedule } from "effect"
+import { Duration, Effect, Option, Schedule, Schema } from "effect"
 
-type RateLimited = { readonly retryAfterMs?: number }
+class RateLimited extends Schema.TaggedError<
+  RateLimited,
+  { readonly brand: unique symbol }
+>()("RateLimited", {
+  retryAfter: Schema.OptionFromOptionalKey(Schema.Duration)
+}) {}
 
 const backoff = Schedule.exponential("200 millis").pipe(
   Schedule.jittered,
@@ -56,9 +65,10 @@ export const providerRetry = backoff.pipe(
   Schedule.setInputType<RateLimited>(),
   Schedule.modifyDelay(({ input: error, duration: delay }) =>
     Effect.succeed(
-      error.retryAfterMs === undefined
-        ? delay
-        : Duration.max(delay, Duration.millis(error.retryAfterMs))
+      Option.match(error.retryAfter, {
+        onNone: () => delay,
+        onSome: (retryAfter) => Duration.max(delay, retryAfter)
+      })
     )
   )
 )

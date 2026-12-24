@@ -1,0 +1,13 @@
+{
+  "extends": "../../../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "paths": {
+      "#*.ts": ["./src/*.ts"],
+      "#*.tsx": ["./src/*.tsx"]
+    },
+    "rootDir": "mock",
+    "tsBuildInfoFile": ".cache/mock.tsbuildinfo"
+  },
+  "include": ["mock"]
+}

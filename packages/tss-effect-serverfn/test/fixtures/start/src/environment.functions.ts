@@ -9,8 +9,12 @@ export const nativeFunction = createServerFn().handler(() => "native-result");
 export const effectFunction = createEffectServerFn().handler(() =>
   Effect.gen(function* environment() {
     const messages: string[] = [];
-    yield* serverEffect((message) => messages.push(message));
-    yield* isomorphicEffect((message) => messages.push(message));
+    yield* serverEffect((message) => {
+      messages.push(message);
+    });
+    yield* isomorphicEffect((message) => {
+      messages.push(message);
+    });
 
     return messages;
   })

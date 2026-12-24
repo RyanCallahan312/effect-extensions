@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { createClientRpc } from "@tanstack/react-start/client-rpc";
 import { runWithStartContext } from "@tanstack/start-storage-context";
+import { Predicate, Schema } from "effect";
 
 export type TransportFetch = (
   input: string | URL | Request,
@@ -17,7 +18,7 @@ type TransportValue =
   | number
   | string
   | TransportRecord
-  | TransportValue[]
+  | readonly TransportValue[]
   | undefined;
 
 type TransportResult = Response | TransportValue;
@@ -38,14 +39,29 @@ const startContext = () => ({
  * boundary. The supplied fetch routes to the real endpoint discovered via SSR,
  * so the RPC helper's synthetic URL is used only for its query string.
  */
-export const invokeClientRpc = (
+export const invokeClientRpc = async (
   id: string,
   data: TransportValue,
   fetch: TransportFetch,
   method: "GET" | "POST" = "POST"
 ): Promise<TransportResult> =>
-  runWithStartContext(startContext(), () =>
-    createClientRpc(id)({ data, fetch, method })
+  await runWithStartContext(
+    startContext(),
+    async (): Promise<TransportResult> => {
+      const result: unknown = await createClientRpc(id)({
+        data,
+        fetch,
+        method,
+      });
+
+      return Schema.decodeUnknownSync(
+        Schema.Union([
+          Schema.instanceOf(Response),
+          Schema.Json,
+          Schema.Undefined,
+        ])
+      )(result);
+    }
   );
 
 type CompiledClientHandler = (
@@ -61,7 +77,7 @@ type CompiledClientHandler = (
  * rejection assertions at the public createServerFn boundary rather than only
  * inspecting the lower-level RPC envelope.
  */
-export const invokeTransformedClientServerFn = (
+export const invokeTransformedClientServerFn = async (
   id: string,
   data: TransportValue,
   fetch: TransportFetch
@@ -70,13 +86,19 @@ export const invokeTransformedClientServerFn = (
 
   // SAFETY: The compiler supplies the extracted RPC as the first handler
   // argument; the public declaration only exposes the source-level overload.
-  const compiledHandler = builder.handler as typeof builder.handler &
-    CompiledClientHandler;
+  const compiledHandler = Schema.decodeUnknownSync(
+    Schema.declare<CompiledClientHandler>(
+      (value): value is CompiledClientHandler => Predicate.isFunction(value)
+    )
+  )(builder.handler);
 
   const serverFn = compiledHandler(
     createClientRpc(id),
     ({ data: input }) => input
   );
 
-  return runWithStartContext(startContext(), () => serverFn({ data, fetch }));
+  return await runWithStartContext(
+    startContext(),
+    async () => await serverFn({ data, fetch })
+  );
 };

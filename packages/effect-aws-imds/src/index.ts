@@ -42,25 +42,25 @@ export {
   get,
   getSchema,
   optional,
-} from "./aws-imds.ts";
+} from "#aws-imds.ts";
 
 export {
   AwsImdsConfig,
   type AwsImdsOptions,
   type AwsImdsSettings,
   retryPolicy,
-} from "./config.ts";
+} from "#config.ts";
 
-export { IdentityDocument } from "./identity-document.ts";
+export { IdentityDocument } from "#identity-document.ts";
 
-export { identityDocument, InstanceIdentity } from "./instance-identity.ts";
+export { identityDocument, InstanceIdentity } from "#instance-identity.ts";
 
-export { clearCache, layer, layerFetch } from "./layer.ts";
+export { clearCache, layer, layerFetch } from "#layer.ts";
 
-export { AwsImdsToken } from "./token.ts";
+export { AwsImdsToken } from "#token.ts";
 
-export { imdsTransport, withSessionToken } from "./transport.ts";
+export { imdsTransport, withSessionToken } from "#transport.ts";
 
-export { AwsImdsMetadataError } from "./metadata-error.ts";
+export { AwsImdsMetadataError } from "#metadata-error.ts";
 
-export { AwsImdsTokenError } from "./token-error.ts";
+export { AwsImdsTokenError } from "#token-error.ts";

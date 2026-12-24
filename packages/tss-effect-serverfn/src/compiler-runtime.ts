@@ -1,16 +1,16 @@
 import { Effect, Predicate, Ref, Schema } from "effect";
 
-import { executionKey, ExecutionPhase } from "./execution.ts";
-import type { ExecutionCapability } from "./execution.ts";
+import { executionKey, ExecutionPhase } from "#execution.ts";
+import type { ExecutionCapability } from "#execution.ts";
 
 /**
  * Nominal token carrying input decoding across native middleware validation.
  * The class identity prevents arbitrary user data from impersonating a decoder.
  */
-class PendingInput {
-  readonly decode: Effect.Effect<unknown, Schema.SchemaError, unknown>;
+class PendingInput<R> {
+  readonly decode: Effect.Effect<unknown, Schema.SchemaError, R>;
 
-  constructor(decode: Effect.Effect<unknown, Schema.SchemaError, unknown>) {
+  constructor(decode: Effect.Effect<unknown, Schema.SchemaError, R>) {
     this.decode = decode;
   }
 }
@@ -28,8 +28,8 @@ class PendingInput {
  */
 export const prepareInput =
   <S extends Schema.Constraint>(schema: S) =>
-  <A>(value: A) =>
-    new PendingInput(
+  (value: S["Encoded"]) =>
+    new PendingInput<S["DecodingServices"]>(
       Effect.suspend(() => Schema.decodeUnknownEffect(schema)(value))
     );
 
@@ -46,21 +46,32 @@ export const prepareInput =
  * @internal
  */
 export const effectHandler =
-  <C extends { data: unknown; context: ExecutionCapability<never> }, A, E, R>(
+  <
+    C extends Record<"data", unknown> &
+      Record<"context", ExecutionCapability<R>>,
+    A,
+    E,
+    R = never,
+  >(
     handler: (context: C) => Effect.Effect<A, E, R>
   ) =>
-  (context: C): Promise<A> => {
+  (context: C): PromiseLike<A> => {
     const execution = context.context[executionKey];
 
-    if (!execution || !Predicate.isFunction(execution.run)) {
-      throw new Error("Effect server functions require createEffectMiddleware");
+    if (
+      !Predicate.isObject(execution) ||
+      !Predicate.isFunction(execution.run)
+    ) {
+      throw new TypeError(
+        "Effect server functions require createEffectMiddleware"
+      );
     }
 
     const program = Effect.gen(function* executeProgram() {
-      if (context.data instanceof PendingInput) {
+      if (Schema.is(Schema.instanceOf(PendingInput<R>))(context.data)) {
         const phase = yield* ExecutionPhase;
         yield* Ref.set(phase, "input");
-        // Update the native context so post-handler middleware also sees decoded data.
+        // Why: Update the native context so post-handler middleware also sees decoded data.
         context.data = yield* context.data.decode;
         yield* Ref.set(phase, "execution");
       }
@@ -68,8 +79,5 @@ export const effectHandler =
       return yield* Effect.suspend(() => handler(context));
     });
 
-    // SAFETY: The configured builder checks handler and decoder services; lowering erases that shared environment at this single execution edge.
-    return execution.run(
-      program as Effect.Effect<A, E | Schema.SchemaError, ExecutionPhase>
-    );
+    return execution.run(program);
   };

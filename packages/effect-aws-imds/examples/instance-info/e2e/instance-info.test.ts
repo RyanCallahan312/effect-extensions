@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -6,8 +7,8 @@ import { Cause, Duration, Effect, Exit, Schema, Stream } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcess } from "effect/process";
 
-import { identityDocument, startMockImds } from "../src/mock-imds.ts";
-import type { MockImds, MockImdsRequest } from "../src/mock-imds.ts";
+import { identityDocument, startMockImds } from "../mock/mock-imds.ts";
+import type { MockImds, MockImdsRequest } from "../mock/mock-imds.ts";
 
 const CLI = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 const IDENTITY_DOCUMENT_PATH = "/latest/dynamic/instance-identity/document";
@@ -62,12 +63,14 @@ const runCli = Effect.fnUntraced(
       env,
       extendEnv: false,
       forceKillAfter: "1 second",
-      stdin: "ignore",
+      stdin: terminateAfter && process.platform === "win32" ? "pipe" : "ignore",
     });
 
     if (terminateAfter) {
       yield* terminateAfter;
-      yield* child.kill({ killSignal: "SIGTERM" });
+      yield* process.platform === "win32"
+        ? Stream.run(Stream.make(Uint8Array.of(1)), child.stdin)
+        : child.kill({ killSignal: "SIGTERM" });
     }
 
     return yield* Effect.all(
@@ -240,27 +243,25 @@ describe("instance-info CLI against a mock IMDS", () => {
     })
   );
 
-  it.live.skipIf(process.platform === "win32")(
-    "aborts a stalled IMDS request before exiting on SIGTERM",
-    () =>
-      Effect.gen(function* interrupted() {
-        const mock = yield* startMockImds("hang");
-        const probe = new URL("observe-request-error.mjs", import.meta.url);
+  it.live("aborts a stalled IMDS request before exiting on SIGTERM", () =>
+    Effect.gen(function* interrupted() {
+      const mock = yield* startMockImds("hang");
+      const probe = new URL("observe-request-error.mjs", import.meta.url);
 
-        const result = yield* runCli(
-          {
-            AWS_EC2_METADATA_SERVICE_ENDPOINT: mock.url,
-            IMDS_ATTEMPT_TIMEOUT: "1 minute",
-            NODE_OPTIONS: `--import=${probe.href}`,
-          },
-          mock.stalled
-        );
+      const result = yield* runCli(
+        {
+          AWS_EC2_METADATA_SERVICE_ENDPOINT: mock.url,
+          IMDS_ATTEMPT_TIMEOUT: "1 minute",
+          NODE_OPTIONS: `--import=${probe.href}`,
+        },
+        mock.stalled
+      );
 
-        expect(result.code).toBe(130);
-        expect(result.stderr.trim()).toBe("request error: AbortError");
-        expect(result.stdout).toBe("");
-        expect(mock.requests.map((request) => request.method)).toEqual(["PUT"]);
-      })
+      expect(result.code).toBe(130);
+      expect(result.stderr.trim()).toBe("request error: AbortError");
+      expect(result.stdout).toBe("");
+      expect(mock.requests.map((request) => request.method)).toEqual(["PUT"]);
+    })
   );
 
   it.live("fails with a typed token error when no IMDS is listening", () =>
@@ -332,14 +333,13 @@ describe("mock IMDS strictness", () => {
         }).pipe(Effect.scoped, Effect.exit);
 
         if (Exit.isSuccess(exit)) {
-          return yield* Effect.die("Expected the fixture assertion to fail");
+          assert.fail("Expected the fixture assertion to fail");
         }
 
-        expect(Cause.squash(exit.cause)).toMatchObject({
-          message: expect.stringContaining(
-            "deliberately failing fixture assertion"
-          ),
-        });
+        expect(Cause.squash(exit.cause)).toHaveProperty(
+          "message",
+          expect.stringContaining("deliberately failing fixture assertion")
+        );
         expect((yield* startMockImds("healthy", port)).port).toBe(port);
       })
   );

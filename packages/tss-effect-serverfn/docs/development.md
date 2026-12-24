@@ -4,22 +4,22 @@ Run the following commands from the repository root unless noted otherwise.
 
 ## Development
 
-Use Bun 1.3.13 and Node.js 22.19 or newer.
+Use Bun 1.5.0 and Node.js 22.19 or newer.
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run check       # lint, builds, typechecks, and package tests
 bun run build       # package and example builds through Turbo
 bun run dev         # package watcher and both example dev servers
 bun run format     # apply formatting and safe lint fixes
 ```
 
-The package builds with standard `tsc -b`. Effect and TanStack are peers so applications share the same runtime and framework instances.
+The package builds with the patched `tsrs -b` compiler. Effect and TanStack are peers so applications share the same runtime and framework instances.
 
 ## Browser tests
 
 ```sh
-(cd packages/tss-effect-serverfn && bunx --no-install playwright install chromium)
+bun run --cwd packages/tss-effect-serverfn playwright install chromium
 bun run test:e2e
 ```
 
@@ -29,7 +29,7 @@ The suite runs both examples against Vite dev and production preview, using real
 
 `tsconfig.base.json` holds shared strict compiler settings and Effect diagnostics. Each package extends it with its own source include. The root `tsconfig.json` is a solution config: add a project reference there when adding a package, and add package-level references for workspace dependencies.
 
-`bunx tsc -b` builds the package solution. Examples use Vite-oriented TypeScript configs and `noEmit`. `bun run typecheck` builds first so generated route types and package exports exist, then checks the package, both apps, and E2E code. Package builds emit JavaScript, declarations, and maps into `dist/`; the published package includes `src/` so map navigation works.
+`bun run tsrs -b` builds the package solution. Examples use Vite-oriented TypeScript configs and `noEmit`. `bun run typecheck` builds first so generated route types and package exports exist, then checks the package, both apps, and E2E code. Package builds emit JavaScript, declarations, and maps into `dist/`; the published package includes `src/` so map navigation works.
 
 ## Releases
 

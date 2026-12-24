@@ -16,10 +16,12 @@ import { describe, expect, expectTypeOf } from "vitest";
 
 import { effectHandler, prepareInput } from "../src/compiler-runtime.ts";
 import { createEffectServerFn } from "../src/create-effect-server-fn.ts";
+import type { EffectConfiguration } from "../src/effect-middleware.ts";
 import { createEffectMiddleware } from "../src/effect-middleware.ts";
 import type { ExecutionCapability } from "../src/execution.ts";
 import { getServerFnFailureCause } from "../src/provenance.server.ts";
 import { makeTestRuntime, runHandlerThenNext } from "./effect-fixture.ts";
+import { tryNative, nativeFailure } from "./native-failure.ts";
 import { executeEffect } from "./tanstack-start-fixture.ts";
 
 class Notes extends Context.Service<
@@ -95,18 +97,23 @@ describe("native Effect endpoint", () => {
         }),
       ]);
 
-      const invalidService = () =>
-        emptyFactory().handler(() =>
-          // @ts-expect-error Notes is not provided by this runtime.
-          // @effect-diagnostics-next-line missingEffectContext:off
-          Notes.pipe(Effect.as("value"))
-        );
+      const emptyBuilder = emptyFactory();
+      const configuredBuilder = factory();
 
-      const invalidOutput = () =>
-        factory().handler(() =>
-          // @ts-expect-error Functions cannot cross the native transport.
-          Effect.succeed(() => "private")
-        );
+      type ServiceHandler = Parameters<
+        typeof emptyBuilder.handler<string, never>
+      >[0];
+
+      type OutputHandler = Parameters<
+        typeof configuredBuilder.handler<() => string, never>
+      >[0];
+
+      expectTypeOf<
+        () => Effect.Effect<string, never, Notes>
+      >().not.toExtend<ServiceHandler>();
+      expectTypeOf<
+        () => Effect.Effect<() => string>
+      >().not.toExtend<OutputHandler>();
 
       const response = () =>
         factory().handler(() => Effect.succeed(new Response("ok")));
@@ -139,8 +146,8 @@ describe("native Effect endpoint", () => {
         Promise<() => "local">
       >();
 
-      const auth = createMiddleware({ type: "function" }).server(({ next }) =>
-        next({ context: { userId: "trusted" } })
+      const auth = createMiddleware({ type: "function" }).server(
+        async ({ next }) => await next({ context: { userId: "trusted" } })
       );
 
       const nested = createEffectServerFn().middleware([factory, auth]);
@@ -182,29 +189,22 @@ describe("native Effect endpoint", () => {
         )
       );
 
-      const missingEncoder = () =>
-        createEffectMiddleware({
-          fallbackFailure: { code: "INTERNAL" },
-          resolve: () => ({
-            // @ts-expect-error Encoding requires Notes, which the runtime does not provide.
-            publicError: publicSchema,
-            runPromiseExit: empty.runPromiseExit,
-          }),
-        });
+      const unsafeSchema = Schema.Struct({
+        callback: Schema.instanceOf(Function),
+      });
 
-      const unsafeError = () =>
-        createEffectMiddleware({
-          fallbackFailure: { code: "INTERNAL" },
-          resolve: () => ({
-            // @ts-expect-error Function values are not serializable public failures.
-            publicError: Schema.Struct({
-              callback: Schema.instanceOf(Function),
-            }),
-            runPromiseExit: empty.runPromiseExit,
-          }),
-        });
+      type Encoder<P extends object> = EffectConfiguration<
+        never,
+        never,
+        P
+      >["publicError"];
 
-      expect([missingEncoder, unsafeError]).toHaveLength(2);
+      expectTypeOf(publicSchema).not.toExtend<
+        Encoder<typeof publicSchema.Encoded>
+      >();
+      expectTypeOf(unsafeSchema).not.toExtend<
+        Encoder<typeof unsafeSchema.Encoded>
+      >();
 
       const postForm = () =>
         factory({ method: "POST" })
@@ -215,12 +215,11 @@ describe("native Effect endpoint", () => {
         Parameters<ReturnType<typeof postForm>>[0]["data"]
       >().toEqualTypeOf<FormData>();
 
-      const getForm = () =>
-        factory({ method: "GET" })
-          // @ts-expect-error FormData is a native POST-only input.
-          .validator(Schema.instanceOf(FormData));
-
-      expect([invalidService, invalidOutput, getForm]).toHaveLength(3);
+      const getBuilder = factory({ method: "GET" });
+      const form = Schema.instanceOf(FormData);
+      expectTypeOf(form).not.toExtend<
+        Parameters<typeof getBuilder.validator<typeof form>>[0]
+      >();
     })
   );
 
@@ -228,9 +227,7 @@ describe("native Effect endpoint", () => {
     Effect.gen(function* finalizeBeforeUnwind() {
       const runtime = yield* makeTestRuntime(NotesLive);
 
-      const runMiddleware = Effect.runPromiseWith(
-        yield* Effect.context<never>()
-      );
+      const runMiddleware = yield* FiberSet.makeRuntimePromise();
 
       const events: string[] = [];
 
@@ -239,17 +236,18 @@ describe("native Effect endpoint", () => {
         resolve: () => ({ runPromiseExit: runtime.runPromiseExit }),
       });
 
-      const after = createMiddleware({ type: "function" }).server(({ next }) =>
-        runMiddleware(
-          Effect.gen(function* observeUnwind() {
-            events.push("before");
-            const output = yield* Effect.tryPromise(() => next());
-            events.push("after");
-            expect("data" in output && output.data).toEqual({ count: 42 });
+      const after = createMiddleware({ type: "function" }).server(
+        async ({ next }) =>
+          await runMiddleware(
+            Effect.gen(function* observeUnwind() {
+              events.push("before");
+              const output = yield* tryNative(async () => await next());
+              events.push("after");
+              expect("data" in output && output.data).toEqual({ count: 42 });
 
-            return output;
-          }).pipe(Effect.mapError((failure) => failure.cause))
-        )
+              return output;
+            }).pipe(Effect.mapError(nativeFailure))
+          )
       );
 
       const handler = effectHandler(
@@ -273,12 +271,16 @@ describe("native Effect endpoint", () => {
         .validator(
           prepareInput(Schema.Struct({ count: Schema.FiniteFromString }))
         )
-        .server((context) =>
-          runMiddleware(
-            runHandlerThenNext(() => handler(context), context.next).pipe(
-              Effect.map((output) => ({ ...output, data: context.data }))
+        .server(
+          async (context) =>
+            await runMiddleware(
+              runHandlerThenNext(
+                async () => await handler(context),
+                context.next
+              ).pipe(
+                Effect.map((output) => ({ ...output, data: context.data }))
+              )
             )
-          )
         );
 
       const result = yield* executeEffect([boundary, after, leaf], undefined, {
@@ -301,13 +303,14 @@ describe("native Effect endpoint", () => {
     "keeps a failed decoder in the input phase while a sibling call executes",
     () =>
       Effect.gen(function* concurrentPhases() {
+        const emptyRuntime = yield* makeTestRuntime(Layer.empty);
         const cleaning = yield* Latch.make();
         const release = yield* Latch.make();
         const run = yield* FiberSet.makeRuntimePromise();
 
         const boundary = createEffectMiddleware({
           fallbackFailure: { code: "INTERNAL" },
-          resolve: () => ({ runPromiseExit: Effect.runPromiseExit }),
+          resolve: () => ({ runPromiseExit: emptyRuntime.runPromiseExit }),
         });
 
         const schema = Schema.String.pipe(
@@ -323,43 +326,49 @@ describe("native Effect endpoint", () => {
           )
         );
 
-        const handler = effectHandler(({ data }) => Effect.succeed(data));
+        const handler = effectHandler(
+          ({ data }: { data: unknown; context: ExecutionCapability<never> }) =>
+            Effect.succeed(data)
+        );
 
         const endpoint = createMiddleware({ type: "function" })
           .middleware([boundary])
-          .server(({ context, next }) =>
-            run(
-              Effect.gen(function* overlap() {
-                const first = yield* Effect.tryPromise(() =>
-                  handler({ context, data: prepareInput(schema)("") })
-                ).pipe(Effect.flip, Effect.forkChild);
+          .server(
+            async ({ context, next }) =>
+              await run(
+                Effect.gen(function* overlap() {
+                  const first = yield* tryNative(
+                    async () =>
+                      await handler({ context, data: prepareInput(schema)("") })
+                  ).pipe(Effect.asVoid, Effect.flip, Effect.forkChild);
 
-                const second = yield* Effect.gen(function* sibling() {
-                  yield* Effect.raceFirst(cleaning.await, Fiber.await(first));
-                  expect(cleaning.isOpen()).toBe(true);
-                  expect(first.pollUnsafe()).toBeUndefined();
+                  const second = yield* Effect.gen(function* sibling() {
+                    yield* Effect.raceFirst(cleaning.await, Fiber.await(first));
+                    expect(cleaning.isOpen()).toBe(true);
+                    expect(first.pollUnsafe()).toBeUndefined();
 
-                  return yield* Effect.tryPromise(() =>
-                    handler({
-                      context,
-                      data: prepareInput(Schema.String)("second"),
-                    })
-                  );
-                }).pipe(Effect.ensuring(release.open));
+                    return yield* tryNative(
+                      async () =>
+                        await handler({
+                          context,
+                          data: prepareInput(Schema.String)("second"),
+                        })
+                    );
+                  }).pipe(Effect.ensuring(release.open));
 
-                const rejection = yield* Fiber.join(first);
-                const output = yield* Effect.tryPromise(() => next());
+                  const rejection = yield* Fiber.join(first);
+                  const output = yield* tryNative(async () => await next());
 
-                return {
-                  ...output,
-                  result: {
-                    first: rejection.cause,
-                    second,
-                    status: getResponseStatus(),
-                  },
-                };
-              })
-            )
+                  return {
+                    ...output,
+                    result: {
+                      first: rejection.cause,
+                      second,
+                      status: getResponseStatus(),
+                    },
+                  };
+                })
+              )
           );
 
         const output = yield* executeEffect([endpoint]);
@@ -378,9 +387,7 @@ describe("native Effect endpoint", () => {
       Effect.gen(function* decodeInRuntime() {
         const runtime = yield* makeTestRuntime(NotesLive);
 
-        const runMiddleware = Effect.runPromiseWith(
-          yield* Effect.context<never>()
-        );
+        const runMiddleware = yield* FiberSet.makeRuntimePromise();
 
         let calls = 0;
 
@@ -393,7 +400,9 @@ describe("native Effect endpoint", () => {
                   yield* Effect.yieldNow;
 
                   if (kind === "defect") {
-                    return yield* Effect.die("private decoder fault");
+                    return yield* Effect.fail("private decoder fault").pipe(
+                      Effect.orDie
+                    );
                   }
 
                   if (kind === "interrupt") {
@@ -426,10 +435,14 @@ describe("native Effect endpoint", () => {
         const endpoint = createMiddleware({ type: "function" })
           .middleware([boundary])
           .validator(prepareInput(schema))
-          .server((context) =>
-            runMiddleware(
-              runHandlerThenNext(() => handler(context), context.next)
-            )
+          .server(
+            async (context) =>
+              await runMiddleware(
+                runHandlerThenNext(
+                  async () => await handler(context),
+                  context.next
+                )
+              )
           );
 
         const output = yield* executeEffect([endpoint], undefined, "input");

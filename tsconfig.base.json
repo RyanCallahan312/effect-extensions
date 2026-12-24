@@ -13,7 +13,6 @@
     "moduleResolution": "NodeNext",
     "moduleDetection": "force",
     "verbatimModuleSyntax": true,
-    "allowJs": false,
     "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "declaration": true,
@@ -22,11 +21,12 @@
     "strict": true,
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noUncheckedSideEffectImports": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
-    "stripInternal": false,
     "skipLibCheck": true,
     "noErrorTruncation": true,
     "forceConsistentCasingInFileNames": true,
@@ -34,8 +34,114 @@
     "plugins": [
       {
         "name": "@effect/language-service",
-        "namespaceImportPackages": ["effect", "@effect/*"]
+        "ignoreEffectSuggestionsInTscExitCode": false,
+        "namespaceImportPackages": ["effect", "@effect/*"],
+        "allowedExperimentalApis": ["effect/ui"],
+        "allowedUnstableApis": ["effect", "@effect"],
+        "diagnosticSeverity": {
+          "anyUnknownInErrorContext": "error",
+          "duplicatePackage": "error",
+          "effectInFailure": "error",
+          "effectInVoidSuccess": "error",
+          "effectTryWithoutCatch": "error",
+          "extendsNativeError": "error",
+          "globalErrorInEffectCatch": "error",
+          "globalErrorInEffectFailure": "error",
+          "layerMergeAllWithDependencies": "error",
+          "lazyPromiseInEffectSync": "error",
+          "leakingRequirements": "error",
+          "missingConcurrencyOption": "error",
+          "multipleEffectProvide": "error",
+          "newPromise": "error",
+          "promiseAllInEffect": "error",
+          "promiseInEffectSuccess": "error",
+          "promiseRaceInEffect": "error",
+          "schemaClassMissingBrand": "error",
+          "schemaClassObjectLiteral": "error",
+          "schemaNumber": "error",
+          "scopeInLayerEffect": "error",
+          "serviceNotAsClass": "error",
+          "unknownInEffectCatch": "error",
+          "unsafeEffectTypeAssertion": "error"
+        },
+        "overrides": [
+          {
+            "include": [
+              "src/**/*.ts",
+              "src/**/*.tsx",
+              "src/**/*.mts",
+              "src/**/*.cts",
+              "**/src/**/*.ts",
+              "**/src/**/*.tsx",
+              "**/src/**/*.mts",
+              "**/src/**/*.cts",
+              ".cache/effect-skill-examples/**/src/**/*.ts",
+              ".cache/effect-skill-examples/**/src/**/*.tsx",
+              ".cache/effect-skill-examples/**/src/**/*.mts",
+              ".cache/effect-skill-examples/**/src/**/*.cts",
+              "**/.cache/effect-skill-examples/**/src/**/*.ts",
+              "**/.cache/effect-skill-examples/**/src/**/*.tsx",
+              "**/.cache/effect-skill-examples/**/src/**/*.mts",
+              "**/.cache/effect-skill-examples/**/src/**/*.cts"
+            ],
+            "options": {
+              "diagnosticSeverity": {
+                "abortControllerInEffect": "error",
+                "asyncFunction": "error",
+                "cryptoRandomUUID": "error",
+                "cryptoRandomUUIDInEffect": "error",
+                "effectDoNotation": "error",
+                "globalConsole": "error",
+                "globalConsoleInEffect": "error",
+                "globalDate": "error",
+                "globalDateInEffect": "error",
+                "globalFetch": "error",
+                "globalFetchInEffect": "error",
+                "globalJson": "error",
+                "globalJsonInEffect": "error",
+                "globalRandom": "error",
+                "globalRandomInEffect": "error",
+                "globalTimers": "error",
+                "globalTimersInEffect": "error",
+                "nestedEffectGenYield": "error",
+                "nodeBuiltinImport": "error",
+                "preferSchemaTaggedError": "error",
+                "processEnv": "error",
+                "processEnvInEffect": "error"
+              }
+            }
+          },
+          {
+            "include": [
+              "packages/**/src/**/*.ts",
+              "packages/**/src/**/*.tsx",
+              "packages/**/src/**/*.mts",
+              "packages/**/src/**/*.cts",
+              "**/packages/**/src/**/*.ts",
+              "**/packages/**/src/**/*.tsx",
+              "**/packages/**/src/**/*.mts",
+              "**/packages/**/src/**/*.cts",
+              ".cache/effect-skill-examples/**/src/**/*.ts",
+              ".cache/effect-skill-examples/**/src/**/*.tsx",
+              ".cache/effect-skill-examples/**/src/**/*.mts",
+              ".cache/effect-skill-examples/**/src/**/*.cts",
+              "**/.cache/effect-skill-examples/**/src/**/*.ts",
+              "**/.cache/effect-skill-examples/**/src/**/*.tsx",
+              "**/.cache/effect-skill-examples/**/src/**/*.mts",
+              "**/.cache/effect-skill-examples/**/src/**/*.cts"
+            ],
+            "options": {
+              "diagnosticSeverity": {
+                "strictEffectProvide": "error"
+              }
+            }
+          }
+        ]
       }
-    ]
+    ],
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false,
+    "noImplicitReturns": true,
+    "noEmitOnError": true
   }
 }

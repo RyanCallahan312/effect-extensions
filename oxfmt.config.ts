@@ -5,7 +5,7 @@ export default defineConfig({
   ...ultracite,
   ignorePatterns: [
     ...ultracite.ignorePatterns,
-    "tools/oxlint/anti-slop/**",
+    "**/routeTree.gen.ts",
     ".agents/**",
   ],
 });

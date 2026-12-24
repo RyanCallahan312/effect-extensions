@@ -6,23 +6,28 @@ deduplication, or request batching.
 Use `Cache` instead of a `Map` plus timestamp, prune loop, and in-flight map when
 keyed memoization fits. `Cache.make({ capacity, lookup, timeToLive })` has a
 fixed TTL; `Cache.makeWith(lookup, { capacity, timeToLive(exit, key) })` chooses
-TTL from each lookup `Exit`. Both require a finite `capacity` and cache failures
-as well as successes unless the TTL says otherwise.
+TTL from each lookup `Exit`. Both cache failures as well as successes unless
+the TTL says otherwise. Effect accepts `Infinity`, but this workspace requires
+a finite `capacity` to prevent unbounded memory growth.
 
-Concurrent `Cache.get` calls for one missing key share one lookup. Construct the
-cache once in its owning Layer or Scope: a per-call cache has no useful hits.
+Concurrent `Cache.get` calls for one missing key share a lookup while its
+pending entry remains in the cache. At capacity, least-recently-used (LRU) eviction
+can remove an in-flight entry. Use separate single-flight coordination if
+duplicate work must be impossible.
+
+Construct the cache once in its owning Layer or Scope: a per-call cache has
+no useful hits.
 Use `Cache.invalidate`, `Cache.refresh`, and `Cache.has` for explicit staleness.
 Use `Effect.cached` or `Effect.cachedWithTTL` for one unkeyed value.
 
 ```ts
-import { Cache, Duration, Effect, Exit } from "effect"
+import { Cache, Context, Duration, Effect, Exit, Layer, Schema } from "effect"
 
-declare const resolveUncached: (key: string) => Effect.Effect<{
-  readonly value: string
-  readonly cacheable: boolean
-}>
+const Resolution = Schema.Struct({ value: Schema.String, cacheable: Schema.Boolean })
 
-const makeResolver = Effect.gen(function* () {
+declare const resolveUncached: (key: string) => Effect.Effect<typeof Resolution.Type>
+
+const make = Effect.gen(function* makeResolver() {
   const cache = yield* Cache.makeWith(resolveUncached, {
     capacity: 300,
     timeToLive: (exit) =>
@@ -30,9 +35,23 @@ const makeResolver = Effect.gen(function* () {
         ? "10 minutes"
         : Duration.zero
   })
-  return (key: string) => Cache.get(cache, key)
+
+  return {
+    resolve: Effect.fn("Resolver.resolve")(function* resolve(key: string) {
+      return yield* Cache.get(cache, key)
+    })
+  }
 })
+
+export class Resolver extends Context.Service<Resolver, Effect.Success<typeof make>>()("app/Resolver") {
+  static readonly make = make
+  static readonly layer = Layer.effect(this, this.make)
+}
 ```
+
+In the `Context.Service` factory (`make`), define the Effect-returning lookup
+method with `Effect.fn("Resolver.resolve")` so both cache hits and misses appear
+in traces. Reserve `Effect.withSpan` for additional internal tracing boundaries.
 
 Choose failure TTLs by semantics: zero TTL for transient failures or degraded
 fallbacks; short negative TTL only for stable failures such as not found. Keep

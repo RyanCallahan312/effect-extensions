@@ -1,0 +1,21 @@
+{
+  "name": "@extensions/tooling",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./start-output": "./load-start-output.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "catalog:effect",
+    "@types/bun": "catalog:typescript",
+    "effect": "catalog:effect",
+    "oxc-parser": "catalog:quality",
+    "oxlint": "catalog:quality",
+    "tsrs": "catalog:typescript",
+    "vitest": "catalog:testing"
+  }
+}

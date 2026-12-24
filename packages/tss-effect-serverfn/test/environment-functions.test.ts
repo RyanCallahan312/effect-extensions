@@ -1,6 +1,7 @@
-import path from "node:path";
+import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 
-import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, expectTypeOf, it } from "@effect/vitest";
 import { effectServerFns } from "@rc312/tss-effect-serverfn/vite";
 import {
@@ -11,6 +12,8 @@ import {
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import {
   Cause,
+  Predicate,
+  Schema,
   Context,
   Deferred,
   Effect,
@@ -20,8 +23,10 @@ import {
   FileSystem,
   Latch,
 } from "effect";
+import * as Path from "effect/Path";
 
 import { verifyEnvironmentFunctions } from "./environment-fixture.ts";
+import { tryNative } from "./native-failure.ts";
 import { buildStartFixture, copyStartFixture } from "./start-fixture.ts";
 
 class ServerValue extends Context.Service<
@@ -72,13 +77,10 @@ it("preserves Effect success, error, and service types through native helpers", 
     ReturnType<typeof client> | undefined
   >();
 
-  const invalid = () =>
-    createIsomorphicFn()
-      .server(server)
-      // @ts-expect-error Both implementations must accept the same arguments.
-      .client((id: string) => Effect.succeed(id));
-
-  expectTypeOf(invalid).toBeFunction();
+  const serverFirst = createIsomorphicFn().server(server);
+  expectTypeOf<(id: string) => Effect.Effect<string>>().not.toExtend<
+    Parameters<typeof serverFirst.client>[0]
+  >();
 });
 
 const buildEnvironment = (root: string) => {
@@ -120,7 +122,7 @@ it.effect(
       yield* buildEnvironment(root);
       yield* verifyEnvironmentFunctions(root, "server");
       yield* verifyEnvironmentFunctions(root, "client");
-    }).pipe(Effect.provide(NodeFileSystem.layer)),
+    }).pipe(Effect.provide(NodeServices.layer)),
   60_000
 );
 
@@ -136,39 +138,55 @@ it.effect("joins module evaluation before removing its relative imports", () =>
     const owner = yield* Effect.gen(function* evaluateFixture() {
       const root = yield* copyStartFixture("held-import-");
       yield* buildEnvironment(root);
-      const directory = path.join(root, "dist/server");
+      const directory = (yield* Path.Path).join(root, "dist/server");
       yield* fs.writeFileString(
-        path.join(directory, "late.mjs"),
+        (yield* Path.Path).join(directory, "late.mjs"),
         'export default "loaded sibling";'
       );
       yield* fs.writeFileString(
-        path.join(directory, "environment.js"),
-        `\nawait globalThis[${JSON.stringify(root)}](() => import("./late.mjs"));\n`,
+        (yield* Path.Path).join(directory, "environment.js"),
+        `\nimport { channel } from "node:diagnostics_channel"; const gate={load:()=>import("./late.mjs")}; channel(${JSON.stringify(root)}).publish(gate); await gate.pending;\n`,
         { flag: "a" }
       );
 
-      const hold = (load: () => Promise<{ default: string }>) =>
-        runEvaluation(
+      const hold = async (load: () => Promise<{ default: string }>) =>
+        await runEvaluation(
           Effect.gen(function* evaluateSibling() {
             yield* Deferred.succeed(entered, root);
             yield* release.await;
 
-            return yield* Effect.tryPromise(load).pipe(
+            return yield* tryNative(load).pipe(
               Effect.map((sibling) => sibling.default),
               Effect.onExit((exit) => Deferred.done(late, exit))
             );
           })
         );
 
-      // Use the unique fixture path to reach this gate from the evaluated module.
+      const imports = channel(root);
+
+      const Load = Schema.declare<() => Promise<{ default: string }>>(
+        (value): value is () => Promise<{ default: string }> =>
+          Predicate.isFunction(value)
+      );
+
+      const onImport: Parameters<typeof imports.subscribe>[0] = (message) => {
+        const { load } = Schema.decodeUnknownSync(
+          Schema.Struct({ load: Load })
+        )(message);
+
+        if (Predicate.isObjectKeyword(message)) {
+          Object.assign(message, { pending: hold(load) });
+        }
+      };
+
       yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          Object.defineProperty(globalThis, root, {
-            configurable: true,
-            value: hold,
+        Effect.sync(() => {
+          imports.subscribe(onImport);
+        }),
+        () =>
+          Effect.sync(() => {
+            imports.unsubscribe(onImport);
           })
-        ),
-        () => Effect.sync(() => Reflect.deleteProperty(globalThis, root))
       );
       yield* Effect.addFinalizer(() => cleaning.open);
       yield* verifyEnvironmentFunctions(root, "server");
@@ -180,8 +198,8 @@ it.effect("joins module evaluation before removing its relative imports", () =>
           Deferred.await(entered),
           Fiber.join(owner).pipe(
             Effect.andThen(
-              Effect.die(
-                new Error("Fixture finished before entering the import gate")
+              Effect.sync(() =>
+                assert.fail("Fixture finished before entering the import gate")
               )
             )
           )
@@ -209,5 +227,5 @@ it.effect("joins module evaluation before removing its relative imports", () =>
       true
     );
     expect(yield* fs.exists(root)).toBe(false);
-  }).pipe(Effect.provide(NodeFileSystem.layer))
+  }).pipe(Effect.provide(NodeServices.layer))
 );

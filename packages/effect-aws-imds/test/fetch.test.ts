@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { describe, it } from "@effect/vitest";
-import { Effect, Layer, Schema } from "effect";
+import { Cause, Effect, Layer, Schema } from "effect";
 import { expect } from "vitest";
 
 import * as AwsImds from "../src/index.ts";
@@ -67,14 +67,17 @@ const loopbackImds = Effect.fnUntraced(function* loopbackImds({
   );
 
   yield* Effect.acquireRelease(
-    Effect.tryPromise(() =>
-      once(server.listen(port, "127.0.0.1"), "listening")
-    ),
+    Effect.tryPromise({
+      catch: (cause) => new Cause.UnknownError(cause),
+      try: async () => {
+        await once(server.listen(port, "127.0.0.1"), "listening");
+      },
+    }),
     () =>
       Effect.callback((resume) => {
-        server.close((error) =>
-          resume(error ? Effect.die(error) : Effect.void)
-        );
+        server.close((error) => {
+          resume(error ? Effect.fail(error).pipe(Effect.orDie) : Effect.void);
+        });
         server.closeAllConnections();
       })
   );
@@ -104,7 +107,7 @@ describe("AwsImds over FetchHttpClient", () => {
         );
 
         expect(failure).toMatchObject({ cause: { code: "EADDRINUSE", port } });
-      }).pipe(Effect.scoped)
+      })
   );
 
   it.live("performs the IMDSv2 handshake against a real HTTP server", () =>
@@ -127,7 +130,7 @@ describe("AwsImds over FetchHttpClient", () => {
         },
         { method: "GET", token: "loopback-token", ttl: undefined, url: "/ok" },
       ]);
-    }).pipe(Effect.scoped)
+    })
   );
 
   it.live("fails with a sanitized typed error when a request times out", () =>
@@ -148,7 +151,7 @@ describe("AwsImds over FetchHttpClient", () => {
       expect(error).toBeInstanceOf(AwsImds.AwsImdsMetadataError);
       expect(error).toMatchObject({ path: "/hang" });
       expect(error).not.toHaveProperty("status");
-    }).pipe(Effect.scoped)
+    })
   );
 
   it.live("keeps the session token out of transport errors", () =>
@@ -169,7 +172,7 @@ describe("AwsImds over FetchHttpClient", () => {
       expect(`${JSON.stringify(error)} ${String(error)}`).not.toContain(
         "loopback-token"
       );
-    }).pipe(Effect.scoped)
+    })
   );
 
   for (const method of ["PUT", "GET"] as const) {
@@ -202,7 +205,7 @@ describe("AwsImds over FetchHttpClient", () => {
         expect(
           imds.seen.filter((request) => request.method !== method)
         ).toHaveLength(method === "PUT" ? 0 : 1);
-      }).pipe(Effect.scoped)
+      })
     );
   }
 });

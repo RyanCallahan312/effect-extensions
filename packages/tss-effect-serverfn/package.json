@@ -18,6 +18,9 @@
     "./src/server.ts",
     "./dist/server.js"
   ],
+  "imports": {
+    "#*.ts": "./dist/*.js"
+  },
   "exports": {
     ".": "./dist/index.js",
     "./compiler-runtime": "./dist/compiler-runtime.js",
@@ -30,9 +33,9 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "build": "tsc -b tsconfig.json",
-    "dev": "tsc -b tsconfig.json --watch",
-    "typecheck": "tsc --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsc -p tsconfig.test.json && tsc -p tsconfig.fixtures.json && tsc -p e2e/tsconfig.json",
+    "build": "tsrs -b tsconfig.json",
+    "dev": "tsrs -b tsconfig.json --watch",
+    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.mjs && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
     "test": "vitest run && node --test test/*.test.mjs",
     "prepack": "bun run build",
     "test:e2e": "playwright test"
@@ -40,22 +43,26 @@
   "dependencies": {
     "@babel/core": "^7.29.7",
     "@babel/types": "^7.29.8",
-    "@effect/platform-node-shared": "4.1.7",
+    "@effect/platform-node-shared": "4.2.2",
     "@standard-schema/spec": "^1.1.0"
   },
   "devDependencies": {
-    "@effect/platform-node": "4.1.7",
-    "@effect/vitest": "^4.1.7",
-    "@playwright/test": "^1.64.1",
+    "@effect/platform-node": "catalog:effect",
+    "@effect/vitest": "catalog:testing",
+    "@extensions/tooling": "workspace:*",
+    "@playwright/test": "catalog:testing",
     "@tanstack/react-router": "1.170.44",
+    "@tanstack/react-start": "1.169.2",
+    "@tanstack/router-core": "1.171.37",
     "@tanstack/start-storage-context": "^1.167.39",
     "@types/babel__core": "^7.20.5",
-    "@types/node": "^26.6.5",
+    "@types/node": "catalog:typescript",
     "@types/react": "^19.2.0",
+    "effect": "catalog:effect",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "vite": "^8.3.4",
-    "vitest": "^5.0.4"
+    "vitest": "catalog:testing"
   },
   "peerDependencies": {
     "@tanstack/react-start": "^1.169.2",

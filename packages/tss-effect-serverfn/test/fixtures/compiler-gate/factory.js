@@ -7,6 +7,10 @@ import { createServerOnlyFn } from "@tanstack/react-start";
 export const createEffectServerFn = base().middleware([
   createEffectMiddleware({
     fallbackFailure: { code: "INTERNAL" },
-    resolve: createServerOnlyFn(() => import("./runtime.server.ts")),
+    resolve: createServerOnlyFn(async () => {
+      const { application } = await import("./runtime.server.ts");
+
+      return application;
+    }),
   }),
 ]);

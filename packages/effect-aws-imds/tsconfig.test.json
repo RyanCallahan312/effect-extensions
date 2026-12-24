@@ -7,22 +7,11 @@
     "rootDir": ".",
     "lib": ["ES2024"],
     "types": ["node"],
-    "plugins": [
-      {
-        "name": "@effect/language-service",
-        "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": [
-          "@effect/vitest",
-          "effect/http/FetchHttpClient",
-          "effect/http/Headers",
-          "effect/http/HttpClient",
-          "effect/http/HttpClientError",
-          "effect/http/HttpClientRequest",
-          "effect/http/HttpClientResponse"
-        ]
-      }
-    ],
-    "disableSourceOfProjectReferenceRedirect": false
+    "disableSourceOfProjectReferenceRedirect": false,
+    "paths": {
+      "#*.ts": ["./src/*.ts"],
+      "#*.tsx": ["./src/*.tsx"]
+    }
   },
   "include": ["src", "test/**/*.ts", "vitest.config.ts"]
 }

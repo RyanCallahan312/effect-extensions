@@ -1,7 +1,7 @@
 # Clustering and Entities
 
 Read this only for distributed entities, sharding, or cluster-backed workflows.
-Use `effect/cluster`; inspect installed 4.1.2 source before implementation.
+Use `effect/cluster`; inspect installed 4.2.2 source before implementation.
 
 ## Choose
 
@@ -35,6 +35,6 @@ Use `effect/cluster`; inspect installed 4.1.2 source before implementation.
 
 Pinned starting points:
 
-- `packages/tss-effect-serverfn/node_modules/effect/src/cluster/Entity.ts`
-- `packages/tss-effect-serverfn/node_modules/effect/src/cluster/TestRunner.ts`
+- `node_modules/effect/src/cluster/Entity.ts`
+- `node_modules/effect/src/cluster/TestRunner.ts`
 - A version-compatible platform transport package, only when installed.

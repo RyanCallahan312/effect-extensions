@@ -2,6 +2,7 @@ import { test as base, expect } from "@playwright/test";
 import type { ConsoleMessage, Locator, Page, Response } from "@playwright/test";
 import { Deferred, Effect, FiberSet, Schema } from "effect";
 
+import { tryNative, nativeFailure } from "../test/native-failure.ts";
 import { bindRpcProbes } from "./hold-next-rpc.ts";
 
 const decodeJsonObject = Schema.decodeUnknownSync(
@@ -12,31 +13,50 @@ export const readRenderedJson = async (locator: Locator) =>
   decodeJsonObject(await locator.textContent());
 
 const browserStep = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ catch: (cause) => cause, try: run });
+  tryNative(run).pipe(Effect.mapError(nativeFailure));
 
 export const expectAbsent = (locator: Locator) =>
-  browserStep(() => expect(locator).toHaveCount(0));
+  browserStep(async () => {
+    await expect(locator).toHaveCount(0);
+  });
 
 export const expectEnabled = (locator: Locator) =>
-  browserStep(() => expect(locator).toBeEnabled());
+  browserStep(async () => {
+    await expect(locator).toBeEnabled();
+  });
 
 export const expectNoText = (locator: Locator, text: string) =>
-  browserStep(() => expect(locator).not.toContainText(text));
+  browserStep(async () => {
+    await expect(locator).not.toContainText(text);
+  });
 
 export const expectStatus = (status: Locator, text: string) =>
-  browserStep(() => expect(status).toHaveText(text));
+  browserStep(async () => {
+    await expect(status).toHaveText(text);
+  });
 
 export const expectUrl = (page: Page, url: RegExp) =>
-  browserStep(() => expect(page).toHaveURL(url));
+  browserStep(async () => {
+    await expect(page).toHaveURL(url);
+  });
 
-export const click = (locator: Locator) => browserStep(() => locator.click());
-export const closePage = (page: Page) => browserStep(() => page.close());
+export const click = (locator: Locator) =>
+  browserStep(async () => {
+    await locator.click();
+  });
+
+export const closePage = (page: Page) =>
+  browserStep(async () => {
+    await page.close();
+  });
 
 export const fill = (locator: Locator, value: string) =>
-  browserStep(() => locator.fill(value));
+  browserStep(async () => {
+    await locator.fill(value);
+  });
 
 export const goto = (page: Page, path: string) =>
-  browserStep(() => page.goto(path));
+  browserStep(async () => await page.goto(path));
 
 export const clickForResponse = Effect.fnUntraced(function* clickForResponse(
   page: Page,
@@ -95,39 +115,48 @@ type Run = <A, E>(program: Effect.Effect<A, E>) => Promise<A>;
 
 type Use<A> = (value: A) => Promise<void>;
 
-const useFixture = <A>(use: Use<A>, value: A) => browserStep(() => use(value));
+const useFixture = <A>(use: Use<A>, value: A) =>
+  browserStep(async () => {
+    await use(value);
+  });
 
 // Playwright tears fixtures down even when it stops awaiting a timed-out test.
-export const runFixture = ({ page: _page }: { page: Page }, use: Use<Run>) =>
-  Effect.runPromise(
+export const runFixture = async (
+  { page: _page }: { page: Page },
+  use: Use<Run>
+) => {
+  await Effect.runPromise(
     Effect.gen(function* runTest() {
       const run = yield* FiberSet.makeRuntimePromise();
       yield* useFixture(use, run);
     }).pipe(Effect.scoped)
   );
+};
 
-export const browserErrorsFixture = (
+export const browserErrorsFixture = async (
   { page }: { page: Page },
   use: Use<string[]>
-) =>
-  Effect.runPromise(
+) => {
+  await Effect.runPromise(
     withBrowserErrors(page, (errors) => useFixture(use, errors))
   );
+};
 
 export const testWithRun = base.extend<{ run: Run }>({ run: runFixture });
 
 export const test = testWithRun.extend<{
   browserErrors: string[];
-  holdNextRpc: Effect.Success<ReturnType<typeof bindRpcProbes>>;
+  holdNextRpc: Effect.Success<ReturnType<typeof bindRpcProbes>>["holdNextRpc"];
 }>({
   browserErrors: [browserErrorsFixture, { auto: true }],
-  holdNextRpc: ({ page, run }, use) =>
-    run(
+  holdNextRpc: async ({ page, run }, use) => {
+    await run(
       bindRpcProbes(page).pipe(
-        Effect.flatMap((hold) => useFixture(use, hold)),
+        Effect.flatMap(({ holdNextRpc }) => useFixture(use, holdNextRpc)),
         Effect.scoped
       )
-    ),
+    );
+  },
 });
 
 export { expect } from "@playwright/test";

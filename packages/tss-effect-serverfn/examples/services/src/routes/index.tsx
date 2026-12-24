@@ -1,18 +1,22 @@
+import { runRequest, useComponentRunner } from "@example/playground/runner";
 import {
   createFileRoute,
   useHydrated,
   useRouter,
 } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Effect, Schema } from "effect";
-import { useEffect, useRef, useState } from "react";
+import { Cause, Effect, Schema, flow } from "effect";
+import { useLayoutEffect, useRef, useState } from "react";
 
-import { useComponentRunner } from "../../../use-component-runner.ts";
-import {
-  getNote,
-  renameNote,
-  renameNoteIfPresent,
-} from "../notes.functions.ts";
+import { getNote, renameNote, renameNoteIfPresent } from "#notes.functions.ts";
+
+const pretty = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Unknown, { space: 2 })
+);
+
+const isPending = Schema.is(Schema.Literal("pending"));
+const isFailure = Schema.is(Schema.Literal("failure"));
+const rpcFailure = (cause: unknown) => new Cause.UnknownError(cause);
 
 const Failure = Schema.Struct({ message: Schema.String });
 
@@ -55,14 +59,22 @@ const presets = [
 ];
 
 interface RenameInput {
-  id: string;
-  title: string;
+  readonly id: string;
+  readonly title: string;
 }
 
-type Attempt = { input: RenameInput; recover: boolean } & (
-  | { state: "pending" }
-  | { state: "success"; payload: string; message: string }
-  | { state: "failure"; payload: string; message: string }
+type Attempt = { readonly input: RenameInput; readonly recover: boolean } & (
+  | { readonly state: "pending" }
+  | {
+      readonly state: "success";
+      readonly payload: string;
+      readonly message: string;
+    }
+  | {
+      readonly state: "failure";
+      readonly payload: string;
+      readonly message: string;
+    }
 );
 
 export const Route = createFileRoute("/")({
@@ -78,9 +90,9 @@ export const Route = createFileRoute("/")({
     const [title, setTitle] = useState(note.title);
     const [attempt, setAttempt] = useState<Attempt | null>(null);
     const responsePanel = useRef<HTMLElement>(null);
-    const pending = attempt?.state === "pending";
+    const pending = isPending(attempt?.state);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (attempt) {
         responsePanel.current?.scrollIntoView({ block: "nearest" });
       }
@@ -89,12 +101,18 @@ export const Route = createFileRoute("/")({
     const runRename = (input: RenameInput, recover: boolean) => {
       setAttempt({ input, recover, state: "pending" });
 
-      return run(
-        Effect.tryPromise((signal) =>
-          (recover ? renameIfPresent : rename)({ data: input, signal })
+      run(
+        runRequest(
+          flow(
+            (signal: AbortSignal) => ({ data: input, signal }),
+            recover ? renameIfPresent : rename
+          )
         ).pipe(
           Effect.tap(() =>
-            Effect.tryPromise(() => router.invalidate({ sync: true }))
+            Effect.tryPromise({
+              try: router.invalidate.bind(router, { sync: true }),
+              catch: rpcFailure,
+            })
           ),
           Effect.match({
             onFailure: ({ cause }) => {
@@ -105,7 +123,7 @@ export const Route = createFileRoute("/")({
               setAttempt({
                 input,
                 message: failure.message,
-                payload: JSON.stringify(failure, null, 2),
+                payload: pretty(failure),
                 recover,
                 state: "failure",
               });
@@ -114,7 +132,7 @@ export const Route = createFileRoute("/")({
               setAttempt({
                 input,
                 message: outcome.saved ? "Saved" : "Skipped missing note",
-                payload: JSON.stringify(outcome, null, 2),
+                payload: pretty(outcome),
                 recover,
                 state: "success",
               });
@@ -170,7 +188,7 @@ export const Route = createFileRoute("/")({
                   setTitle(preset.title);
                   setRecoverMissing(preset.recover);
 
-                  return runRename(
+                  runRename(
                     { id: preset.id, title: preset.title },
                     preset.recover
                   );
@@ -195,7 +213,7 @@ export const Route = createFileRoute("/")({
               onSubmit={(event) => {
                 event.preventDefault();
 
-                return runRename({ id, title }, recoverMissing);
+                runRename({ id, title }, recoverMissing);
               }}
             >
               <fieldset disabled={!hydrated || pending}>
@@ -204,23 +222,27 @@ export const Route = createFileRoute("/")({
                   Note ID
                   <input
                     value={id}
-                    onChange={(event) => setId(event.target.value)}
+                    onChange={(event) => {
+                      setId(event.target.value);
+                    }}
                   />
                 </label>
                 <label>
                   Title
                   <input
                     value={title}
-                    onChange={(event) => setTitle(event.target.value)}
+                    onChange={(event) => {
+                      setTitle(event.target.value);
+                    }}
                   />
                 </label>
                 <label className="checkbox-label">
                   <input
                     type="checkbox"
                     checked={recoverMissing}
-                    onChange={(event) =>
-                      setRecoverMissing(event.target.checked)
-                    }
+                    onChange={(event) => {
+                      setRecoverMissing(event.target.checked);
+                    }}
                   />
                   Recover missing notes with catchTag
                 </label>
@@ -263,19 +285,15 @@ export const Route = createFileRoute("/")({
                   </code>
                 </p>
                 <h3>Submitted input</h3>
-                <pre aria-label="Submitted input">
-                  {JSON.stringify(attempt.input, null, 2)}
-                </pre>
-                {attempt.state === "pending" ? (
-                  <p>Waiting for the server response and loader refresh…</p>
-                ) : (
+                <pre aria-label="Submitted input">{pretty(attempt.input)}</pre>
+                {"payload" in attempt ? (
                   <>
                     <h3>
-                      {attempt.state === "failure"
+                      {isFailure(attempt.state)
                         ? "Client-visible error"
                         : "Returned value"}
                     </h3>
-                    {attempt.state === "failure" ? (
+                    {isFailure(attempt.state) ? (
                       <p className="error-message" role="alert">
                         {attempt.message}
                       </p>
@@ -290,11 +308,13 @@ export const Route = createFileRoute("/")({
                     )}
                     <pre aria-label="Response payload">{attempt.payload}</pre>
                     <p className="hint">
-                      {attempt.state === "failure"
+                      {isFailure(attempt.state)
                         ? "This is the exact public error received by the client. Validation diagnostics and defect details stay on the server. Failed requests do not change the saved note."
                         : "This is the exact value returned to the client. A recovered missing note returns saved: false; it does not modify the existing note."}
                     </p>
                   </>
+                ) : (
+                  <p>Waiting for the server response and loader refresh…</p>
                 )}
               </>
             ) : (
@@ -345,5 +365,10 @@ export const Route = createFileRoute("/")({
       </>
     );
   },
-  loader: ({ abortController }) => getNote({ signal: abortController.signal }),
+  loader: flow(
+    ({ abortController }: { readonly abortController: AbortController }) => ({
+      signal: abortController.signal,
+    }),
+    getNote
+  ),
 });

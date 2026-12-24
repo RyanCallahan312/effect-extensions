@@ -1,62 +1,91 @@
+import { runRequest, useComponentRunner } from "@example/playground/runner";
 import { createFileRoute, useHydrated } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { Cause, Exit, Effect, Schema, Fiber, flow } from "effect";
+import { SecureRandom } from "effect/crypto";
+import { useState } from "react";
 
-import { checkRequest, slowRequest } from "../cancellation.functions.ts";
+import { checkRequest, slowRequest } from "#cancellation.functions.ts";
 
 const Cancellation = () => {
   const hydrated = useHydrated();
+  const run = useComponentRunner();
 
   const [call, setCall] = useState<{
-    id: string;
-    controller: AbortController;
+    readonly id: string;
+    readonly cancel: () => void;
   }>();
 
   const [outcome, setOutcome] = useState("Idle");
   const [status, setStatus] = useState("");
+  const pending = Schema.is(Schema.Literal("Pending"))(outcome);
 
-  useEffect(() => () => call?.controller.abort(), [call]);
-
-  const start = async () => {
-    const controller = new AbortController();
-    const id = crypto.randomUUID();
-    setCall({ controller, id });
+  const start = () => {
     setOutcome("Pending");
     setStatus("");
+    run(
+      Effect.gen(function* begin() {
+        const id = SecureRandom.uuidV4Unsafe();
 
-    try {
-      setOutcome(await slowRequest({ data: id, signal: controller.signal }));
-    } catch (error) {
-      setOutcome(
-        error instanceof Error && error.name === "AbortError"
-          ? "Cancelled"
-          : "Failed"
-      );
-    }
+        const fiber = yield* Effect.forkChild(
+          runRequest(
+            flow((signal: AbortSignal) => ({ data: id, signal }), slowRequest)
+          )
+        );
+
+        setCall({
+          id,
+          cancel: () => {
+            run(Fiber.interrupt(fiber));
+          },
+        });
+        const result = yield* Fiber.await(fiber);
+
+        if (Exit.isSuccess(result)) {
+          setOutcome(result.value);
+        } else {
+          setOutcome(
+            Cause.hasInterrupts(result.cause) ? "Cancelled" : "Failed"
+          );
+        }
+      })
+    );
   };
 
   return (
     <>
       <h1>Request cancellation</h1>
-      <button
-        disabled={!hydrated || outcome === "Pending"}
-        onClick={start}
-        type="button"
-      >
+      <button disabled={!hydrated || pending} onClick={start} type="button">
         Start request
       </button>
-      <button
-        disabled={outcome !== "Pending"}
-        onClick={() => call?.controller.abort()}
-        type="button"
-      >
+      <button disabled={!pending} onClick={() => call?.cancel()} type="button">
         Cancel request
       </button>
       <p>{outcome}</p>
       <button
         disabled={!call}
-        onClick={async () => {
+        onClick={() => {
           if (call) {
-            setStatus(JSON.stringify(await checkRequest({ data: call.id })));
+            run(
+              runRequest(
+                flow(
+                  (signal: AbortSignal) => ({ data: call.id, signal }),
+                  checkRequest
+                )
+              ).pipe(
+                Effect.match({
+                  onFailure: () => {
+                    setStatus("Failed");
+                  },
+                  onSuccess: (value) => {
+                    setStatus(
+                      Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(
+                        value
+                      )
+                    );
+                  },
+                })
+              )
+            );
           }
         }}
         type="button"

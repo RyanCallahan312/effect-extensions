@@ -2,16 +2,10 @@
   "extends": "../../../../tsconfig.base.json",
   "compilerOptions": {
     "types": ["node"],
-    "plugins": [
-      {
-        "name": "@effect/language-service",
-        "namespaceImportPackages": ["effect", "@effect/*"],
-        "allowedUnstableApis": [
-          "@effect/platform-node/NodeRuntime#runMain",
-          "effect/http/FetchHttpClient"
-        ]
-      }
-    ]
+    "paths": {
+      "#*.ts": ["./src/*.ts"],
+      "#*.tsx": ["./src/*.tsx"]
+    }
   },
   "include": ["src"]
 }

@@ -1,7 +1,7 @@
 import { Effect, flow, Schema } from "effect";
 
-import { createEffectServerFn } from "./effect-server-fn.ts";
-import { Notes } from "./notes.server.ts";
+import { createEffectServerFn } from "#effect-server-fn.ts";
+import { Notes } from "#notes.server.ts";
 
 export const getNote = createEffectServerFn().handler(() =>
   Notes.pipe(Effect.flatMap((notes) => notes.read))
@@ -23,7 +23,10 @@ const saveNote = Effect.fn("Notes.save")((data: typeof RenameInput.Type) =>
 export const renameNote = createEffectServerFn({ method: "POST" })
   .validator(RenameInput)
   .handler(
-    flow(({ data }: { data: typeof RenameInput.Type }) => data, saveNote)
+    flow(
+      ({ data }: { readonly data: typeof RenameInput.Type }) => data,
+      saveNote
+    )
   );
 
 export const renameNoteIfPresent = createEffectServerFn({ method: "POST" })

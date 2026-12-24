@@ -21,7 +21,7 @@ Skip creating a changeset for internal-only changes (root tooling, CI, or privat
 Inspect queued changesets and planned version bumps against `main` without modifying files:
 
 ```sh
-bunx changeset status --since=main
+bun run changeset status --since=main
 ```
 
 ## Versioning

@@ -1,3 +1,4 @@
+import { runRequest, useComponentRunner } from "@example/playground/runner";
 import {
   createFileRoute,
   isRedirect,
@@ -5,11 +6,10 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Effect, Schema } from "effect";
-import { useEffect, useRef, useState } from "react";
+import { Cause, Effect, Schema, flow } from "effect";
+import { useLayoutEffect, useRef, useState } from "react";
 
-import { useComponentRunner } from "../../../use-component-runner.ts";
-import { browserPath, environment } from "../environment.ts";
+import { browserPath, environment } from "#environment.ts";
 import {
   getDoGreeting,
   getFlowGreeting,
@@ -17,7 +17,15 @@ import {
   getGreeting,
   getPipedGreeting,
   visitAbout,
-} from "../greeting.functions.ts";
+} from "#greeting.functions.ts";
+
+const pretty = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Unknown, { space: 2 })
+);
+
+const isPending = Schema.is(Schema.Literal("pending"));
+const isFailure = Schema.is(Schema.Literal("failure"));
+const rpcFailure = (cause: unknown) => new Cause.UnknownError(cause);
 
 const Failure = Schema.Struct({ message: Schema.String });
 const Style = Schema.Literals(["gen", "pipe", "flow", "fn", "do"]);
@@ -58,14 +66,21 @@ const presets = [
 ];
 
 interface GreetingInput {
-  count: string;
-  name: string;
+  readonly count: string;
+  readonly name: string;
 }
 
-type Attempt = { input: GreetingInput; style: typeof Style.Type } & (
-  | { state: "pending" }
-  | { state: "success"; payload: string }
-  | { state: "failure"; payload: string; message: string }
+type Attempt = {
+  readonly input: GreetingInput;
+  readonly style: typeof Style.Type;
+} & (
+  | { readonly state: "pending" }
+  | { readonly state: "success"; readonly payload: string }
+  | {
+      readonly state: "failure";
+      readonly payload: string;
+      readonly message: string;
+    }
 );
 
 export const Route = createFileRoute("/")({
@@ -83,37 +98,50 @@ export const Route = createFileRoute("/")({
     const [attempt, setAttempt] = useState<Attempt | null>(null);
     const responsePanel = useRef<HTMLElement>(null);
     const [browser, setBrowser] = useState("");
-    const pending = attempt?.state === "pending";
+    const pending = isPending(attempt?.state);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (attempt) {
         responsePanel.current?.scrollIntoView({ block: "nearest" });
       }
     }, [attempt]);
 
-    // useServerFn would navigate inside its Promise, outside the component's fiber.
-    const goToAbout = () =>
+    // Why: useServerFn would navigate inside its Promise, outside the component's fiber.
+    const goToAbout = () => {
       run(
-        Effect.tryPromise((signal) => visitAbout({ signal })).pipe(
+        runRequest(
+          flow((signal: AbortSignal) => ({ signal }), visitAbout)
+        ).pipe(
           Effect.catchTag("UnknownError", ({ cause }) =>
             isRedirect(cause)
-              ? Effect.tryPromise(() =>
-                  router.navigate(router.resolveRedirect(cause).options)
-                )
-              : Effect.fail(cause)
+              ? Effect.tryPromise({
+                  try: router.navigate.bind(
+                    router,
+                    router.resolveRedirect(cause).options
+                  ),
+                  catch: rpcFailure,
+                })
+              : Effect.fail(rpcFailure(cause))
           ),
           Effect.match({
-            onFailure: () => setRedirectFailed(true),
-            onSuccess: () => setRedirectFailed(false),
+            onFailure: () => {
+              setRedirectFailed(true);
+            },
+            onSuccess: () => {
+              setRedirectFailed(false);
+            },
           })
         )
       );
+    };
 
     const runGreeting = (input: GreetingInput) => {
       setAttempt({ input, state: "pending", style });
 
-      return run(
-        Effect.tryPromise((signal) => greet({ data: input, signal })).pipe(
+      run(
+        runRequest(
+          flow((signal: AbortSignal) => ({ data: input, signal }), greet)
+        ).pipe(
           Effect.match({
             onFailure: ({ cause }) => {
               const failure = Schema.is(Failure)(cause)
@@ -123,7 +151,7 @@ export const Route = createFileRoute("/")({
               setAttempt({
                 input,
                 message: failure.message,
-                payload: JSON.stringify(failure, null, 2),
+                payload: pretty(failure),
                 state: "failure",
                 style,
               });
@@ -132,7 +160,7 @@ export const Route = createFileRoute("/")({
               setResult(value);
               setAttempt({
                 input,
-                payload: JSON.stringify(value, null, 2),
+                payload: pretty(value),
                 state: "success",
                 style,
               });
@@ -170,7 +198,7 @@ export const Route = createFileRoute("/")({
                   setName(preset.name);
                   setCount(preset.count);
 
-                  return runGreeting({
+                  runGreeting({
                     count: preset.count,
                     name: preset.name,
                   });
@@ -195,7 +223,7 @@ export const Route = createFileRoute("/")({
               onSubmit={(event) => {
                 event.preventDefault();
 
-                return runGreeting({ count, name });
+                runGreeting({ count, name });
               }}
             >
               <fieldset disabled={!hydrated || pending}>
@@ -216,14 +244,16 @@ export const Route = createFileRoute("/")({
                     <option value="pipe">pipe + flatMap + map</option>
                     <option value="flow">flow + Effect.all</option>
                     <option value="fn">Effect.fn</option>
-                    <option value="do">Do + bind + let</option>
+                    <option value="do">Effect.all + let</option>
                   </select>
                 </label>
                 <label>
                   Name
                   <input
                     value={name}
-                    onChange={(event) => setName(event.target.value)}
+                    onChange={(event) => {
+                      setName(event.target.value);
+                    }}
                     aria-describedby="name-help"
                   />
                 </label>
@@ -235,7 +265,9 @@ export const Route = createFileRoute("/")({
                   Count
                   <input
                     value={count}
-                    onChange={(event) => setCount(event.target.value)}
+                    onChange={(event) => {
+                      setCount(event.target.value);
+                    }}
                     aria-describedby="count-help"
                   />
                 </label>
@@ -275,30 +307,28 @@ export const Route = createFileRoute("/")({
                   <code>GET · {attempt.style}</code>
                 </p>
                 <h3>Submitted input</h3>
-                <pre aria-label="Submitted input">
-                  {JSON.stringify(attempt.input, null, 2)}
-                </pre>
-                {attempt.state === "pending" ? (
-                  <p>Waiting for the server response…</p>
-                ) : (
+                <pre aria-label="Submitted input">{pretty(attempt.input)}</pre>
+                {"payload" in attempt ? (
                   <>
                     <h3>
-                      {attempt.state === "failure"
+                      {isFailure(attempt.state)
                         ? "Client-visible error"
                         : "Returned value"}
                     </h3>
-                    {attempt.state === "failure" && (
+                    {"message" in attempt && (
                       <p className="error-message" role="alert">
                         {attempt.message}
                       </p>
                     )}
                     <pre aria-label="Response payload">{attempt.payload}</pre>
                     <p className="hint">
-                      {attempt.state === "failure"
+                      {isFailure(attempt.state)
                         ? "Validation failures reject before the handler runs. Schema diagnostics stay on the server; this panel shows the client-visible rejection."
                         : "The count is now a number, not a string. This is the exact value returned to the client."}
                     </p>
                   </>
+                ) : (
+                  <p>Waiting for the server response…</p>
                 )}
               </>
             ) : (
@@ -334,15 +364,15 @@ export const Route = createFileRoute("/")({
             <button
               type="button"
               disabled={!hydrated}
-              onClick={() =>
+              onClick={() => {
                 run(
                   Effect.gen(function* checkBrowser() {
                     setBrowser(
                       `${yield* environment()} ${yield* browserPath()}`
                     );
                   })
-                )
-              }
+                );
+              }}
             >
               Check browser utilities
             </button>
@@ -356,9 +386,11 @@ export const Route = createFileRoute("/")({
       </>
     );
   },
-  loader: ({ abortController }) =>
-    getGreeting({
+  loader: flow(
+    ({ abortController }: { readonly abortController: AbortController }) => ({
       data: { count: "1", name: "SSR" },
       signal: abortController.signal,
     }),
+    getGreeting
+  ),
 });

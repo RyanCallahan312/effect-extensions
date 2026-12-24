@@ -7,8 +7,8 @@ Playwright tests for `@rc312/tss-effect-serverfn` run in Chromium against both [
 From the **repository root**:
 
 ```sh
-bun install
-(cd packages/tss-effect-serverfn && bunx --no-install playwright install chromium)
+bun install --frozen-lockfile
+bun run --cwd packages/tss-effect-serverfn playwright install chromium
 bun run test:e2e
 ```
 
@@ -47,7 +47,7 @@ Playwright manages four isolated servers (`reuseExistingServer: false`, configur
 - **[`fixtures.ts`](fixtures.ts) & [`hold-next-rpc.ts`](hold-next-rpc.ts)**:
   - Auto-enabled `browserErrors` fixture fails any test on unhandled `pageerror` events or console hydration mismatches.
   - Scoped Effect `run` fixture interrupts pending test fibers on teardown.
-  - Configured with `retries: 0` and `workers: 2`; each test uses a fresh browser context against real servers with no fixed sleeps.
+  - Playwright runs two workers with no retries. Each services project uses one worker because its two spec files mutate the same note. Tests use fresh browser contexts against real servers with no fixed sleeps.
 
 These browser tests complement the package unit, compiler-lowering, boundary, observability, and type tests described in [`docs/development.md`](../docs/development.md).
 
@@ -60,9 +60,9 @@ Pass Playwright flags through the root script (or run directly inside `packages/
 bun run test:e2e --project=basic-dev
 bun run test:e2e --project=services-preview --headed
 
-# From packages/tss-effect-serverfn (uses existing builds)
-bun run test:e2e --project=basic-dev -g "unmount"
-bunx --no-install playwright show-report
+# Use existing builds
+bun run --cwd packages/tss-effect-serverfn test:e2e --project=basic-dev -g "unmount"
+bun run --cwd packages/tss-effect-serverfn playwright show-report
 ```
 
 Failures retain screenshots (`only-on-failure`) and traces (`retain-on-failure`) in `packages/tss-effect-serverfn/test-results/`, and the HTML report is written to `packages/tss-effect-serverfn/playwright-report/`. Generated artifacts are ignored by Git.

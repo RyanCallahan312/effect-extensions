@@ -20,16 +20,17 @@ const TOKEN_HEADER_ATTRIBUTE = "http.request.header.x-aws-ec2-metadata-token";
 
 // Runs `effect` in the background, advances virtual time well past any
 // retry delay, and returns its result or failure.
-const runToCompletion = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.gen(function* advanceUntilDone() {
-    const fiber = yield* Effect.forkChild(effect);
+const runToCompletion = Effect.fnUntraced(function* advanceUntilDone<A, E, R>(
+  effect: Effect.Effect<A, E, R>
+) {
+  const fiber = yield* Effect.forkChild(effect);
 
-    for (let step = 0; step < 20; step += 1) {
-      yield* TestClock.adjust("1 second");
-    }
+  for (let step = 0; step < 20; step += 1) {
+    yield* TestClock.adjust("1 second");
+  }
 
-    return yield* Fiber.join(fiber);
-  });
+  return yield* Fiber.join(fiber);
+});
 
 describe("status classification", () => {
   it.effect("releases an unread 503 response before the next attempt", () => {

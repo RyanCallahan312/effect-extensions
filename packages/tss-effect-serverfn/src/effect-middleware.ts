@@ -1,30 +1,42 @@
 import { createMiddleware, createServerOnlyFn } from "@tanstack/react-start";
 import type { ServerFnMeta } from "@tanstack/react-start";
 import type { ValidateSerializableInput } from "@tanstack/router-core";
-import { Effect } from "effect";
-import type { Cause, Duration, Exit, Schema } from "effect";
+import { Effect, flow, Schema } from "effect";
+import type { Duration, Exit } from "effect";
 import type { HttpServerRequest } from "effect/http";
 
-import { bootstrapFailure } from "./bootstrap.server.ts";
-import type { ExecutionCapability } from "./execution.ts";
+import { bootstrapFailure } from "#bootstrap.server.ts";
+import type * as Boundary from "#boundary.server.ts";
+import type { ExecutionCapability } from "#execution.ts";
 
 /**
  * Server-local diagnostics passed to a configured failure reporter after request
  * cleanup. Causes can contain private input and application details; only the
  * projected rejection is eligible for transport to the client.
  */
-export interface FailureReport {
+const FailureReportSchema = Schema.Struct({
   /** Original operation Cause, including any request-scope finalizer failures. */
-  readonly cause: Cause.Cause<unknown>;
+  cause: Schema.Cause(Schema.Unknown, Schema.Unknown),
   /** The phase active when the operation failed. */
-  readonly phase: "input" | "execution";
-  /** Proposed client rejection: the approved encoded error or trusted fallback. */
-  readonly failure: unknown;
+  phase: Schema.Literals(["input", "execution"]),
+  /** Proposed client rejection, either the approved encoded error or trusted fallback. */
+  failure: Schema.Unknown,
   /** An additional fault from inspecting or encoding the original failure. */
-  readonly processingCause?: Cause.Cause<unknown> | undefined;
+  processingCause: Schema.optional(
+    Schema.Cause(Schema.Unknown, Schema.Unknown)
+  ),
   /** TanStack's identity and source metadata for the current server function. */
-  readonly serverFnMeta: ServerFnMeta;
-}
+  serverFnMeta: Schema.Struct({
+    id: Schema.String,
+    filename: Schema.String,
+    name: Schema.String,
+  }) satisfies Schema.Schema<ServerFnMeta>,
+});
+
+export type FailureReport = typeof FailureReportSchema.Type;
+
+/** Timeout for the reportFailure override only. Defaults to five seconds. */
+type ReportTiming = Readonly<Partial<Record<"reportTimeout", Duration.Input>>>;
 
 /**
  * Application-owned execution and failure policy resolved for a handler call.
@@ -36,8 +48,14 @@ export interface FailureReport {
  * @template R - Services supplied by the application's runner.
  * @template RuntimeError - Failures from acquiring the application's runtime.
  * @template P - Public rejection record produced by the error encoder.
+ * @template ReporterError - Error returned by the optional application reporter.
  */
-export interface EffectConfiguration<R, RuntimeError, P extends object> {
+export interface EffectConfiguration<
+  R,
+  RuntimeError,
+  P extends object,
+  ReporterError = unknown,
+> extends ReportTiming {
   /**
    * Execute in the application environment and return the complete Exit.
    * Use `Effect.runPromiseExit` for service-free work or a shared
@@ -54,7 +72,7 @@ export interface EffectConfiguration<R, RuntimeError, P extends object> {
    * Causes, and encoding failures use `fallbackFailure` instead.
    */
   readonly publicError?: Schema.ConstraintEncoder<
-    // Built-in wire values avoid a recursive Register.config dependency for global middleware.
+    // Why: Built-in wire values avoid a recursive Register.config dependency for global middleware.
     ValidateSerializableInput<unknown, P>,
     NoInfer<R> | HttpServerRequest.HttpServerRequest
   >;
@@ -68,15 +86,9 @@ export interface EffectConfiguration<R, RuntimeError, P extends object> {
     report: FailureReport
   ) => Effect.Effect<
     void,
-    unknown,
+    ReporterError,
     NoInfer<R> | HttpServerRequest.HttpServerRequest
   >;
-  /**
-   * Timeout for the `reportFailure` override only.
-   *
-   * @default "5 seconds"
-   */
-  readonly reportTimeout?: Duration.Input;
 }
 
 /**
@@ -113,7 +125,9 @@ export interface EffectMiddlewareOptions<
     | PromiseLike<EffectConfiguration<R, RuntimeError, P>>;
 }
 
-const loadBoundary = createServerOnlyFn(() => import("./boundary.server.ts"));
+const loadBoundary = createServerOnlyFn(
+  (): PromiseLike<typeof Boundary> => import("#boundary.server.ts")
+);
 
 const makeBootstrapFailure = createServerOnlyFn(bootstrapFailure);
 
@@ -157,8 +171,8 @@ export const createEffectMiddleware = <
   options: EffectMiddlewareOptions<R, RuntimeError, P, F>
 ) =>
   createMiddleware({ type: "function" }).server<ExecutionCapability<R>>(
-    ({ next, context, method, serverFnMeta }) =>
-      Effect.runPromise(
+    flow(
+      ({ next, context, method, serverFnMeta }) =>
         Effect.tryPromise({
           catch: (error) =>
             makeBootstrapFailure<F>(options.fallbackFailure, error),
@@ -169,9 +183,13 @@ export const createEffectMiddleware = <
               options,
               { method, serverFnMeta },
               context,
-              (execution) => next({ context: execution })
+              flow(
+                (execution: ExecutionCapability<R>) => ({ context: execution }),
+                next
+              )
             )
           )
-        )
-      )
+        ),
+      Effect.runPromise
+    )
   );

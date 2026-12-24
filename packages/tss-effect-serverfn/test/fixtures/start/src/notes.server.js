@@ -10,8 +10,6 @@ import {
   Schema,
 } from "effect";
 
-export const Notes = Context.Service("http-fixture/Notes");
-
 export const publicError = Schema.Struct({
   code: Schema.Literal("MISSING"),
   message: Schema.String,
@@ -79,7 +77,9 @@ const notes = {
     }
 
     if (id === "defect") {
-      return Effect.die(new Error("never-send-this"));
+      return Effect.sync(() => {
+        throw new Error("never-send-this");
+      });
     }
 
     return Effect.succeed({ id, title });
@@ -88,16 +88,18 @@ const notes = {
 
 export const runtimeEvents = [];
 
-export const { disposeEffect, runPromiseExit } = ManagedRuntime.make(
-  Layer.effect(
-    Notes,
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        runtimeEvents.push("layer acquired");
+export class Notes extends Context.Service()("http-fixture/Notes") {
+  static make = Effect.acquireRelease(
+    Effect.sync(() => {
+      runtimeEvents.push("layer acquired");
 
-        return notes;
-      }),
-      () => Effect.sync(() => runtimeEvents.push("layer released"))
-    )
-  )
+      return notes;
+    }),
+    () => Effect.sync(() => runtimeEvents.push("layer released"))
+  );
+  static layer = Layer.effect(this, this.make);
+}
+
+export const { disposeEffect, runPromiseExit } = ManagedRuntime.make(
+  Notes.layer
 );

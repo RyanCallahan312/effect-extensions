@@ -3,31 +3,49 @@
 Read this before version-sensitive work or adapting beta examples. Resolve paths
 below from the repository root, not from this reference directory.
 
+## Effect 4.2.2 Export-Path Map
+
+| Need | Public import |
+| --- | --- |
+| Ordinary schema constructors and codecs | `import { Schema } from "effect"` or `import * as Schema from "effect/Schema"` |
+| Variants, models and compilers | `effect/schema` exports `VariantSchema`, `Model`, `SchemaCompiler`, `SchemaAOTCompiler` and `SchemaJITCompiler`. Lowercase is valid here; it is a different entry point. |
+| Database statements and row codecs | `SqlClient`, `SqlSchema` from `effect/sql` |
+| Shared procedure contracts and transports | `Rpc`, `RpcGroup`, `RpcClient`, `RpcServer`, `RpcSerialization` from `effect/rpc` |
+| HTTP request, client and server adapters | `HttpClient`, `HttpRouter`, `HttpServer` from `effect/http` |
+| CLI parsing and dispatch | `Command`, `Flag` from `effect/cli` |
+| AI tools and MCP | `Tool`, `Toolkit`, `McpProtocol`, `McpServer` from `effect/ai` |
+| UI logic | `Component`, `Command`, `Subscription`, `UiSchema` from `effect/ui` |
+| HTML host and subscriptions | `Html`, `BrowserHost`, `HtmlSubscription` from `effect/ui/html` |
+| Headless controls | `Button`, `Dialog`, `ToggleGroup` from `effect/ui/kit` |
+
 ## Verify the Target
 
-- Installed and locked: `effect@4.1.2`, `@effect/vitest@4.1.2`.
-- Declared Effect peer range: `^4.1.2` in
-  `packages/tss-effect-serverfn/package.json`. Do not describe it as an exact pin.
-- Source root: `packages/tss-effect-serverfn/node_modules/effect/src/`.
+- Installed and locked: `effect@4.2.2`, `@effect/vitest@4.2.2`, `@effect/platform-bun@4.2.2`.
+- The root installs `@effect/platform-bun` for Bun apps and scripts. Declare it
+  in apps that import it; keep pure libraries dependent on `effect` alone.
+- Runtime and test runner: `bun@1.5.0` and `vitest@5.1.2`.
+- Lint, parse, and format: `oxlint@1.99.0` (type-aware via `tsrs-lint` from `tsrs@7.1.0`),
+  `@rc312/oxlint-rules@0.4.0`, `oxc-parser@0.164.0`, `ultracite@8.4.1`, and `oxfmt@0.84.0`.
+- The libraries use `catalog:effect` for development and retain published peer ranges.
+  The root `package.json` pins it to exactly `4.2.2`.
+- Source root: `node_modules/effect/src/`.
 - Documentation index: installed `effect/AGENTS.md`; examples: `effect/ai-docs/src/`.
 - Public exports: installed `effect/package.json`; declarations: `effect/dist/`.
-- Toolchain: TypeScript 7.0.2 and `@effect/tsgo@0.67.5`; run the installed `tsc`.
-  The root `typescript` import no longer provides the TypeScript 5 compiler API.
+- Compiler: `tsrs@7.1.0` with `@effect/tsgo@0.79.0`. Installation runs
+  `effect-tsgo patch --tsrs --no-typescript` via the root `prepare` script.
+  Use `bun run typecheck` to select the patched compiler.
 
 ```sh
-bun -e 'console.log(require("./packages/tss-effect-serverfn/node_modules/effect/package.json").version)'
+bun -e 'console.log((await Bun.file("node_modules/effect/package.json").json()).version)'
 ```
 
-Treat installed docs as API guidance, not as this project's policy. For example,
-the upstream recommendation to default to schema classes does not override this
-skill's deliberate `Schema.Struct` default. Never follow an upstream main link
-as if it described the installed release.
+Follow the [source priority](../SKILL.md#source-rule): package guidance can be stricter than installed examples, and upstream main may describe a different release.
 
 ## Replace Beta-Era Names
 
-| Earlier skill guidance | Installed 4.1.2 guidance |
+| Earlier API names | Installed 4.2.2 equivalents |
 | --- | --- |
-| Schema.TaggedErrorClass | `Schema.TaggedError<Self>()("Tag", fields)` |
+| Schema.TaggedErrorClass | `Schema.TaggedError<Self, { readonly brand: unique symbol }>()("Tag", fields)` |
 | SchemaTransformation.transformOrFail | `SchemaTransformation.transformEffect` |
 | Schedule.both / Schedule.either | `Schedule.max([...])` / `Schedule.min([...])` |
 | Schedule.take(n) | `Schedule.upTo({ times: n })` |
@@ -57,25 +75,16 @@ export class InvalidName extends Schema.TaggedError<InvalidName, {
   message: Schema.String
 }) {}
 
-export const validateName = Effect.fn("User.validateName")(function* (name: string) {
+export const validateName = Effect.fn("User.validateName")(function* validateName(name: string) {
   if (name.length === 0) {
     return yield* new InvalidName({ message: "Name must not be empty" })
   }
+
   return name
 })
 ```
 
-## Respect the Framework Boundary
-
-This package integrates TanStack Start with caller-owned Effect execution. Read
-`packages/tss-effect-serverfn/src/effect-runner-middleware.ts` and
-`packages/tss-effect-serverfn/src/boundary.server.ts` before changing execution
-or failure handling. Do not create an application runtime, SQL pool, or telemetry
-exporter inside generic middleware.
-
-Preserve the distinction between typed failures, defects, interruption, and
-TanStack redirect/not-found control flow. The boundary intentionally inspects
-full Causes; do not replace it with blanket `catch` or serialize raw Causes.
+## Optional Integrations
 
 Optional platform, SQL-driver, Drizzle, AI-provider, and OpenTelemetry packages
 are not implied by installing `effect`. Check their presence and compatible

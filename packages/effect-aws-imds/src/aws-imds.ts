@@ -1,12 +1,12 @@
 import { Context, Effect, flow, Layer, Schema } from "effect";
 import { HttpClient } from "effect/http";
 
-import { AwsImdsConfig } from "./config.ts";
-import { failureDetails } from "./internal.ts";
-import { AwsImdsMetadataError } from "./metadata-error.ts";
-import { AwsImdsTokenError } from "./token-error.ts";
-import { AwsImdsToken } from "./token.ts";
-import { imdsTransport, withSessionToken } from "./transport.ts";
+import { AwsImdsConfig } from "#config.ts";
+import { failureDetails } from "#internal.ts";
+import { AwsImdsMetadataError } from "#metadata-error.ts";
+import { AwsImdsTokenError } from "#token-error.ts";
+import { AwsImdsToken } from "#token.ts";
+import { imdsTransport, withSessionToken } from "#transport.ts";
 
 const NOT_FOUND = 404;
 
@@ -20,9 +20,9 @@ type AwsImdsError = AwsImdsMetadataError | AwsImdsTokenError;
 const metadataError = (path: string) => (cause: Error) =>
   new AwsImdsMetadataError({ ...failureDetails(cause), path });
 
-// Token failures surface as themselves; everything else is about `path`.
+// Why: Token failures surface as themselves; everything else is about `path`.
 const toImdsError = (path: string) => (cause: Error) =>
-  cause instanceof AwsImdsTokenError ? cause : metadataError(path)(cause);
+  Schema.is(AwsImdsTokenError)(cause) ? cause : metadataError(path)(cause);
 
 /**
  * Reads instance metadata through IMDSv2. Reads are not cached.
@@ -39,33 +39,31 @@ class AwsImds extends Context.Service<
   }
 >()("@rc312/effect-aws-imds/AwsImds") {
   /** Reads through the `HttpClient` with tokens from `AwsImdsToken`. */
+  static readonly make = Effect.gen(function* make() {
+    const settings = yield* AwsImdsConfig;
+    const token = yield* AwsImdsToken;
+
+    const client = (yield* HttpClient.HttpClient).pipe(
+      imdsTransport(settings),
+      withSessionToken(token)
+    );
+
+    return AwsImds.of({
+      get: (path) =>
+        client.get(path).pipe(
+          Effect.flatMap((response) => response.text),
+          Effect.mapError(toImdsError(path)),
+          Effect.withSpan("AwsImds.get", {
+            attributes: { "aws.imds.path": path },
+          })
+        ),
+    });
+  });
   static readonly layer: Layer.Layer<
     AwsImds,
     never,
     AwsImdsToken | HttpClient.HttpClient
-  > = Layer.effect(
-    AwsImds,
-    Effect.gen(function* make() {
-      const settings = yield* AwsImdsConfig;
-      const token = yield* AwsImdsToken;
-
-      const client = (yield* HttpClient.HttpClient).pipe(
-        imdsTransport(settings),
-        withSessionToken(token)
-      );
-
-      return AwsImds.of({
-        get: (path) =>
-          client.get(path).pipe(
-            Effect.flatMap((response) => response.text),
-            Effect.mapError(toImdsError(path)),
-            Effect.withSpan("AwsImds.get", {
-              attributes: { "aws.imds.path": path },
-            })
-          ),
-      });
-    })
-  );
+  > = Layer.effect(this, this.make);
 }
 
 /** Decodes metadata text with `codec`, attributing failures to `path`. */
@@ -91,8 +89,8 @@ const get = (path: string) => AwsImds.use((imds) => imds.get(path));
 const getSchema = <A, RD>(path: string, codec: Schema.Codec<A, string, RD>) =>
   get(path).pipe(Effect.flatMap(decodeAt(path, codec)));
 
-const isNotFound = <E>(error: E) =>
-  error instanceof AwsImdsMetadataError && error.status === NOT_FOUND;
+const isNotFound = (cause: unknown) =>
+  Schema.is(AwsImdsMetadataError)(cause) && cause.status === NOT_FOUND;
 
 /**
  * Turns a `404` from IMDS into `Option.none()` and a success into

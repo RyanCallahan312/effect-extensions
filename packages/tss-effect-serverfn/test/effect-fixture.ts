@@ -1,16 +1,18 @@
 import { createMiddleware } from "@tanstack/react-start";
-import { Effect, ManagedRuntime } from "effect";
-import type { Layer } from "effect";
+import { Effect, FiberSet, ManagedRuntime } from "effect";
 
 import { effectHandler } from "../src/compiler-runtime.ts";
 import { createEffectMiddleware } from "../src/effect-middleware.ts";
 import type { EffectConfiguration } from "../src/effect-middleware.ts";
 import type { ExecutionCapability, RequestServices } from "../src/execution.ts";
+import { tryNative, nativeFailure } from "./native-failure.ts";
 import { executeEffect } from "./tanstack-start-fixture.ts";
 
 export const fallback = { code: "INTERNAL", message: "Internal error" };
 
-export const makeTestRuntime = <R, E>(layer: Layer.Layer<R, E>) =>
+export const makeTestRuntime = <R, E>(
+  layer: Parameters<typeof ManagedRuntime.make<R, E>>[0]
+) =>
   Effect.acquireRelease(
     Effect.sync(() => ManagedRuntime.make(layer)),
     (runtime) => runtime.disposeEffect
@@ -21,12 +23,12 @@ export const runHandlerThenNext = Effect.fnUntraced(
     handler: () => Promise<A>,
     next: () => Promise<B>
   ) {
-    const result = yield* Effect.tryPromise(() => handler());
-    const output = yield* Effect.tryPromise(() => next());
+    const result = yield* tryNative(async () => await handler());
+    const output = yield* tryNative(async () => await next());
 
     return { ...output, result };
   },
-  Effect.mapError((failure) => failure.cause)
+  Effect.mapError(nativeFailure)
 );
 
 export const runProgramEffect = Effect.fnUntraced(function* runProgram<
@@ -47,7 +49,7 @@ export const runProgramEffect = Effect.fnUntraced(function* runProgram<
   > = {},
   request: Request = new Request("http://localhost")
 ) {
-  const runLeaf = Effect.runPromiseWith(yield* Effect.context<never>());
+  const runLeaf = yield* FiberSet.makeRuntimePromise();
 
   const boundary = createEffectMiddleware({
     fallbackFailure: fallback,
@@ -63,9 +65,12 @@ export const runProgramEffect = Effect.fnUntraced(function* runProgram<
 
   const leaf = createMiddleware({ type: "function" })
     .middleware([boundary])
-    .server((context) =>
-      runLeaf(runHandlerThenNext(() => handler(context), context.next))
+    .server(
+      async (context) =>
+        await runLeaf(
+          runHandlerThenNext(async () => await handler(context), context.next)
+        )
     );
 
   return yield* executeEffect([boundary, leaf], request);
-});
+}, Effect.scoped);

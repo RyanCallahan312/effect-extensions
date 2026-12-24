@@ -6,7 +6,7 @@ import {
   Scripts,
 } from "@tanstack/react-router";
 
-import "../../../playground.css";
+import "@example/playground/style.css";
 
 export const Route = createRootRoute({
   component: () => (

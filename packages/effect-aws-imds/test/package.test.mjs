@@ -7,14 +7,16 @@ import { Effect, FileSystem } from "effect";
 
 import manifest from "../package.json" with { type: "json" };
 
-test("the public entry point resolves to built JavaScript", ({ signal }) =>
-  Effect.runPromise(
+await test("the public entry point resolves to built JavaScript", async ({
+  signal,
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* publicEntry() {
       const entry = manifest.exports["."];
       assert.equal(entry, "./dist/index.js");
 
       const api = yield* Effect.tryPromise(
-        () => import(new URL(`../${entry}`, import.meta.url))
+        async () => await import("@rc312/effect-aws-imds")
       );
 
       assert.deepEqual(Object.keys(api).toSorted(), [
@@ -42,17 +44,18 @@ test("the public entry point resolves to built JavaScript", ({ signal }) =>
       ]);
     }),
     { signal }
-  ));
+  );
+});
 
-test("the package has no runtime dependencies beyond its effect peer", () => {
+await test("the package has no runtime dependencies beyond its effect peer", () => {
   assert.equal(manifest.dependencies, undefined);
   assert.deepEqual(Object.keys(manifest.peerDependencies), ["effect"]);
 });
 
-test("the public entry point includes generated TypeScript declarations", ({
+await test("the public entry point includes generated TypeScript declarations", async ({
   signal,
-}) =>
-  Effect.runPromise(
+}) => {
+  await Effect.runPromise(
     Effect.gen(function* declarationsExist() {
       const fs = yield* FileSystem.FileSystem;
 
@@ -63,4 +66,5 @@ test("the public entry point includes generated TypeScript declarations", ({
       assert.match(declarations, /export/u);
     }).pipe(Effect.provide(NodeFileSystem.layer)),
     { signal }
-  ));
+  );
+});

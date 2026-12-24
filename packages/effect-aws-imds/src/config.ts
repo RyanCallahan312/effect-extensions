@@ -14,28 +14,25 @@ const retryPolicy = (times: number) =>
     Schedule.upTo({ times })
   );
 
+const defaultRetry: Schedule.Schedule<unknown> = retryPolicy(2);
+
+const defaults = {
+  /** Timeout for each individual HTTP attempt. Defaults to 1 second. */
+  attemptTimeout: Duration.seconds(1),
+  /** Base URL of the metadata service. Use http://[fd00:ec2::254] on IPv6-only instances. */
+  endpoint: "http://169.254.169.254",
+  /** The only retry bound. Custom schedules must stop on their own. */
+  retrySchedule: defaultRetry,
+  /** Session token lifetime. IMDS receives whole seconds clamped to 1 second through 6 hours. */
+  tokenTtl: Duration.hours(6),
+};
+
 /**
  * Resolved settings read by every IMDS layer.
  *
  * @since 0.1.0
  */
-interface AwsImdsSettings {
-  /** Base URL of the metadata service. */
-  readonly endpoint: string;
-  /**
-   * Requested session token lifetime. The value sent to IMDS is rounded down
-   * to whole seconds and clamped to 1 second through 6 hours.
-   */
-  readonly tokenTtl: Duration.Duration;
-  /** Timeout for each individual HTTP attempt. */
-  readonly attemptTimeout: Duration.Duration;
-  /**
-   * Policy for retrying timeouts, transport errors, and transient statuses.
-   * It is the only bound on retries, so it must stop on its own, for example
-   * with `Schedule.upTo`.
-   */
-  readonly retrySchedule: Schedule.Schedule<unknown>;
-}
+type AwsImdsSettings = Readonly<typeof defaults>;
 
 /**
  * Partial settings for `AwsImdsConfig.layer` and `AwsImdsConfig.layerConfig`.
@@ -43,22 +40,12 @@ interface AwsImdsSettings {
  *
  * @since 0.1.0
  */
-interface AwsImdsOptions {
-  /** Defaults to `http://169.254.169.254`; use `http://[fd00:ec2::254]` on IPv6-only instances. */
-  readonly endpoint?: string | undefined;
-  /** Defaults to 6 hours. */
-  readonly tokenTtl?: Duration.Input | undefined;
-  /** Defaults to 1 second. */
-  readonly attemptTimeout?: Duration.Input | undefined;
-  /** Defaults to `retryPolicy(2)`. Must be bounded, for example with `Schedule.upTo`. */
-  readonly retrySchedule?: Schedule.Schedule<unknown> | undefined;
-}
-
-const defaults: AwsImdsSettings = {
-  attemptTimeout: Duration.seconds(1),
-  endpoint: "http://169.254.169.254",
-  retrySchedule: retryPolicy(2),
-  tokenTtl: Duration.hours(6),
+type AwsImdsOptions = {
+  readonly [K in keyof AwsImdsSettings]?:
+    | (AwsImdsSettings[K] extends Duration.Duration
+        ? Duration.Input
+        : AwsImdsSettings[K])
+    | undefined;
 };
 
 const resolve = (options: AwsImdsOptions): AwsImdsSettings => ({
@@ -87,8 +74,10 @@ class AwsImdsConfig extends Context.Reference<AwsImdsSettings>(
     Layer.sync(AwsImdsConfig, () => resolve(options));
 
   /** Reads settings from `Config`, field by field or as one `Config`. */
+  static readonly make = (config: Config.Wrap<AwsImdsOptions>) =>
+    Effect.map(Config.unwrap(config), resolve);
   static readonly layerConfig = (config: Config.Wrap<AwsImdsOptions>) =>
-    Layer.effect(AwsImdsConfig, Effect.map(Config.unwrap(config), resolve));
+    Layer.effect(this, this.make(config));
 }
 
 export { AwsImdsConfig, retryPolicy };

@@ -6,6 +6,8 @@ import {
   Effect,
   Exit,
   Fiber,
+  flow,
+  Schema,
   Latch,
   Predicate,
   Ref,
@@ -17,20 +19,20 @@ import { PreventSchedulerYield } from "effect/Scheduler";
 import type {
   EffectMiddlewareOptions,
   FailureReport,
-} from "./effect-middleware.ts";
-import { executionKey, ExecutionPhase } from "./execution.ts";
-import type { ExecutionCapability } from "./execution.ts";
+} from "#effect-middleware.ts";
+import { executionKey, ExecutionPhase } from "#execution.ts";
+import type { ExecutionCapability } from "#execution.ts";
 import {
   projectFailure,
   middlewareFailure,
   runtimeFailure,
-} from "./failure.server.ts";
-import { ownFailure } from "./provenance.server.ts";
+} from "#failure.server.ts";
+import { ownFailure } from "#provenance.server.ts";
 
-interface Operation {
-  readonly method: Method;
-  readonly serverFnMeta: FailureReport["serverFnMeta"];
-}
+type Operation = Readonly<Record<"method", Method>> &
+  Pick<FailureReport, "serverFnMeta">;
+
+const isRevoked = Schema.is(Schema.Literal("revoked"));
 
 const revocationCause = () =>
   Cause.die(new Error("Effect execution outlived its native handler"));
@@ -62,18 +64,23 @@ export const execute = Effect.fnUntraced(function* execute<
 >(
   options: EffectMiddlewareOptions<R, RuntimeError, P, F>,
   operation: Operation,
-  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- This native framework context is inspected only for conflicting execution ownership.
-  context: unknown,
+
+  context: Parameters<typeof Predicate.hasProperty>[0],
   continueMiddleware: (context: ExecutionCapability<R>) => Promise<Output>
 ) {
-  const { fallbackFailure } = options;
+  const fallbackFailure: F = options.fallbackFailure;
 
   const reject = <E>(cause: Cause.Cause<E>) =>
     Effect.fail(runtimeFailure(fallbackFailure, cause));
 
-  const [request, conflict] = yield* Effect.try(
-    () => [getRequest(), Predicate.hasProperty(context, executionKey)] as const
-  ).pipe(Effect.catch((error) => reject(Cause.fail(error.cause))));
+  const onFault = (cause: Cause.UnknownError["cause"]) =>
+    runtimeFailure(fallbackFailure, Cause.fail(cause));
+
+  const [request, conflict] = yield* Effect.try({
+    try: () =>
+      [getRequest(), Predicate.hasProperty(context, executionKey)] as const,
+    catch: onFault,
+  });
 
   if (conflict) {
     return yield* reject(
@@ -85,7 +92,7 @@ export const execute = Effect.fnUntraced(function* execute<
     );
   }
 
-  const runCallback = Effect.runPromiseWith(yield* Effect.context<never>());
+  const runCallback = Effect.runPromiseWith(yield* Effect.context());
   const middlewareSignal = yield* Effect.abortSignal;
   const stopped = yield* Deferred.make<"disconnected" | "revoked">();
   const stopReason = Deferred.await(stopped);
@@ -97,7 +104,7 @@ export const execute = Effect.fnUntraced(function* execute<
 
   const rejectStopped = stopReason.pipe(
     Effect.flatMap((reason) =>
-      reason === "revoked" ? rejectRevoked : rejectDisconnected
+      isRevoked(reason) ? rejectRevoked : rejectDisconnected
     )
   );
 
@@ -108,7 +115,7 @@ export const execute = Effect.fnUntraced(function* execute<
     Deferred.isDoneUnsafe(stopped) ? rejectStopped : rejectDisconnected;
 
   const requireActive = Effect.suspend(() => {
-    // Calls after scope exit have outlived the handler even if disconnect happened first.
+    // Why: Calls after scope exit have outlived the handler even if disconnect happened first.
     if (middlewareSignal.aborted) {
       return rejectRevoked;
     }
@@ -118,20 +125,27 @@ export const execute = Effect.fnUntraced(function* execute<
 
   const capability: ExecutionCapability<R> = {
     [executionKey]: {
-      run: (program) =>
-        runCallback(
+      run: flow(
+        (program) =>
           Effect.gen(function* runHandler() {
             yield* requireActive;
 
-            // Resolve lazily: native middleware can reject or replace the handler without acquiring the runtime.
+            // Why: Resolve lazily: native middleware can reject or replace the handler without acquiring the runtime.
             const configuration = yield* Effect.raceFirst(
               rejectStopped,
-              // A delayed contender must check permission in the same step that invokes user code.
-              Effect.tryPromise((signal) =>
-                Promise.resolve(
-                  isStopped() ? skippedDispatch : options.resolve(signal)
-                )
-              ).pipe(Effect.catch((error) => reject(Cause.fail(error.cause))))
+              // Why: A delayed contender must check permission in the same step that invokes user code.
+              Effect.tryPromise({
+                try: (
+                  signal
+                ): PromiseLike<
+                  | typeof skippedDispatch
+                  | Awaited<ReturnType<typeof options.resolve>>
+                > =>
+                  Promise.resolve(
+                    isStopped() ? skippedDispatch : options.resolve(signal)
+                  ),
+                catch: onFault,
+              })
             );
 
             if (configuration === skippedDispatch) {
@@ -149,7 +163,7 @@ export const execute = Effect.fnUntraced(function* execute<
               Effect.gen(function* runOwnedBody() {
                 let exitedWhileActive = false;
 
-                // Arm the interrupt before admission; only the listener bypasses scheduler yields.
+                // Why: Arm the interrupt before admission; only the listener bypasses scheduler yields.
                 const listenForStop = Effect.withFiber((body) =>
                   stopReason.pipe(
                     Effect.andThen(() =>
@@ -182,13 +196,13 @@ export const execute = Effect.fnUntraced(function* execute<
                   return yield* exit;
                 }
 
-                revokedDuringWork = (yield* stopReason) === "revoked";
+                revokedDuringWork = isRevoked(yield* stopReason);
 
                 if (!revokedDuringWork && Exit.hasInterrupts(exit)) {
                   return yield* exit;
                 }
 
-                // Uninterruptible handlers can exit without an interrupt reason.
+                // Why: Uninterruptible handlers can exit without an interrupt reason.
                 const cause = revokedDuringWork
                   ? revocationCause()
                   : Cause.interrupt();
@@ -214,16 +228,13 @@ export const execute = Effect.fnUntraced(function* execute<
               Effect.gen(function* superviseOperation() {
                 yield* admitted.open;
 
-                // Cancellation interrupts the operation; cleanup and failure projection are awaited.
+                // Why: Cancellation interrupts the operation; cleanup and failure projection are awaited.
                 const operationExit = yield* Effect.exit(
                   restore(scopedOperation)
                 );
 
                 if (Exit.isSuccess(operationExit)) {
-                  if (
-                    request.signal.aborted &&
-                    (yield* stopReason) === "disconnected"
-                  ) {
+                  if (request.signal.aborted && !isRevoked(yield* stopReason)) {
                     return yield* Effect.exit(rejectDisconnected);
                   }
 
@@ -270,27 +281,32 @@ export const execute = Effect.fnUntraced(function* execute<
             const stopRunner = Effect.gen(function* observeLifetime() {
               const reason = yield* stopReason;
 
-              // After admission only the body is interrupted; the runner owns cleanup and projection.
+              // Why: After admission only the body is interrupted; the runner owns cleanup and projection.
               if (admitted.isOpen()) {
                 return;
               }
 
-              revokedBeforeAdmission = reason === "revoked";
+              revokedBeforeAdmission = isRevoked(reason);
               yield* Scope.close(runner, Exit.void);
             });
 
             yield* Effect.forkScoped(stopRunner, { startImmediately: true });
 
-            // Await the actual runner Exit even after signalling cancellation.
-            const runtimeExit = yield* Effect.tryPromise(() =>
-              Promise.resolve(
+            // Why: Await the actual runner Exit even after signalling cancellation.
+            type RuntimeExit = Exit.Exit<
+              Effect.Success<typeof supervisedOperation>,
+              RuntimeError
+            >;
+
+            const runtimeExit = yield* Effect.tryPromise({
+              try: (): PromiseLike<typeof skippedDispatch | RuntimeExit> =>
                 isStopped()
-                  ? skippedDispatch
+                  ? Promise.resolve(skippedDispatch)
                   : configuration.runPromiseExit(supervisedOperation, {
                       signal,
-                    })
-              )
-            ).pipe(Effect.orElseSucceed((failure) => Exit.die(failure.cause)));
+                    }),
+              catch: Exit.die,
+            }).pipe(Effect.orElseSucceed((failure) => failure));
 
             if (runtimeExit === skippedDispatch) {
               return yield* denyStopped();
@@ -305,13 +321,14 @@ export const execute = Effect.fnUntraced(function* execute<
             }
 
             return yield* runtimeExit.value;
-          }).pipe(Effect.scoped)
-        ),
+          }).pipe(Effect.scoped),
+        runCallback
+      ),
     },
   };
 
-  const handleFault = (fault: Cause.UnknownError) =>
-    middlewareFailure(fallbackFailure, fault.cause);
+  const handleFault = (fault: Cause.UnknownError["cause"]) =>
+    middlewareFailure(fallbackFailure, fault);
 
   if (request.signal.aborted) {
     return yield* rejectDisconnected;
@@ -319,18 +336,22 @@ export const execute = Effect.fnUntraced(function* execute<
 
   request.signal.addEventListener(
     "abort",
-    () => Deferred.doneUnsafe(stopped, Effect.succeed("disconnected")),
+    () => {
+      Deferred.doneUnsafe(stopped, Effect.succeed("disconnected"));
+    },
     { once: true, signal: middlewareSignal }
   );
 
-  const output = yield* Effect.tryPromise(() =>
-    continueMiddleware(capability)
-  ).pipe(Effect.mapError(handleFault));
+  const output = yield* Effect.tryPromise({
+    try: continueMiddleware.bind(undefined, capability),
+    catch: handleFault,
+  });
 
-  const unexecuted = yield* Effect.try(
-    () =>
-      Predicate.hasProperty(output, "result") && Effect.isEffect(output.result)
-  ).pipe(Effect.mapError(handleFault));
+  const unexecuted = yield* Effect.try({
+    try: () =>
+      Predicate.hasProperty(output, "result") && Effect.isEffect(output.result),
+    catch: handleFault,
+  });
 
   if (unexecuted) {
     return yield* reject(

@@ -13,6 +13,8 @@ export const environment = createIsomorphicFn()
   .server(() => Effect.succeed("server"))
   .client(() => Effect.succeed("browser"));
 
-export const browserPath = createClientOnlyFn(() =>
-  Effect.sync(() => window.location.pathname)
+export const browserPath = createClientOnlyFn(
+  Effect.fn("Browser.path")(function* path() {
+    return yield* Effect.sync(() => window.location.pathname);
+  })
 );

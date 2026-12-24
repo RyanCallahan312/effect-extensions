@@ -1,7 +1,8 @@
-import path from "node:path";
+import assert from "node:assert/strict";
+import { mock } from "node:test";
 
-import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
-import { describe, expect, it, vi } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
 import { effectServerFns } from "@rc312/tss-effect-serverfn/vite";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import {
@@ -15,12 +16,15 @@ import {
   Latch,
   Stream,
 } from "effect";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
+import { tryNative, nativeFailure } from "./native-failure.ts";
 import {
   acquireFixtureServer,
   buildStartFixture,
   copyStartFixture,
-  importFixtureModule,
+  importServer,
   packageRoot,
   readJavaScriptChunks,
 } from "./start-fixture.ts";
@@ -40,7 +44,7 @@ const responseText = ({ body }: Response) =>
       }).pipe(Stream.decodeText(), Stream.mkString);
 
 const loadFixtureServer = (directory: string) =>
-  acquireFixtureServer(importFixtureModule(path.join(directory, "server.js")));
+  acquireFixtureServer(importServer(directory));
 
 const fixtureFetch = Effect.fnUntraced(function* fixtureFetch(
   fetch: FixtureServerModule["default"]["fetch"]
@@ -50,20 +54,21 @@ const fixtureFetch = Effect.fnUntraced(function* fixtureFetch(
   // Scope closure aborts requests before joining the fetches still unwinding inside Start.
   const closing = yield* Effect.abortSignal;
 
-  const request = (url: URL, init: RequestInit, signal: AbortSignal) =>
-    run(
-      Effect.tryPromise(() =>
-        fetch(
-          new Request(url, {
-            ...init,
-            signal: AbortSignal.any([signal, closing]),
-          })
-        )
+  const request = async (url: URL, init: RequestInit, signal: AbortSignal) =>
+    await run(
+      tryNative(
+        async () =>
+          await fetch(
+            new Request(url.toString(), {
+              ...init,
+              signal: AbortSignal.any([signal, closing]),
+            })
+          )
       ).pipe(
         Effect.tap((response) =>
           Effect.sync(() => statuses.push(response.status))
         ),
-        Effect.mapError((failure) => failure.cause)
+        Effect.mapError(nativeFailure)
       ),
       { uninterruptible: true }
     );
@@ -71,8 +76,8 @@ const fixtureFetch = Effect.fnUntraced(function* fixtureFetch(
   const readPage = Effect.fnUntraced(function* readPage(route: string) {
     const signal = yield* Effect.abortSignal;
 
-    const page = yield* Effect.tryPromise(() =>
-      request(new URL(route, "http://localhost"), {}, signal)
+    const page = yield* tryNative(
+      async () => await request(new URL(route, "http://localhost"), {}, signal)
     );
 
     return yield* responseText(page);
@@ -80,30 +85,32 @@ const fixtureFetch = Effect.fnUntraced(function* fixtureFetch(
 
   const transport =
     (signal: AbortSignal, target: string): TransportFetch =>
-    (input, init) => {
+    async (input, init) => {
       const headers = new Headers(init?.headers);
       headers.set("sec-fetch-site", "same-origin");
       headers.set("origin", "http://localhost");
       const url = new URL(target, "http://localhost");
       url.search = new URL(
-        input instanceof Request ? input.url : String(input),
+        Schema.is(Schema.instanceOf(Request))(input)
+          ? input.url
+          : String(input),
         "http://localhost"
       ).search;
 
-      return request(url, { ...init, headers }, signal);
+      return await request(url, { ...init, headers }, signal);
     };
 
   return { readPage, statuses, transport };
 });
 
 const endpoint = (html: string, name: string) => {
-  const target = new RegExp(`id="${name}" href="(?<endpoint>[^"]+)"`, "u").exec(
-    html
-  )?.groups?.endpoint;
+  const { endpoint: target } =
+    new RegExp(`id="${name}" href="(?<endpoint>[^"]+)"`, "u").exec(html)
+      ?.groups ?? {};
 
-  return target
-    ? Effect.succeed(target)
-    : Effect.die(new Error(`Missing ${name} endpoint: ${html}`));
+  return target === undefined
+    ? Effect.sync(() => assert.fail(`Missing ${name} endpoint: ${html}`))
+    : Effect.succeed(target);
 };
 
 describe("generated Start HTTP handler", () => {
@@ -133,10 +140,11 @@ describe("generated Start HTTP handler", () => {
         let runtimeEvents: string[] = [];
 
         const report = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            vi.spyOn(console, "error").mockImplementation(() => {})
-          ),
-          (spy) => Effect.sync(() => spy.mockRestore())
+          Effect.sync(() => mock.method(console, "error", () => {})),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mock.restore();
+            })
         );
 
         const owner = yield* Effect.gen(function* generatedRequest() {
@@ -161,12 +169,15 @@ describe("generated Start HTTP handler", () => {
             root,
           });
 
-          const app = yield* loadFixtureServer(path.join(root, "dist/server"));
+          const app = yield* loadFixtureServer(
+            (yield* Path.Path).join(root, "dist/server")
+          );
+
           ({ runtimeEvents } = app);
 
           const { readPage, statuses, transport } = yield* fixtureFetch(
-            (request) =>
-              app.default.fetch(request, {
+            async (request) =>
+              await app.default.fetch(request, {
                 context: {
                   afterRename: Effect.gen(function* heldFinalizer() {
                     yield* Deferred.succeed(finalizing, {
@@ -191,12 +202,13 @@ describe("generated Start HTTP handler", () => {
 
           const target = yield* endpoint(yield* readPage("/"), "endpoint");
 
-          return yield* Effect.tryPromise((signal) =>
-            invokeClientRpc(
-              "fixture",
-              { id: "1", title: "held cleanup" },
-              transport(signal, target)
-            )
+          return yield* tryNative(
+            async (signal) =>
+              await invokeClientRpc(
+                "fixture",
+                { id: "1", title: "held cleanup" },
+                transport(signal, target)
+              )
           );
         }).pipe(Effect.scoped, Effect.forkChild);
 
@@ -205,8 +217,8 @@ describe("generated Start HTTP handler", () => {
             Deferred.await(finalizing),
             Fiber.join(owner).pipe(
               Effect.andThen(
-                Effect.die(
-                  new Error("RPC returned without entering its finalizer")
+                Effect.sync(() =>
+                  assert.fail("RPC returned without entering its finalizer")
                 )
               )
             )
@@ -246,8 +258,10 @@ describe("generated Start HTTP handler", () => {
         });
         expect(runtimeEvents).toEqual(settled);
         expect(yield* fs.exists(root)).toBe(false);
-        expect(report.mock.calls).toEqual([[signal.reason]]);
-      }).pipe(Effect.provide(NodeFileSystem.layer))
+        expect(report.mock.calls.map((entry) => entry.arguments)).toEqual([
+          [signal.reason],
+        ]);
+      }).pipe(Effect.provide(NodeServices.layer))
   );
 
   it.effect(
@@ -259,7 +273,16 @@ describe("generated Start HTTP handler", () => {
         const release = yield* Latch.make();
         const cleaning = yield* Latch.make();
         const rootAtHookReturn = yield* Deferred.make<boolean>();
-        const buildApp = vi.fn(() => Effect.runPromise(Effect.void));
+        const runHook = yield* FiberSet.makeRuntimePromise();
+        let built = false;
+
+        const buildApp = async () => {
+          await runHook(
+            Effect.sync(() => {
+              built = true;
+            })
+          );
+        };
 
         const owner = yield* Effect.gen(function* fixture() {
           const root = yield* copyStartFixture("held-builder-");
@@ -270,8 +293,8 @@ describe("generated Start HTTP handler", () => {
             logLevel: "silent",
             plugins: [
               {
-                config: () =>
-                  Effect.runPromise(
+                config: async () => {
+                  await runHook(
                     Effect.gen(function* heldConfig() {
                       yield* Deferred.succeed(entered, root);
                       yield* release.await;
@@ -280,7 +303,8 @@ describe("generated Start HTTP handler", () => {
                         yield* fs.exists(root)
                       );
                     })
-                  ),
+                  );
+                },
                 name: "hold-builder-config",
               },
             ],
@@ -309,8 +333,8 @@ describe("generated Start HTTP handler", () => {
           Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
         ).toBe(true);
         expect(yield* fs.exists(root)).toBe(false);
-        expect(buildApp).not.toHaveBeenCalled();
-      }).pipe(Effect.provide(NodeFileSystem.layer))
+        expect(built).toBe(false);
+      }).pipe(Effect.provide(NodeServices.layer))
   );
 
   it.effect.each(["src", "dist"])(
@@ -320,15 +344,19 @@ describe("generated Start HTTP handler", () => {
         const root = yield* copyStartFixture("start-");
 
         const report = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            vi.spyOn(console, "error").mockImplementation(() => {})
-          ),
-          (spy) => Effect.sync(() => spy.mockRestore())
+          Effect.sync(() => mock.method(console, "error", () => {})),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mock.restore();
+            })
         );
 
         const stderr = yield* Effect.acquireRelease(
-          Effect.sync(() => vi.spyOn(process.stderr, "write")),
-          (spy) => Effect.sync(() => spy.mockRestore())
+          Effect.sync(() => mock.method(process.stderr, "write")),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mock.restore();
+            })
         );
 
         yield* buildStartFixture({
@@ -339,7 +367,7 @@ describe("generated Start HTTP handler", () => {
             alias: [
               {
                 find: "@rc312/tss-effect-serverfn/compiler-runtime",
-                replacement: path.join(
+                replacement: (yield* Path.Path).join(
                   packageRoot,
                   directory,
                   `compiler-runtime.${directory === "src" ? "ts" : "js"}`
@@ -347,7 +375,7 @@ describe("generated Start HTTP handler", () => {
               },
               {
                 find: "@rc312/tss-effect-serverfn",
-                replacement: path.join(
+                replacement: (yield* Path.Path).join(
                   packageRoot,
                   directory,
                   `index.${directory === "src" ? "ts" : "js"}`
@@ -358,7 +386,7 @@ describe("generated Start HTTP handler", () => {
           root,
         });
 
-        const serverDirectory = path.join(root, "dist/server");
+        const serverDirectory = (yield* Path.Path).join(root, "dist/server");
 
         const fs = yield* FileSystem.FileSystem;
         const files = yield* fs.readDirectory(serverDirectory);
@@ -382,24 +410,36 @@ describe("generated Start HTTP handler", () => {
         const notes = yield* endpoint(html, "endpoint");
 
         const call = (id: string, title: string) =>
-          Effect.tryPromise((signal) =>
-            invokeClientRpc("fixture", { id, title }, transport(signal, notes))
+          tryNative(
+            async (signal) =>
+              await invokeClientRpc(
+                "fixture",
+                { id, title },
+                transport(signal, notes)
+              )
           );
 
         const get = (name: string, data?: { name: string }) =>
           Effect.flatMap(endpoint(html, name), (target) =>
-            Effect.tryPromise((signal) =>
-              invokeClientRpc(name, data, transport(signal, target), "GET")
+            tryNative(
+              async (signal) =>
+                await invokeClientRpc(
+                  name,
+                  data,
+                  transport(signal, target),
+                  "GET"
+                )
             )
           );
 
         const rejected = (id: string, title: string) =>
-          Effect.tryPromise((signal) =>
-            invokeTransformedClientServerFn(
-              "fixture",
-              { id, title },
-              transport(signal, notes)
-            )
+          tryNative(
+            async (signal) =>
+              await invokeTransformedClientServerFn(
+                "fixture",
+                { id, title },
+                transport(signal, notes)
+              )
           ).pipe(
             Effect.flip,
             Effect.map((error) => error.cause)
@@ -440,8 +480,8 @@ describe("generated Start HTTP handler", () => {
         const response = yield* call("response", "raw");
         expect(response).toBeInstanceOf(Response);
 
-        if (!(response instanceof Response)) {
-          return yield* Effect.die(new Error("Expected a native Response"));
+        if (!Schema.is(Schema.instanceOf(Response))(response)) {
+          assert.fail("Expected a native Response");
         }
 
         expect(response.status).toBe(201);
@@ -455,7 +495,7 @@ describe("generated Start HTTP handler", () => {
         expect(yield* rejected("notFound", "missing")).toMatchObject({
           isNotFound: true,
         });
-        expect(report).not.toHaveBeenCalled();
+        expect(report.mock.callCount()).toBe(0);
 
         const testScope = yield* Effect.scope;
 
@@ -464,12 +504,13 @@ describe("generated Start HTTP handler", () => {
           Effect.gen(function* startWaitingRequest() {
             const signal = yield* Effect.abortSignal;
 
-            const waiting = yield* Effect.tryPromise(() =>
-              invokeClientRpc(
-                "fixture",
-                { id: "wait", title: "wait" },
-                transport(signal, notes)
-              )
+            const waiting = yield* tryNative(
+              async () =>
+                await invokeClientRpc(
+                  "fixture",
+                  { id: "wait", title: "wait" },
+                  transport(signal, notes)
+                )
             ).pipe(Effect.forkIn(testScope));
 
             expect(yield* call("wait-entered", "wait")).toEqual({
@@ -493,15 +534,17 @@ describe("generated Start HTTP handler", () => {
         });
 
         const client = yield* readJavaScriptChunks(
-          path.join(root, "dist/client/assets")
+          (yield* Path.Path).join(root, "dist/client/assets")
         );
 
         expect(client).not.toContain("never-send-this");
         expect(client).not.toContain("http-fixture/Notes");
         // Start logs the request abort reason; nothing else should reach stderr.
-        expect(report.mock.calls).toEqual([[request.signal.reason]]);
-        expect(stderr).not.toHaveBeenCalled();
-      }).pipe(Effect.provide(NodeFileSystem.layer)),
+        expect(report.mock.calls.map((entry) => entry.arguments)).toEqual([
+          [request.signal.reason],
+        ]);
+        expect(stderr.mock.callCount()).toBe(0);
+      }).pipe(Effect.provide(NodeServices.layer)),
     60_000
   );
 });

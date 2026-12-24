@@ -201,13 +201,14 @@ describe("error contracts", () => {
     const tokenEncoded = Schema.encodeSync(AwsImds.AwsImdsTokenError)(token);
 
     // The wire form carries the tag and every field, and nothing else.
-    expect(Object.keys(metadataEncoded).toSorted()).toEqual([
-      "_tag",
-      "message",
-      "path",
-      "status",
-    ]);
-    expect(Object.keys(tokenEncoded).toSorted()).toEqual(["_tag", "message"]);
+    expect(Object.keys(metadataEncoded)).toEqual(
+      expect.arrayContaining(["_tag", "message", "path", "status"])
+    );
+    expect(Object.keys(metadataEncoded)).toHaveLength(4);
+    expect(Object.keys(tokenEncoded)).toEqual(
+      expect.arrayContaining(["_tag", "message"])
+    );
+    expect(Object.keys(tokenEncoded)).toHaveLength(2);
     expect(Object.values(metadataEncoded)).toContain("AwsImdsMetadataError");
     expect(Object.values(tokenEncoded)).toContain("AwsImdsTokenError");
 

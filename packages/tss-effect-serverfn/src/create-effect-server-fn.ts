@@ -12,9 +12,10 @@ import type {
   ServerFnStrictOutput,
 } from "@tanstack/react-start";
 import type { ValidateSerializableInput } from "@tanstack/router-core";
-import type { Effect, Schema } from "effect";
+import type { Effect } from "effect";
+import { Schema } from "effect";
 
-import type { ExecutionCapability, RequestServices } from "./execution.ts";
+import type { ExecutionCapability, RequestServices } from "#execution.ts";
 
 /**
  * Type-only bridge from an Effect Schema to Start's validator inference.
@@ -86,7 +87,7 @@ type SerializableInput<
   Input extends Schema.Constraint,
   M extends Method,
   Strict extends ServerFnStrict,
-> = Strict extends false | { input: false }
+> = Strict extends false | Record<"input", false>
   ? unknown
   : [M, Input["Encoded"]] extends ["POST", FormData]
     ? unknown
@@ -131,7 +132,7 @@ export type EffectServerFnBuilder<
   >["~types"] & {
     readonly method: M;
     readonly strict: Strict;
-    readonly response: undefined;
+    readonly response: NativeBuilder<M, Strict>["~types"]["response"];
   };
   /**
    * Return an Effect using decoded data and native middleware context.
@@ -170,6 +171,15 @@ export type CreateEffectServerFn = <
   options?: ServerFnOptions<M, Strict>
 ) => EffectServerFnBuilder<M, undefined, undefined, Strict>;
 
+// Invariant: Start follows the native factory binding during extraction. Only the
+// Invariant: the original factory can receive the compiler-adapted validator and handler types.
+Schema.asserts(
+  Schema.declare<CreateEffectServerFn>(
+    (value): value is CreateEffectServerFn => value === createServerFn
+  ),
+  createServerFn
+);
+
 /**
  * Define a Start server function using an Effect Schema and an Effect handler.
  *
@@ -192,6 +202,4 @@ export type CreateEffectServerFn = <
  *   .handler(({ data }) => Effect.succeed(`Hello, ${data.name}!`));
  * ```
  */
-export const createEffectServerFn: CreateEffectServerFn =
-  // SAFETY: The compiler lowers raw schemas and Effect callbacks before TanStack consumes them.
-  createServerFn as typeof createServerFn & CreateEffectServerFn;
+export const createEffectServerFn: CreateEffectServerFn = createServerFn;
