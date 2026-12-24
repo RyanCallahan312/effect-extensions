@@ -33,7 +33,7 @@
         "vitest": "catalog:testing",
       },
       "peerDependencies": {
-        "effect": "^4.2.1",
+        "effect": "^4.2.2",
       },
     },
     "packages/effect-aws-imds/examples/instance-info": {
@@ -79,7 +79,7 @@
       "peerDependencies": {
         "@tanstack/react-start": "^1.169.2",
         "@tanstack/router-core": "^1.171.37",
-        "effect": "^4.2.1",
+        "effect": "^4.2.2",
         "vite": "^8.3.4",
       },
       "optionalPeers": [
