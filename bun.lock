@@ -78,6 +78,7 @@
         "@tanstack/start-storage-context": "catalog:web",
         "@types/node": "catalog:typescript",
         "@types/react": "catalog:web",
+        "@types/react-dom": "catalog:web",
         "@vitest/coverage-v8": "catalog:testing",
         "effect": "catalog:effect",
         "react": "catalog:web",

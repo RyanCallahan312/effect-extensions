@@ -14,8 +14,19 @@ it.live(
     Effect.gen(function* consumer() {
       const manifest = yield* packedConsumer(
         root,
-        "@rc312/tss-effect-serverfn"
+        "@rc312/tss-effect-serverfn",
+        [
+          "@tanstack/react-router",
+          "@types/react",
+          "@types/react-dom",
+          "react",
+          "react-dom",
+        ]
       );
+
+      expect(manifest.peerDependenciesMeta).toEqual({
+        vite: { optional: true },
+      });
 
       expect(manifest.exports).toEqual({
         ".": "./dist/index.js",

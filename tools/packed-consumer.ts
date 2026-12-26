@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { symlink } from "node:fs/promises";
 
 import { Effect, FileSystem, Path, Schema } from "effect";
 import { ChildProcess } from "effect/process";
@@ -11,6 +12,9 @@ const Package = Schema.Struct({
   exports: Schema.Record(Schema.String, Schema.String),
   dependencies: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   peerDependencies: Schema.Record(Schema.String, Schema.String),
+  peerDependenciesMeta: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ optional: Schema.Boolean }))
+  ),
 });
 
 const unpack = Schema.decodeUnknownEffect(
@@ -95,17 +99,55 @@ const extract = Effect.fn("Consumer.extract")(function* extract(
   return installed;
 });
 
+class JunctionError extends Schema.TaggedError<
+  JunctionError,
+  { readonly brand: unique symbol }
+>()("JunctionError", {
+  target: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
+// Compat: FileSystem.symlink cannot request a Windows junction. Directory symlinks require extra privileges there.
+const junction = (source: string, target: string) =>
+  Effect.tryPromise({
+    try: symlink.bind(undefined, source, target, "junction"),
+    catch: (cause) => new JunctionError({ target, cause }),
+  });
+
 const checkConsumer = Effect.fn("Consumer.checkConsumer")(
-  function* checkConsumer(root: string, cwd: string) {
+  function* checkConsumer(
+    root: string,
+    cwd: string,
+    from: string,
+    dependencies: readonly string[],
+    fixture: string
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    yield* Effect.forEach(
+      dependencies,
+      (dependency) =>
+        Effect.gen(function* linkDependency() {
+          const source = yield* fs.realPath(
+            path.join(from, "node_modules", dependency)
+          );
+
+          const target = path.join(cwd, "node_modules", dependency);
+          yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+          yield* path.sep === "\\"
+            ? junction(source, target)
+            : fs.symlink(source, target);
+        }),
+      { concurrency: 4, discard: true }
+    );
+
     yield* fs.writeFileString(
       path.join(cwd, "package.json"),
       '{"type":"module","private":true}'
     );
     yield* fs.writeFileString(path.join(cwd, "tsconfig.json"), tsconfig);
     yield* fs.copyFile(
-      path.join(root, "test", "consumer.ts"),
+      path.join(root, "test", fixture),
       path.join(cwd, "consumer.ts")
     );
 
@@ -119,19 +161,21 @@ const checkConsumer = Effect.fn("Consumer.checkConsumer")(
   }
 );
 
-// Why: A separate package scope prevents Node self-reference from resolving to the workspace.
+// Why: Run outside the repository so Node cannot find an undeclared dependency in the workspace.
 export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
-  function* packedConsumer(root: string, name: string) {
+  function* packedConsumer(
+    root: string,
+    name: string,
+    applicationDependencies: readonly string[] = []
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const cache = path.join(root, ".cache");
 
-    yield* fs.makeDirectory(cache, { recursive: true });
-
-    const cwd = yield* fs.makeTempDirectoryScoped({
-      directory: cache,
-      prefix: "consumer-",
+    const temporary = fs.makeTempDirectoryScoped({
+      prefix: "packed-consumer-",
     });
+
+    const cwd = yield* temporary;
 
     const packed = yield* run(root, "bun", [
       "run",
@@ -194,20 +238,42 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     );
 
     const minimum = path.join(root, "test", "minimum");
-    const minimumCache = path.join(minimum, ".cache");
-    yield* fs.makeDirectory(minimumCache, { recursive: true });
-
-    const oldest = yield* fs.makeTempDirectoryScoped({
-      directory: minimumCache,
-      prefix: "consumer-",
-    });
-
+    const oldest = yield* temporary;
     yield* extract(oldest, name, archive);
 
-    yield* Effect.all([checkConsumer(root, cwd), checkConsumer(root, oldest)], {
-      concurrency: 2,
-      discard: true,
-    });
+    const dependencies = [
+      ...new Set([
+        ...Object.keys(manifest.dependencies ?? {}),
+        ...Object.keys(manifest.peerDependencies),
+        "@types/node",
+        ...applicationDependencies,
+      ]),
+    ];
+
+    const checks = [
+      checkConsumer(root, cwd, root, dependencies, "consumer.ts"),
+      checkConsumer(root, oldest, minimum, dependencies, "consumer.ts"),
+    ];
+
+    const required = dependencies.filter(
+      (key) => manifest.peerDependenciesMeta?.[key]?.optional !== true
+    );
+
+    if (required.length !== dependencies.length) {
+      const withoutOptional = yield* temporary;
+      yield* extract(withoutOptional, name, archive);
+      checks.push(
+        checkConsumer(
+          root,
+          withoutOptional,
+          root,
+          required,
+          "without-optional.ts"
+        )
+      );
+    }
+
+    yield* Effect.all(checks, { concurrency: 3, discard: true });
 
     for (const [peer, range] of Object.entries({
       ...manifest.dependencies,
