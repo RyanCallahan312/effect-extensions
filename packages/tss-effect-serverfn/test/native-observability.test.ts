@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest";
-import { Effect, ErrorReporter, Layer, Logger } from "effect";
+import { Effect, ErrorReporter, Layer, Logger, Schema } from "effect";
 import { expect } from "vitest";
 
 import {
@@ -7,6 +7,11 @@ import {
   makeTestRuntime,
   runProgramEffect,
 } from "./effect-fixture.ts";
+
+const Report = Schema.Struct({
+  severity: Schema.String,
+  attributes: Schema.Record(Schema.String, Schema.Unknown),
+});
 
 it.effect(
   "preserves native log annotations and error reporter attributes",
@@ -19,12 +24,11 @@ it.effect(
         features.push(String(feature));
       });
 
-      let reports = 0;
+      // Why: The boundary contains reporter failures, including thrown assertions.
+      const reports: (typeof Report.Type)[] = [];
 
       const reporter = ErrorReporter.make(({ attributes, severity }) => {
-        reports += 1;
-        expect(severity).toBe("Warn");
-        expect(attributes).toEqual({ feature: "notes" });
+        reports.push({ attributes, severity });
       });
 
       const runtime = yield* makeTestRuntime(
@@ -47,6 +51,8 @@ it.effect(
 
       expect(output.error).toEqual(fallback);
       expect(features).toEqual(["notes"]);
-      expect(reports).toBe(1);
+      expect(reports).toEqual([
+        { severity: "Warn", attributes: { feature: "notes" } },
+      ]);
     })
 );

@@ -207,18 +207,26 @@ describe("binding-aware lowering", () => {
       })
   );
 
-  it.effect("recognizes quoted factory names in named re-exports", () =>
+  it.effect.each([
+    {
+      kind: "a quoted re-export",
+      declaration:
+        'export { "createEffectServerFn" as configured } from "@rc312/tss-effect-serverfn";',
+      binding: "configured",
+    },
+    {
+      kind: "a local alias with a quoted export name",
+      declaration: `${imports}\nconst local = base().middleware([owner]); export { local as "configured builder" };`,
+      binding: '"configured builder" as configured',
+    },
+  ])("traces $kind to the original builder", ({ declaration, binding }) =>
     Effect.gen(function* quotedNames() {
       const plugin = compilerPlugin(() =>
-        Effect.succeed(
-          Buffer.from(
-            'export { "createEffectServerFn" as configured } from "@rc312/tss-effect-serverfn";'
-          )
-        )
+        Effect.succeed(Buffer.from(declaration))
       );
 
       const output = yield* lower(
-        'import { configured } from "./exports.js"; configured().handler(() => work);',
+        `import { ${binding} } from "./exports.js"; configured().handler(() => work);`,
         plugin,
         resolveFixture
       );

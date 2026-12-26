@@ -320,6 +320,7 @@ describe("native execution boundary", () => {
         const original = new Missing({ message: "private source" });
         const reports: FailureReport[] = [];
         let closed = false;
+        const closedAtEncoding: boolean[] = [];
 
         const codec = Schema.Struct({
           code: Schema.String,
@@ -339,7 +340,7 @@ describe("native execution boundary", () => {
                 ),
               encode: () =>
                 Effect.gen(function* encodePublic() {
-                  expect(closed).toBe(true);
+                  closedAtEncoding.push(closed);
 
                   if (fault) {
                     return yield* Effect.fail("private encoding failure").pipe(
@@ -381,6 +382,7 @@ describe("native execution boundary", () => {
             getServerFnFailureCause(output.error) ?? Cause.empty
           )
         ).toEqual(Option.some(original));
+        expect(closedAtEncoding).toEqual([true]);
         expect(reports).toHaveLength(1);
         expect(Cause.hasDies(reports[0]?.processingCause ?? Cause.empty)).toBe(
           fault
@@ -414,6 +416,42 @@ describe("native execution boundary", () => {
 
       expect(defect.error).toEqual(fallback);
     })
+  );
+
+  it.effect(
+    "preserves the original cause when copying an approved record throws",
+    () =>
+      Effect.gen(function* failedProjection() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        let reads = 0;
+
+        const failure = {
+          get code(): string {
+            reads += 1;
+            throw new Error("private projection fault");
+          },
+        };
+
+        const publicError = Schema.declare<typeof failure>(
+          (value): value is typeof failure => value === failure
+        );
+
+        const output = yield* runProgramEffect(runtime, Effect.fail(failure), {
+          publicError,
+        });
+
+        expect(reads).toBe(1);
+        expect(output.error).toEqual(fallback);
+        expect(getServerFnFailureDisposition(output.error)).toEqual({
+          capture: true,
+          handled: false,
+        });
+        const reason = getServerFnFailureCause(output.error)?.reasons[0];
+        expect(
+          reason && Cause.isFailReason(reason) ? reason.error : undefined
+        ).toBe(failure);
+      })
   );
 
   it.effect.each(["execution", "preparation"])(
@@ -1068,7 +1106,7 @@ describe("native execution boundary", () => {
       const business = yield* Latch.make();
       const cleanupStarted = yield* Latch.make();
       const finishCleanup = yield* Latch.make();
-      const cleaned = yield* Latch.make();
+      const cleaned = yield* Deferred.make<boolean>();
 
       const lateAbort =
         stage === "business with cleanup defect and later Request abort";
@@ -1201,8 +1239,7 @@ describe("native execution boundary", () => {
               Effect.gen(function* cleanup() {
                 yield* cleanupStarted.open;
                 yield* finishCleanup.await;
-                expect(incoming.signal.aborted).toBe(lateAbort);
-                yield* cleaned.open;
+                yield* Deferred.succeed(cleaned, incoming.signal.aborted);
 
                 if (cleanupDefect) {
                   return yield* Effect.fail("private cleanup defect").pipe(
@@ -1253,12 +1290,13 @@ describe("native execution boundary", () => {
           yield* Scope.close(connection, Exit.void);
           expect(request.signal.aborted).toBe(true);
           yield* Effect.yieldNow;
-          expect(cleaned.isOpen()).toBe(false);
+          expect(yield* Deferred.isDone(cleaned)).toBe(false);
         }
 
         expect(yield* Deferred.isDone(release)).toBe(false);
         expect(pending.pollUnsafe()).toBeUndefined();
         yield* finishCleanup.open;
+        expect(yield* Deferred.await(cleaned)).toBe(lateAbort);
       }
 
       if (finalizing) {
@@ -1295,7 +1333,7 @@ describe("native execution boundary", () => {
       }
 
       expect(business.isOpen()).toBe(active || finalizing);
-      expect(cleaned.isOpen()).toBe(active);
+      expect(yield* Deferred.isDone(cleaned)).toBe(active);
       expect(builds).toBe(stage === "configuration" ? 0 : 1);
       expect(rejection.cause).toEqual(fallback);
       expect(waiterInterrupted.isOpen()).toBe(stage === "runtime");
