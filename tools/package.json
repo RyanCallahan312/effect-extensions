@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./start-output": "./load-start-output.ts"
+    "./start-output": "./load-start-output.ts",
+    "./packed-consumer": "./packed-consumer.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json"

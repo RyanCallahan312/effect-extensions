@@ -1,8 +1,9 @@
+import assert from "node:assert/strict";
+
+import * as AwsImds from "@rc312/effect-aws-imds";
 import { Config, Effect, Layer as L, Redacted, Schema } from "effect";
 import type { Layer, Option } from "effect";
 import type { HttpClient } from "effect/http";
-
-import * as AwsImds from "../src/index.ts";
 
 type Is<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
@@ -88,3 +89,29 @@ assertType<
     >
   >
 >(true);
+
+assert.equal(
+  import.meta.resolve("@rc312/effect-aws-imds"),
+  new URL("node_modules/@rc312/effect-aws-imds/dist/index.js", import.meta.url)
+    .href
+);
+
+assert.deepEqual(Object.keys(AwsImds), [
+  "AwsImds",
+  "AwsImdsConfig",
+  "AwsImdsMetadataError",
+  "AwsImdsToken",
+  "AwsImdsTokenError",
+  "IdentityDocument",
+  "InstanceIdentity",
+  "clearCache",
+  "get",
+  "getSchema",
+  "identityDocument",
+  "imdsTransport",
+  "layer",
+  "layerFetch",
+  "optional",
+  "retryPolicy",
+  "withSessionToken",
+]);
