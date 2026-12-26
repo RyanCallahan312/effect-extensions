@@ -4,6 +4,7 @@ import * as Adapter from "@rc312/tss-effect-serverfn";
 import * as Compiler from "@rc312/tss-effect-serverfn/compiler-runtime";
 import * as Hooks from "@rc312/tss-effect-serverfn/server";
 import * as Plugin from "@rc312/tss-effect-serverfn/vite";
+import "@tanstack/react-router";
 import { Effect, Schema } from "effect";
 
 const base = new URL(

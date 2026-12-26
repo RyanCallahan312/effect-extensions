@@ -6,13 +6,15 @@
   "exports": {
     "./start-output": "./load-start-output.ts",
     "./packed-consumer": "./packed-consumer.ts",
-    "./sleep-witness": "./sleep-witness.ts"
+    "./sleep-witness": "./sleep-witness.ts",
+    "./test-options": "./test-options.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json"
   },
   "devDependencies": {
     "@effect/platform-bun": "catalog:effect",
+    "@effect/vitest": "catalog:testing",
     "@types/bun": "catalog:typescript",
     "effect": "catalog:effect",
     "oxc-parser": "catalog:quality",

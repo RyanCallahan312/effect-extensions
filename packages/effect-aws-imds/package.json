@@ -29,7 +29,7 @@
     "build": "tsrs -b tsconfig.json",
     "dev": "tsrs -b tsconfig.json --watch",
     "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json",
-    "test": "vitest run",
+    "test": "vitest run --coverage",
     "prepack": "bun run build"
   },
   "devDependencies": {

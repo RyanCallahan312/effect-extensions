@@ -58,7 +58,8 @@
         "AGENTS.md",
         "README.md"
       ],
-      "outputs": []
+      "outputs": [],
+      "cache": false
     },
     "build": {
       "dependsOn": ["^build"],
@@ -79,7 +80,8 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "outputs": []
+      "outputs": [],
+      "cache": false
     },
     "@rc312/tss-effect-serverfn#typecheck": {
       "dependsOn": ["build"],

@@ -19,6 +19,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:testing",
+    "@extensions/tooling": "workspace:*",
     "@types/node": "catalog:typescript",
     "vitest": "catalog:testing"
   }

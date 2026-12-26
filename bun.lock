@@ -47,6 +47,7 @@
       },
       "devDependencies": {
         "@effect/vitest": "catalog:testing",
+        "@extensions/tooling": "workspace:*",
         "@types/node": "catalog:typescript",
         "vitest": "catalog:testing",
       },
@@ -139,6 +140,7 @@
       "version": "0.0.0",
       "devDependencies": {
         "@effect/platform-bun": "catalog:effect",
+        "@effect/vitest": "catalog:testing",
         "@types/bun": "catalog:typescript",
         "effect": "catalog:effect",
         "oxc-parser": "catalog:quality",
