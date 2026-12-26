@@ -12,7 +12,12 @@
   },
   "tasks": {
     "//#lint": {
-      "dependsOn": ["^build"],
+      "dependsOn": [
+        "^build",
+        "@example/basic#build",
+        "@example/services#build",
+        "@rc312/tss-effect-serverfn#typecheck"
+      ],
       "outputs": [],
       "inputs": [
         "$TURBO_DEFAULT$",
