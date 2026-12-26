@@ -23,7 +23,7 @@ bun run --cwd packages/tss-effect-serverfn playwright install chromium
 bun run test:e2e
 ```
 
-The suite runs both examples against Vite dev and production preview, using real browser interactions and RPC responses. See [E2E coverage and debugging](../e2e/README.md). Failures retain Playwright traces and screenshots in the package directory.
+The suite runs both examples against Vite dev and production preview, using real browser interactions and RPC responses. See [E2E coverage and debugging](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/e2e/README.md). Failures retain Playwright traces and screenshots in the package directory.
 
 ## TypeScript configuration
 

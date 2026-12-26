@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { symlink } from "node:fs/promises";
 
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, FileSystem, Path, Schema, Stream } from "effect";
 import { ChildProcess } from "effect/process";
 
 import { childOutput } from "./child-output.ts";
@@ -114,6 +114,70 @@ const junction = (source: string, target: string) =>
     catch: (cause) => new JunctionError({ target, cause }),
   });
 
+const checkDocumentation = Effect.fn("Consumer.checkDocumentation")(
+  function* checkDocumentation(
+    installed: string,
+    paths: ReadonlySet<string>,
+    peers: typeof Package.Type.peerDependencies
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    assert.ok(paths.has("README.md"), "Missing README.md");
+    assert.ok(paths.has("LICENSE"), "Missing license");
+    const origin = "https://package.invalid/";
+
+    const pending = new Set(
+      Object.entries(peers).map(([name, range]) => `${name}@${range}`)
+    );
+
+    for (const file of paths) {
+      if (!file.endsWith(".md")) {
+        continue;
+      }
+
+      const base = new URL(file, origin);
+      yield* fs.stream(path.join(installed, file)).pipe(
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.runForEach((line) =>
+          Effect.sync(() => {
+            if (file === "README.md") {
+              for (const peer of pending) {
+                if (line.includes(peer)) {
+                  pending.delete(peer);
+                }
+              }
+            }
+
+            for (const match of line.matchAll(/\]\((?<target>[^\s)]+)\)/gu)) {
+              const target = match.groups?.["target"];
+
+              if (target === undefined) {
+                continue;
+              }
+
+              const url = new URL(target, base);
+
+              if (url.href.startsWith(origin)) {
+                assert.ok(
+                  paths.has(decodeURIComponent(url.pathname.slice(1))),
+                  `${file} links to ${target} outside the tarball`
+                );
+              }
+            }
+          })
+        )
+      );
+    }
+
+    assert.deepEqual(
+      [...pending],
+      [],
+      "Document published peer ranges in README.md"
+    );
+  }
+);
+
 const checkConsumer = Effect.fn("Consumer.checkConsumer")(
   function* checkConsumer(
     root: string,
@@ -199,6 +263,8 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     assert.equal(manifest.exports["./package.json"], "./package.json");
 
     const paths = new Set(files.map((item) => item.path));
+
+    yield* checkDocumentation(installed, paths, manifest.peerDependencies);
 
     for (const entry of Object.values(manifest.exports)) {
       assert.ok(paths.has(entry.slice(2)), `Missing export ${entry}`);

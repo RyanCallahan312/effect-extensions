@@ -293,12 +293,12 @@ The finalizer runs on success, failure and interruption. A cleanup log alone can
 
 ### Try it locally
 
-1. [Run the basic example](../examples/basic/README.md#run) and open [the cancellation page](http://localhost:3000/cancellation).
+1. [Run the basic example](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/examples/basic/README.md#run) and open [the cancellation page](http://localhost:3000/cancellation).
 2. Choose **Start request**, then **Check server**. Wait for `aborted: false`, `disconnected: false` and `finalizers: 0`. The handler is waiting on a simulated downstream operation.
 3. Choose **Cancel request** before the 30-second timeout. The page should show **Cancelled**.
 4. Choose **Check server** again. Once cleanup finishes, `disconnected: true` confirms the HTTP disconnect, `aborted: true` confirms downstream cancellation, and `finalizers: 1` confirms one cleanup run.
 
-Compare the [client component](../examples/basic/src/routes/cancellation.tsx) with the [server observations](../examples/basic/src/cancellation.functions.ts). If the browser cancels but the server keeps running, check whether the HTTP host and proxies forward disconnects to `Request.signal`. If the server stops but an upstream call continues, check that the upstream client accepts and honors the signal.
+Compare the [client component](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/examples/basic/src/routes/cancellation.tsx) with the [server observations](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/examples/basic/src/cancellation.functions.ts). If the browser cancels but the server keeps running, check whether the HTTP host and proxies forward disconnects to `Request.signal`. If the server stops but an upstream call continues, check that the upstream client accepts and honors the signal.
 
 Omitting the signal leaves the browser request running when a component unmounts. Cancellation cannot undo committed writes.
 
@@ -386,4 +386,4 @@ The Vite plugin adapts Schemas and Effects; TanStack owns extraction, RPC IDs, m
 
 Export configured builders directly. Dynamic wrapper factories, computed method calls, and mutable factory bindings are unsupported. Put `.validator(schema)` on endpoints rather than using a validated builder as middleware. `/compiler-runtime` is an internal generated-code entry point.
 
-Clients keep Start's native Promise API. `useServerFn` handles redirects inside its Promise. When navigation must stop on component unmount, call the server function with the fiber's signal and handle the redirect inside that same fiber, as in the [basic example](../examples/basic/src/routes/index.tsx). Route loaders can pass `abortController.signal` directly to the server function. Remote rejections are not typed as the handler's Effect error channel.
+Clients keep Start's native Promise API. `useServerFn` handles redirects inside its Promise. When navigation must stop on component unmount, call the server function with the fiber's signal and handle the redirect inside that same fiber, as in the [basic example](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/examples/basic/src/routes/index.tsx). Route loaders can pass `abortController.signal` directly to the server function. Remote rejections are not typed as the handler's Effect error channel.

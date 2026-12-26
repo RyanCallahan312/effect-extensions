@@ -5,12 +5,10 @@ An Effect-native client for the AWS EC2 Instance Metadata Service (**IMDSv2**). 
 ## Installation & Compatibility
 
 ```sh
-bun add @rc312/effect-aws-imds 'effect@^4.1.7'
+bun add @rc312/effect-aws-imds 'effect@^4.0.4'
 ```
 
-- **Peer dependency:** `effect` `^4.1.7`
-- **Runtime:** Node.js `>= 22.19.0` (or Bun), ESM-only (`"type": "module"`, `"sideEffects": false`)
-- **Dependencies:** none beyond `effect`
+Use `effect@^4.0.4` with Node.js 22.19 or newer, or Bun. The package is ESM-only. Effect 4.0.4 is the first supported release with the `Retry-After` behavior used by the HTTP transport.
 
 ## Quick Start
 
@@ -83,14 +81,14 @@ const region = Effect.runSync(
 );
 ```
 
-To exercise `AwsImds.get`, `AwsImds.getSchema`, token refreshes, or retries without touching the network, provide an in-memory `HttpClient` to `AwsImds.layer` (see [`test/fixtures.ts`](test/fixtures.ts) for a full pattern).
+To exercise `AwsImds.get`, `AwsImds.getSchema`, token refreshes, or retries without touching the network, provide an in-memory `HttpClient` to `AwsImds.layer` (see [`test/fixtures.ts`](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/effect-aws-imds/test/fixtures.ts) for a full pattern).
 
 ### 2. Local loopback mock server
 
-This repository includes a strict, credential-free loopback IMDSv2 mock and runnable CLI in [`examples/instance-info`](examples/instance-info/README.md). On a fresh checkout, build the workspace packages first so both the package and example `dist/` entrypoints exist:
+This repository includes a strict, credential-free loopback IMDSv2 mock and runnable CLI in [`examples/instance-info`](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/effect-aws-imds/examples/instance-info/README.md). On a fresh checkout, build the workspace packages first so both the package and example `dist/` entrypoints exist:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 ```
 
@@ -239,7 +237,7 @@ const tracedImdsClient = (traceId: string) =>
 ### Errors & Running Outside EC2
 
 - Both `AwsImdsTokenError` and `AwsImdsMetadataError` are `Schema.TaggedError` classes and can be handled with `Effect.catchTag` / `Effect.catchTags`.
-- `status` is populated only when IMDS returned a non-2xx HTTP response; timeouts, transport failures, and schema decode errors omit `status`.
+- `status` identifies a non-2xx response. A token or metadata download that fails after successful headers omits `status`, as do timeouts, transport errors, and schema decode failures.
 - Outside EC2 (local dev, CI, or a container beyond the IMDS hop limit), operations fail with a typed error rather than returning `undefined`. Wrap with `Effect.option` when metadata is optional outside EC2, or `AwsImds.optional` for `404` paths on EC2.
 - With default settings (`attemptTimeout: 1 second`, `retryPolicy(2)`), a hanging endpoint fails after ~3.2 seconds (3 attempts plus backoff), while a refused connection fails in a fraction of a second. Lower `attemptTimeout` or use `AwsImds.retryPolicy(0)` to fail faster.
 
@@ -257,14 +255,17 @@ const tracedImdsClient = (traceId: string) =>
 
 ## Example & Development
 
-- **Runnable example & E2E tests:** [`examples/instance-info`](examples/instance-info/README.md) — a CLI using the built package against a strict local IMDSv2 mock across healthy, flaky, token-expiry, malformed-document, hanging, interrupted, and unreachable scenarios.
-- **Changelog & license:** [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE)
+- **Runnable example & E2E tests:** [`examples/instance-info`](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/effect-aws-imds/examples/instance-info/README.md) — a CLI using the built package against a strict local IMDSv2 mock across healthy, flaky, token-expiry, malformed-document, hanging, interrupted, and unreachable scenarios.
+- **Changelog & license:** [`CHANGELOG.md`](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/effect-aws-imds/CHANGELOG.md) · [`LICENSE`](LICENSE)
+
+Run these commands from the repository root.
 
 ```sh
-bun run --cwd packages/effect-aws-imds build
-bun run --cwd packages/effect-aws-imds typecheck
-bun run --cwd packages/effect-aws-imds test
-bun run --cwd packages/effect-aws-imds/examples/instance-info test
+bun install --frozen-lockfile
+bun run check
+bun run --cwd packages/effect-aws-imds vitest run test/transport.test.ts
 ```
 
-Unit tests use an in-memory `HttpClient`, `TestClock`, and a local loopback server; they never contact a real metadata endpoint. Both unit and example E2E suites run in `bun run check`.
+The checks use an in-memory `HttpClient`, `TestClock`, and scoped loopback servers. They cover token expiry, concurrent cache invalidation, retries, body timeouts, interruption and identity-document decoding. The CLI runs against a local IMDSv2 mock. No test contacts EC2.
+
+The package test builds on the output of `bun run build` or `bun run check`. It unpacks the npm tarball into isolated TypeScript consumers with the minimum and current Effect versions, checks declarations and source maps, and decodes an identity document under Node. Coverage reports are in `packages/effect-aws-imds/.cache/coverage/`.
