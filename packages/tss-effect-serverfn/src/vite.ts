@@ -6,6 +6,8 @@ import type { Plugin } from "vite";
 
 import { compilerPlugin } from "#internal/vite-plugin.ts";
 
+const isServerFn = Schema.is(Schema.Literal("true"));
+
 /**
  * Adapt Effect Schemas and handlers before TanStack Start compiles server functions.
  *
@@ -42,9 +44,7 @@ export const effectServerFns = (): Plugin => {
         const encoding = request.headers["accept-encoding"];
 
         if (
-          Schema.is(Schema.Literal("true"))(
-            request.headers["x-tsr-serverfn"]
-          ) &&
+          isServerFn(request.headers["x-tsr-serverfn"]) &&
           encoding !== undefined
         ) {
           encodings.set(request, encoding);

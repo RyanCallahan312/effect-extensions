@@ -93,10 +93,22 @@ export const execute = Effect.fnUntraced(function* execute<
   }
 
   const runCallback = Effect.runPromiseWith(yield* Effect.context());
-  const middlewareSignal = yield* Effect.abortSignal;
   const stopped = yield* Deferred.make<"disconnected" | "revoked">();
   const stopReason = Deferred.await(stopped);
-  yield* Effect.addFinalizer(() => Deferred.succeed(stopped, "revoked"));
+  let revoked = false;
+
+  const disconnect = () => {
+    Deferred.doneUnsafe(stopped, Effect.succeed("disconnected"));
+  };
+
+  // Why: A single scope finalizer detaches the listener and revokes access before notifying waiters.
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      revoked = true;
+      request.signal.removeEventListener("abort", disconnect);
+      Deferred.doneUnsafe(stopped, Effect.succeed("revoked"));
+    })
+  );
 
   const rejectRevoked = Effect.suspend(() => reject(revocationCause()));
 
@@ -116,7 +128,7 @@ export const execute = Effect.fnUntraced(function* execute<
 
   const requireActive = Effect.suspend(() => {
     // Why: Calls after scope exit have outlived the handler even if disconnect happened first.
-    if (middlewareSignal.aborted) {
+    if (revoked) {
       return rejectRevoked;
     }
 
@@ -334,13 +346,7 @@ export const execute = Effect.fnUntraced(function* execute<
     return yield* rejectDisconnected;
   }
 
-  request.signal.addEventListener(
-    "abort",
-    () => {
-      Deferred.doneUnsafe(stopped, Effect.succeed("disconnected"));
-    },
-    { once: true, signal: middlewareSignal }
-  );
+  request.signal.addEventListener("abort", disconnect, { once: true });
 
   const output = yield* Effect.tryPromise({
     try: continueMiddleware.bind(undefined, capability),

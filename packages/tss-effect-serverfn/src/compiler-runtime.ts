@@ -26,12 +26,14 @@ class PendingInput<R> {
  * @returns A native validator that wraps raw input in a pending decoder.
  * @internal
  */
-export const prepareInput =
-  <S extends Schema.Constraint>(schema: S) =>
-  (value: S["Encoded"]) =>
+export const prepareInput = <S extends Schema.Constraint>(schema: S) => {
+  const decode = Schema.decodeUnknownEffect(schema);
+
+  return (value: S["Encoded"]) =>
     new PendingInput<S["DecodingServices"]>(
-      Effect.suspend(() => Schema.decodeUnknownEffect(schema)(value))
+      Effect.suspend(() => decode(value))
     );
+};
 
 /**
  * Adapt an Effect-returning callback into Start's Promise-based provider handler.
@@ -45,17 +47,17 @@ export const prepareInput =
  * @throws {Error} If execution middleware has not supplied a valid capability.
  * @internal
  */
-export const effectHandler =
-  <
-    C extends Record<"data", unknown> &
-      Record<"context", ExecutionCapability<R>>,
-    A,
-    E,
-    R = never,
-  >(
-    handler: (context: C) => Effect.Effect<A, E, R>
-  ) =>
-  (context: C): PromiseLike<A> => {
+export const effectHandler = <
+  C extends Record<"data", unknown> & Record<"context", ExecutionCapability<R>>,
+  A,
+  E,
+  R = never,
+>(
+  handler: (context: C) => Effect.Effect<A, E, R>
+) => {
+  const isPending = Schema.is(Schema.instanceOf(PendingInput<R>));
+
+  return (context: C): PromiseLike<A> => {
     const execution = context.context[executionKey];
 
     if (
@@ -68,7 +70,7 @@ export const effectHandler =
     }
 
     const program = Effect.gen(function* executeProgram() {
-      if (Schema.is(Schema.instanceOf(PendingInput<R>))(context.data)) {
+      if (isPending(context.data)) {
         const phase = yield* ExecutionPhase;
         yield* Ref.set(phase, "input");
         // Why: Update the native context so post-handler middleware also sees decoded data.
@@ -81,3 +83,4 @@ export const effectHandler =
 
     return execution.run(program);
   };
+};

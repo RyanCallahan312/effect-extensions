@@ -5,8 +5,7 @@ import { Effect, flow, Schema } from "effect";
 import type { Duration, Exit } from "effect";
 import type { HttpServerRequest } from "effect/http";
 
-import { bootstrapFailure } from "#bootstrap.server.ts";
-import type * as Boundary from "#boundary.server.ts";
+import { loadBoundary } from "#bootstrap.server.ts";
 import type { ExecutionCapability } from "#execution.ts";
 
 /**
@@ -125,11 +124,7 @@ export interface EffectMiddlewareOptions<
     | PromiseLike<EffectConfiguration<R, RuntimeError, P>>;
 }
 
-const loadBoundary = createServerOnlyFn(
-  (): PromiseLike<typeof Boundary> => import("#boundary.server.ts")
-);
-
-const makeBootstrapFailure = createServerOnlyFn(bootstrapFailure);
+const getBoundary = createServerOnlyFn(loadBoundary);
 
 /**
  * Create native Start middleware that supplies Effect execution to server functions.
@@ -173,11 +168,7 @@ export const createEffectMiddleware = <
   createMiddleware({ type: "function" }).server<ExecutionCapability<R>>(
     flow(
       ({ next, context, method, serverFnMeta }) =>
-        Effect.tryPromise({
-          catch: (error) =>
-            makeBootstrapFailure<F>(options.fallbackFailure, error),
-          try: loadBoundary,
-        }).pipe(
+        getBoundary<F>(options.fallbackFailure).pipe(
           Effect.flatMap((boundary) =>
             boundary.execute(
               options,

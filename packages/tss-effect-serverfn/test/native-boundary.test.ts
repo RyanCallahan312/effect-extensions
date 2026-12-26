@@ -1,6 +1,9 @@
+import { getEventListeners } from "node:events";
+
 import { describe, it } from "@effect/vitest";
 import { sleepWitness } from "@extensions/tooling/sleep-witness";
 import { createMiddleware } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
 import { notFound, redirect } from "@tanstack/router-core";
 import {
   Cause,
@@ -616,6 +619,53 @@ describe("native execution boundary", () => {
         "second",
       ]);
     })
+  );
+
+  it.effect.each(["success", "failure"])(
+    "releases the request's abort listener before Start resumes after %s",
+    (outcome) =>
+      Effect.gen(function* detachAbortHandler() {
+        const observations: number[] = [];
+
+        const observer = createMiddleware({ type: "function" }).server(
+          async ({ next }) => {
+            const { signal } = getRequest();
+            observations.push(getEventListeners(signal, "abort").length);
+
+            try {
+              return await next();
+            } finally {
+              observations.push(getEventListeners(signal, "abort").length);
+            }
+          }
+        );
+
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        const owner = createEffectMiddleware({
+          fallbackFailure: fallback,
+          resolve: () => ({ runPromiseExit: runtime.runPromiseExit }),
+        });
+
+        const target = createMiddleware({ type: "function" })
+          .middleware([owner])
+          .server(async ({ context, next }) => {
+            const result = await context[executionKey].run(
+              outcome === "success"
+                ? Effect.succeed(42)
+                : Effect.fail("private")
+            );
+
+            return { ...(await next()), result };
+          });
+
+        const output = yield* executeEffect([observer, target]);
+        expect(output.error ?? output.result).toEqual(
+          outcome === "success" ? 42 : fallback
+        );
+        expect(observations).toHaveLength(2);
+        expect(observations[1]).toEqual(observations[0]);
+      })
   );
 
   it.effect.each(["connected", "disconnected"])(

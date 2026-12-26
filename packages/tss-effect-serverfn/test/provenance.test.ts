@@ -1,9 +1,9 @@
 import { describe, it } from "@effect/vitest";
-import { Cause } from "effect";
+import { Cause, Effect } from "effect";
 import * as Schema from "effect/Schema";
 import { expect } from "vitest";
 
-import { bootstrapFailure } from "../src/bootstrap.server.ts";
+import { bootstrapFailure, cacheBoundary } from "../src/bootstrap.server.ts";
 import {
   acceptServerFnErrorEvent,
   getServerFnFailureCause,
@@ -12,6 +12,38 @@ import {
 } from "../src/provenance.server.ts";
 
 describe("failure provenance", () => {
+  it.effect(
+    "retries a failed import and shares one successful load across requests",
+    () =>
+      Effect.gen(function* retryBoundary() {
+        const module = { execute: Effect.void };
+        let imports = 0;
+
+        const load = yield* cacheBoundary(
+          Effect.suspend(() => {
+            imports += 1;
+
+            return imports === 1
+              ? Effect.fail("unavailable")
+              : Effect.as(Effect.yieldNow, module);
+          })
+        );
+
+        expect(yield* Effect.flip(load)).toBe("unavailable");
+
+        const requests = yield* Effect.all([load, load, load], {
+          concurrency: 3,
+        });
+
+        for (const result of requests) {
+          expect(result).toBe(module);
+        }
+
+        expect(yield* load).toBe(module);
+        expect(imports).toBe(2);
+      })
+  );
+
   it("sanitizes bootstrap faults even outside request scope", () => {
     const fallback = { code: "INTERNAL" };
 
