@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     "./start-output": "./load-start-output.ts",
-    "./packed-consumer": "./packed-consumer.ts"
+    "./packed-consumer": "./packed-consumer.ts",
+    "./sleep-witness": "./sleep-witness.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json"

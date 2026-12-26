@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 import { describe, it } from "@effect/vitest";
+import { sleepWitness } from "@extensions/tooling/sleep-witness";
 import { createMiddleware } from "@tanstack/react-start";
 import { notFound, redirect } from "@tanstack/router-core";
 import {
@@ -8,7 +9,9 @@ import {
   Result,
   identity,
   Context,
+  Clock,
   Deferred,
+  Duration,
   Effect,
   ErrorReporter,
   Exit,
@@ -1720,7 +1723,14 @@ describe("native execution boundary", () => {
     "bounds awaited reporting with application virtual time and aborts foreign work",
     () =>
       Effect.gen(function* reportTimeout() {
-        const runtime = yield* makeTestRuntime(TestClock.layer());
+        const witness = yield* sleepWitness(
+          Duration.equals(Duration.seconds(5))
+        );
+
+        const runtime = yield* makeTestRuntime(
+          Layer.succeed(Clock.Clock, witness.clock)
+        );
+
         const entered = yield* Deferred.make<AbortSignal>();
 
         const pending = yield* runProgramEffect(
@@ -1736,10 +1746,11 @@ describe("native execution boundary", () => {
 
         const signal = yield* Deferred.await(entered);
         expect(signal.aborted).toBe(false);
-        yield* Effect.provideContext(
-          TestClock.adjust("5 seconds"),
-          yield* runtime.contextEffect
-        );
+        yield* witness.next;
+        yield* TestClock.adjust("4999 millis");
+        expect(signal.aborted).toBe(false);
+        expect(pending.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 millis");
         const output = yield* Fiber.join(pending);
         expect(output.error).toEqual(fallback);
         expect(signal.aborted).toBe(true);
