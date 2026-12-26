@@ -17,7 +17,7 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:e2e": "turbo run build --filter=@example/basic --filter=@example/services && bun run --cwd packages/tss-effect-serverfn test:e2e",
-    "test:full": "bun run check && bun run test:e2e",
+    "test:full": "turbo run lint typecheck skill:docs skill:examples skill:tests test test:e2e && bun run boundaries",
     "check": "turbo run lint typecheck skill:docs skill:examples skill:tests && bun run boundaries && bun run test",
     "changeset": "changeset",
     "version-packages": "changeset version",

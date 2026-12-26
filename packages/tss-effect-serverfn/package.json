@@ -39,7 +39,7 @@
     "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.ts && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
     "test": "vitest run --coverage",
     "prepack": "bun run build",
-    "test:e2e": "playwright test"
+    "test:e2e": "node e2e/run.ts"
   },
   "dependencies": {
     "@babel/core": "^8.0.0",

@@ -11,6 +11,7 @@ const generate = Effect.acquireRelease(
   tryNative(
     async () =>
       await createServer({
+        cacheDir: ".cache/type-fixture-vite",
         configFile: false,
         plugins: [
           tanstackStart({

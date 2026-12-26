@@ -91,6 +91,10 @@
     "@rc312/tss-effect-serverfn#typecheck": {
       "dependsOn": ["build"],
       "outputs": ["test/type-fixtures/routeTree.gen.ts"]
+    },
+    "@rc312/tss-effect-serverfn#test:e2e": {
+      "dependsOn": ["@example/basic#build", "@example/services#build"],
+      "cache": false
     }
   }
 }
