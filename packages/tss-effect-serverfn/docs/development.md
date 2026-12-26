@@ -35,14 +35,14 @@ Times are microseconds per operation. Each row uses the median of five fresh Nod
 
 | Operation                     | Before (µs) | After (µs) | Time saved |
 | ----------------------------- | ----------: | ---------: | ---------: |
-| Native Start                  |        5.08 |       4.88 |    Control |
-| Effect success                |       69.78 |      44.68 |      36.0% |
-| Decoded success               |       63.47 |      37.00 |      41.7% |
-| Public failure                |       89.50 |      47.29 |      47.2% |
-| Rejected input                |       86.92 |      45.42 |      47.7% |
-| Vite module with 20 endpoints |     2403.79 |    1308.99 |      45.5% |
+| Native Start                  |        5.08 |       5.17 |    Control |
+| Effect success                |       69.43 |      43.91 |      36.8% |
+| Decoded success               |       63.65 |      37.33 |      41.4% |
+| Public failure                |       89.58 |      47.11 |      47.4% |
+| Rejected input                |       85.36 |      45.35 |      46.9% |
+| Vite module with 20 endpoints |     2346.69 |    1305.07 |      44.4% |
 
-The [baseline](https://github.com/RyanCallahan312/effect-extensions/commit/6217ebe9aa00357c35e6a698e84081c68eb65567) and [optimized build](https://github.com/RyanCallahan312/effect-extensions/commit/9a3c2a9f5676d3f0649cb45cf4c29128656d3e00) used identical benchmark code on Windows with an AMD Ryzen 9 7950X, Node.js 24.24.0, Effect 4.2.2, Start 1.170.3, Vite 8.4.6 and Babel 8.1.9. The unchanged native middleware row shows run-to-run variation. Results depend on hardware and workload.
+The [baseline](https://github.com/RyanCallahan312/effect-extensions/commit/6217ebe9aa00357c35e6a698e84081c68eb65567) and [optimized build](https://github.com/RyanCallahan312/effect-extensions/commit/ed7ea3f8e91fae157518ef99e8465de87b38df0b) used identical benchmark code on Windows with an AMD Ryzen 9 7950X, Node.js 24.24.0, Effect 4.2.2, Start 1.170.3, Vite 8.4.6 and Babel 8.1.9. The unchanged native middleware row shows run-to-run variation. Results depend on hardware and workload.
 
 The adapter reuses successful server module imports outside hot reload and releases the request listener when the handler scope closes. Each invocation still resolves its own runtime configuration. The Vite plugin shares resolution work within one transform and invalidates cached modules on build and watch events. Failed imports and parses are retried on subsequent calls.
 
