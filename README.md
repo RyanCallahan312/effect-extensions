@@ -39,7 +39,7 @@ The full suite runs builds, lint, type checks, skill tests and examples, package
 
 ### What the package tests verify
 
-Each package builds an npm tarball, checks its public exports, declarations, maps and documentation, and runs isolated Node and strict TypeScript consumers with minimum and current dependencies. A third Start consumer imports the runtime without Vite. The `minimum` catalog pins older releases intentionally. Keep those fixtures aligned with the ranges in the published manifests when updating dependencies.
+Each package builds an npm tarball, checks its public exports, declarations, maps and documentation, and runs isolated Node and strict TypeScript consumers with minimum and current dependencies. Both Start profiles also import the runtime without Vite. The `minimum` catalog pins older releases intentionally. Keep those fixtures aligned with the ranges in the published manifests when updating dependencies.
 
 Open `packages/<name>/.cache/coverage/index.html` for source coverage. The IMDS suite requires 100% of lines, statements, functions and branches. The Start suite requires 99% of lines, statements and functions and 94% of branches. Coverage complements the [browser checks](packages/tss-effect-serverfn/e2e/README.md) for real requests, cancellation and client bundle contents.
 

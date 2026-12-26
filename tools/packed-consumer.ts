@@ -50,7 +50,7 @@ const run = Effect.fn("Consumer.run")(function* run(
   assert.equal(
     result.code,
     0,
-    [executable, result.stdout, result.stderr].join("\n")
+    [[executable, ...args].join(" "), result.stdout, result.stderr].join("\n")
   );
   assert.equal(result.stderr, "");
 
@@ -235,11 +235,12 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
 
-    const temporary = fs.makeTempDirectoryScoped({
-      prefix: "packed-consumer-",
-    });
+    const temporary = (profile: string) =>
+      fs.makeTempDirectoryScoped({
+        prefix: `packed-consumer-${profile}-`,
+      });
 
-    const cwd = yield* temporary;
+    const cwd = yield* temporary("current");
 
     const packed = yield* run(root, "bun", [
       "run",
@@ -304,7 +305,7 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     );
 
     const minimum = path.join(root, "test", "minimum");
-    const oldest = yield* temporary;
+    const oldest = yield* temporary("minimum");
     yield* extract(oldest, name, archive);
 
     const dependencies = [
@@ -326,17 +327,22 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     );
 
     if (required.length !== dependencies.length) {
-      const withoutOptional = yield* temporary;
-      yield* extract(withoutOptional, name, archive);
-      checks.push(
-        checkConsumer(
-          root,
-          withoutOptional,
-          root,
-          required,
-          "without-optional.ts"
-        )
-      );
+      for (const [label, from] of [
+        ["current", root],
+        ["minimum", minimum],
+      ] as const) {
+        const withoutOptional = yield* temporary(`${label}-required-only`);
+        yield* extract(withoutOptional, name, archive);
+        checks.push(
+          checkConsumer(
+            root,
+            withoutOptional,
+            from,
+            required,
+            "without-optional.ts"
+          )
+        );
+      }
     }
 
     yield* Effect.all(checks, { concurrency: 3, discard: true });

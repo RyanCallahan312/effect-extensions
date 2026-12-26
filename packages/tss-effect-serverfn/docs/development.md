@@ -18,7 +18,7 @@ Use `bun run check` for verification without Chromium. `bun run build` builds th
 
 - **Effect tests** control admission, timeouts, shutdown and concurrent calls with `Deferred`, `Latch` and `TestClock`. Seeded inputs exercise nested error projection and report ownership.
 - **Compiler and transport tests** transform real modules, check TypeScript inference and failures, run generated Start handlers from source and built imports, and disconnect loopback requests.
-- **Package tests** unpack the npm archive outside the repository. The minimum and current consumers typecheck under strict NodeNext resolution and compile an endpoint through Vite. A third consumer loads the runtime and reporting hooks without Vite.
+- **Package tests** unpack the npm archive outside the repository. The minimum and current consumers typecheck under strict NodeNext resolution and compile an endpoint through Vite. Both profiles also load the runtime and reporting hooks without Vite.
 - **Browser tests** run both apps against Vite development servers and production previews. Use `bun run test:e2e` for just the [Chromium matrix](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/e2e/README.md). Failures retain screenshots and traces.
 
 The V8 coverage report is at `packages/tss-effect-serverfn/.cache/coverage/index.html`. The test command enforces 99% of statements, lines and functions and 94% of branches. Skipped tests and unexpected stderr fail verification.

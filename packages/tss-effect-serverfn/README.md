@@ -12,7 +12,11 @@ Write TanStack React Start server functions with **Effect Schemas and Effect han
 | TanStack Router Core | `@tanstack/router-core@^1.171.36` |
 | Vite | `vite@^8.0.0` when using the compiler plugin |
 
-Keep the React Start and Router packages on compatible releases. The plugin supports Babel 7.29.7 and later 7.x releases as well as Babel 8. Vite is an optional peer so server code can import the runtime and reporting hooks without a build tool. Register the plugin in the app that compiles your endpoints.
+The plugin supports Babel 7.29.7 and later 7.x releases as well as Babel 8. Vite is optional for projects that import only the runtime and reporting hooks. Register the plugin in the app that compiles your endpoints.
+
+Use compatible Start and React Router releases. The tested pairs are Start 1.169.0 with React Router 1.170.43 and Start 1.170.3 with React Router 1.172.1. Both pass strict typechecking with React 19. React Router 1.172.1's `CatchBoundary` declarations fail against React 18 types even when imported on their own.
+
+With Start 1.169.0, TypeScript needs React Router's history declarations. Most apps already import `@tanstack/react-router` in their router module. In a standalone server project, include `import "@tanstack/react-router";` in a `.d.ts` file covered by your TypeScript config. This supplies the types without a runtime import.
 
 ## Quick start
 
