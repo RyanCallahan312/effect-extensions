@@ -1,5 +1,11 @@
 import { test as base, expect } from "@playwright/test";
-import type { ConsoleMessage, Locator, Page, Response } from "@playwright/test";
+import type {
+  ConsoleMessage,
+  Locator,
+  Page,
+  Request,
+  Response,
+} from "@playwright/test";
 import { Deferred, Effect, FiberSet, Schema } from "effect";
 
 import { tryNative, nativeFailure } from "../test/native-failure.ts";
@@ -59,28 +65,65 @@ export const fill = (locator: Locator, value: string) =>
 export const goto = (page: Page, path: string) =>
   browserStep(async () => await page.goto(path));
 
-export const clickForResponse = Effect.fnUntraced(function* clickForResponse(
-  page: Page,
-  matches: (response: Response) => boolean,
+const clickAndWait = Effect.fnUntraced(function* clickAndWait<A>(
+  subscribe: (record: (event: A) => void) => () => Page,
+  matches: (event: A) => boolean,
   button: Locator
 ) {
-  const response = yield* Deferred.make<Response>();
+  const observed = yield* Deferred.make<A>();
 
-  const record = (value: Response) => {
+  const record = (value: A) => {
     if (matches(value)) {
-      Deferred.doneUnsafe(response, Effect.succeed(value));
+      Deferred.doneUnsafe(observed, Effect.succeed(value));
     }
   };
 
   yield* Effect.acquireRelease(
-    Effect.sync(() => page.on("response", record)),
-    () => Effect.sync(() => page.off("response", record))
+    Effect.sync(() => subscribe(record)),
+    (unsubscribe) => Effect.sync(unsubscribe)
   );
 
   yield* click(button);
 
-  return yield* Deferred.await(response).pipe(Effect.timeout("10 seconds"));
+  return yield* Deferred.await(observed).pipe(Effect.timeout("10 seconds"));
 }, Effect.scoped);
+
+export const clickForResponse = (
+  page: Page,
+  matches: (response: Response) => boolean,
+  button: Locator
+) =>
+  clickAndWait<Response>(
+    (record) => {
+      page.on("response", record);
+
+      return () => page.off("response", record);
+    },
+    matches,
+    button
+  );
+
+export const clickForRequest = (
+  page: Page,
+  event: "request" | "requestfailed",
+  matches: (request: Request) => boolean,
+  button: Locator
+) =>
+  clickAndWait<Request>(
+    (record) => {
+      if (event === "request") {
+        page.on("request", record);
+
+        return () => page.off("request", record);
+      }
+
+      page.on("requestfailed", record);
+
+      return () => page.off("requestfailed", record);
+    },
+    matches,
+    button
+  );
 
 const withBrowserErrors = Effect.fnUntraced(function* withBrowserErrors<E>(
   page: Page,
