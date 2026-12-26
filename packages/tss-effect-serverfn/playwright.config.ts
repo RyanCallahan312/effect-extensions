@@ -15,7 +15,7 @@ export default defineConfig({
     workers: 1,
     testMatch: [`${app}.spec.ts`, "request-lifetime.spec.ts"],
   })),
-  reporter: [["list"], ["html", { open: "never" }]],
+  reporter: [["list"], ["./e2e/diagnostics.ts"], ["html", { open: "never" }]],
   retries: 0,
   testDir: "./e2e",
   timeout: 30_000,

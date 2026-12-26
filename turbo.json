@@ -42,6 +42,7 @@
       "outputs": []
     },
     "//#skill:examples": {
+      "cache": false,
       "inputs": [
         ".agents/skills/**",
         "tools/**",
