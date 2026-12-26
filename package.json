@@ -8,6 +8,7 @@
   ],
   "type": "module",
   "scripts": {
+    "bench": "turbo run build --filter=@rc312/tss-effect-serverfn && bun run --cwd packages/tss-effect-serverfn bench",
     "build": "turbo run build",
     "dev": "turbo run dev",
     "lint": "ultracite check --max-warnings 0 && bun run check-suppressions packages tools",
