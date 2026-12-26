@@ -4,6 +4,22 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  // Why: Cache Effect separately from the application entry when bundling a single route.
+  environments: {
+    client: {
+      build: {
+        rolldownOptions: {
+          output: {
+            codeSplitting: {
+              groups: [
+                { name: "effect", test: /[\\/]node_modules[\\/]effect[\\/]/u },
+              ],
+            },
+          },
+        },
+      },
+    },
+  },
   plugins: [
     effectServerFns(),
     tanstackStart({ router: { routeTreeFileHeader: [] } }),

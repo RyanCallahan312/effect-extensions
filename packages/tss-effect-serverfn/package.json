@@ -42,10 +42,9 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@babel/core": "^8.1.9",
-    "@babel/types": "^8.1.8",
+    "@babel/core": "^8.0.0",
     "@effect/platform-node-shared": "4.2.2",
-    "@standard-schema/spec": "^1.1.0"
+    "@standard-schema/spec": "^1.0.0"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:effect",
@@ -66,10 +65,10 @@
     "vitest": "catalog:testing"
   },
   "peerDependencies": {
-    "@tanstack/react-start": "^1.169.2",
-    "@tanstack/router-core": "^1.171.37",
+    "@tanstack/react-start": "^1.169.0",
+    "@tanstack/router-core": "^1.171.36",
     "effect": "^4.2.2",
-    "vite": "^8.3.4"
+    "vite": "^8.0.0"
   },
   "peerDependenciesMeta": {
     "vite": {

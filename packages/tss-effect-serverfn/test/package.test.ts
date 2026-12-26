@@ -9,7 +9,7 @@ import effectManifest from "effect/package.json" with { type: "json" };
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 it.live(
-  "typechecks and loads the published entry points from the npm tarball",
+  "typechecks and loads all tarball exports with minimum and current peers",
   () =>
     Effect.gen(function* consumer() {
       const manifest = yield* packedConsumer(

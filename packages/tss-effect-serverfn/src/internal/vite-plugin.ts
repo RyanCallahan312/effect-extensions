@@ -1,5 +1,4 @@
 import * as babel from "@babel/core";
-import * as t from "@babel/types";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -45,12 +44,12 @@ const foreignFailure = (cause: unknown) => new Cause.UnknownError(cause);
 const unwrapFailure = (failure: CompilerFailure) =>
   Cause.isUnknownError(failure) ? failure.cause : new Error(failure.message);
 
-const staticName = (node: t.Node) => {
-  if (t.isIdentifier(node)) {
+const staticName = (node: babel.types.Node) => {
+  if (babel.types.isIdentifier(node)) {
     return node.name;
   }
 
-  return t.isStringLiteral(node) ? node.value : undefined;
+  return babel.types.isStringLiteral(node) ? node.value : undefined;
 };
 
 const parseModule = Effect.fnUntraced(function* parseModule(
@@ -75,7 +74,7 @@ const parseModule = Effect.fnUntraced(function* parseModule(
   const program = yield* Effect.try({
     catch: foreignFailure,
     try: () => {
-      let path: babel.NodePath<t.Program> | undefined;
+      let path: babel.NodePath<babel.types.Program> | undefined;
 
       if (ast) {
         babel.traverse(ast, {
@@ -133,7 +132,7 @@ const createFactoryResolver = (
 ) => {
   const trace = {
     factory: Effect.fnUntraced(function* factory(
-      path: babel.NodePath<t.Node | null>,
+      path: babel.NodePath<babel.types.Node | null>,
       id: string,
       seen: ReadonlySet<string> = new Set()
     ): Effect.fn.Return<boolean, CompilerFailure> {
@@ -162,7 +161,7 @@ const createFactoryResolver = (
 
         return yield* trace.imported(
           path.parentPath.node.source.value,
-          t.isIdentifier(imported) ? imported.name : imported.value,
+          babel.types.isIdentifier(imported) ? imported.name : imported.value,
           id,
           seen
         );
@@ -251,7 +250,7 @@ const createFactoryResolver = (
             return statement.node.source
               ? yield* trace.imported(
                   statement.node.source.value,
-                  t.isIdentifier(specifier.node.local)
+                  babel.types.isIdentifier(specifier.node.local)
                     ? specifier.node.local.name
                     : specifier.node.local.value,
                   id,
@@ -287,7 +286,7 @@ const createFactoryResolver = (
     }),
 
     member: Effect.fnUntraced(function* member(
-      path: babel.NodePath<t.MemberExpression>,
+      path: babel.NodePath<babel.types.MemberExpression>,
       id: string,
       seen: ReadonlySet<string>
     ): Effect.fn.Return<boolean, CompilerFailure> {
@@ -296,7 +295,7 @@ const createFactoryResolver = (
       if (yield* trace.factory(object, id, seen)) {
         if (
           path.node.computed ||
-          !t.isIdentifier(path.node.property) ||
+          !babel.types.isIdentifier(path.node.property) ||
           !isBuilderMethod(path.node.property.name)
         ) {
           return yield* new CompilerDiagnostic({
@@ -313,7 +312,7 @@ const createFactoryResolver = (
 
       if (
         !path.node.computed &&
-        t.isIdentifier(path.node.property) &&
+        babel.types.isIdentifier(path.node.property) &&
         binding !== undefined &&
         binding.path.isImportNamespaceSpecifier() &&
         binding.path.parentPath.isImportDeclaration()
@@ -335,7 +334,10 @@ const createFactoryResolver = (
 
 /** Check helper import identity, rather than its local name, to keep lowering idempotent. */
 const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
-  if (!argument.isCallExpression() || !t.isIdentifier(argument.node.callee)) {
+  if (
+    !argument.isCallExpression() ||
+    !babel.types.isIdentifier(argument.node.callee)
+  ) {
     return false;
   }
 
@@ -344,21 +346,21 @@ const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
   return (
     binding !== undefined &&
     binding.path.isImportSpecifier() &&
-    t.isIdentifier(binding.path.node.imported, { name: helper }) &&
+    babel.types.isIdentifier(binding.path.node.imported, { name: helper }) &&
     binding.path.parentPath.isImportDeclaration() &&
     binding.path.parentPath.node.source.value === runtimeModule
   );
 };
 
 /** Collect syntactic candidates; binding analysis must approve them before rewriting. */
-const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
-  const candidates: babel.NodePath<t.CallExpression>[] = [];
+const collectBuilderCalls = (program: babel.NodePath<babel.types.Program>) => {
+  const candidates: babel.NodePath<babel.types.CallExpression>[] = [];
   program.traverse({
     CallExpression(path) {
       const { callee } = path.node;
 
       if (
-        t.isMemberExpression(callee) &&
+        babel.types.isMemberExpression(callee) &&
         isCandidate(staticName(callee.property) ?? "")
       ) {
         candidates.push(path);
@@ -377,19 +379,19 @@ const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
  * @returns Whether any nodes changed, or a diagnostic for unsupported methods or arguments.
  */
 const lowerBuilderCalls = (
-  calls: readonly babel.NodePath<t.CallExpression>[],
-  program: babel.NodePath<t.Program>,
+  calls: readonly babel.NodePath<babel.types.CallExpression>[],
+  program: babel.NodePath<babel.types.Program>,
   id: string
 ) => {
-  const helpers = new Map<string, t.Identifier>();
+  const helpers = new Map<string, babel.types.Identifier>();
 
   for (const call of calls) {
     const { callee } = call.node;
 
     if (
-      !t.isMemberExpression(callee) ||
+      !babel.types.isMemberExpression(callee) ||
       callee.computed ||
-      !t.isIdentifier(callee.property)
+      !babel.types.isIdentifier(callee.property)
     ) {
       return Result.fail(
         new CompilerDiagnostic({
@@ -427,7 +429,7 @@ const lowerBuilderCalls = (
       helpers.set(helper, local);
     }
 
-    argument.replaceWith(t.callExpression(local, [argument.node]));
+    argument.replaceWith(babel.types.callExpression(local, [argument.node]));
   }
 
   if (helpers.size === 0) {
@@ -436,11 +438,11 @@ const lowerBuilderCalls = (
 
   program.unshiftContainer(
     "body",
-    t.importDeclaration(
+    babel.types.importDeclaration(
       Array.from(helpers, ([name, local]) =>
-        t.importSpecifier(local, t.identifier(name))
+        babel.types.importSpecifier(local, babel.types.identifier(name))
       ),
-      t.stringLiteral(runtimeModule)
+      babel.types.stringLiteral(runtimeModule)
     )
   );
 

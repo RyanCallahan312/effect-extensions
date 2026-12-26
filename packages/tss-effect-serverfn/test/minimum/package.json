@@ -1,0 +1,20 @@
+{
+  "name": "@fixture/start-minimum",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@babel/core": "catalog:minimum",
+    "@effect/platform-node-shared": "catalog:effect",
+    "@standard-schema/spec": "catalog:minimum",
+    "@tanstack/react-router": "catalog:minimum",
+    "@tanstack/react-start": "catalog:minimum",
+    "@tanstack/router-core": "catalog:minimum",
+    "@types/node": "catalog:typescript",
+    "@types/react": "catalog:web",
+    "@types/react-dom": "catalog:web",
+    "effect": "catalog:effect",
+    "react": "catalog:web",
+    "react-dom": "catalog:web",
+    "vite": "catalog:minimum"
+  }
+}

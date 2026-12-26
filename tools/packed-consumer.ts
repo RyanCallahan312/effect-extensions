@@ -66,6 +66,59 @@ const tsconfig = `{
   "files": ["consumer.ts"]
 }`;
 
+const readVersion = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.String,
+    })
+  )
+);
+
+const extract = Effect.fn("Consumer.extract")(function* extract(
+  directory: string,
+  name: string,
+  archive: string
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const installed = path.join(directory, "node_modules", name);
+  yield* fs.makeDirectory(installed, { recursive: true });
+  yield* run(directory, "tar", [
+    "-xzf",
+    archive,
+    "-C",
+    installed,
+    "--strip-components",
+    "1",
+  ]);
+
+  return installed;
+});
+
+const checkConsumer = Effect.fn("Consumer.checkConsumer")(
+  function* checkConsumer(root: string, cwd: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* fs.writeFileString(
+      path.join(cwd, "package.json"),
+      '{"type":"module","private":true}'
+    );
+    yield* fs.writeFileString(path.join(cwd, "tsconfig.json"), tsconfig);
+    yield* fs.copyFile(
+      path.join(root, "test", "consumer.ts"),
+      path.join(cwd, "consumer.ts")
+    );
+
+    yield* run(root, "bun", [
+      "run",
+      "tsrs",
+      "-p",
+      path.join(cwd, "tsconfig.json"),
+    ]);
+    yield* run(cwd, process.execPath, ["consumer.ts"]);
+  }
+);
+
 // Why: A separate package scope prevents Node self-reference from resolving to the workspace.
 export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
   function* packedConsumer(root: string, name: string) {
@@ -91,17 +144,8 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
     ]);
 
     const [{ filename, files }] = yield* unpack(packed);
-    const installed = path.join(cwd, "node_modules", name);
-
-    yield* fs.makeDirectory(installed, { recursive: true });
-    yield* run(cwd, "tar", [
-      "-xzf",
-      filename,
-      "-C",
-      installed,
-      "--strip-components",
-      "1",
-    ]);
+    const archive = path.join(cwd, filename);
+    const installed = yield* extract(cwd, name, archive);
 
     const manifest = yield* readPackage(
       yield* fs.readFileString(path.join(installed, "package.json"))
@@ -149,23 +193,40 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
       { concurrency: 4, discard: true }
     );
 
-    yield* fs.writeFileString(
-      path.join(cwd, "package.json"),
-      '{"type":"module","private":true}'
-    );
-    yield* fs.writeFileString(path.join(cwd, "tsconfig.json"), tsconfig);
-    yield* fs.copyFile(
-      path.join(root, "test", "consumer.ts"),
-      path.join(cwd, "consumer.ts")
-    );
+    const minimum = path.join(root, "test", "minimum");
+    const minimumCache = path.join(minimum, ".cache");
+    yield* fs.makeDirectory(minimumCache, { recursive: true });
 
-    yield* run(root, "bun", [
-      "run",
-      "tsrs",
-      "-p",
-      path.join(cwd, "tsconfig.json"),
-    ]);
-    yield* run(cwd, process.execPath, ["consumer.ts"]);
+    const oldest = yield* fs.makeTempDirectoryScoped({
+      directory: minimumCache,
+      prefix: "consumer-",
+    });
+
+    yield* extract(oldest, name, archive);
+
+    yield* Effect.all([checkConsumer(root, cwd), checkConsumer(root, oldest)], {
+      concurrency: 2,
+      discard: true,
+    });
+
+    for (const [peer, range] of Object.entries({
+      ...manifest.dependencies,
+      ...manifest.peerDependencies,
+    })) {
+      const location = path.join(minimum, "node_modules", peer, "package.json");
+
+      const installedPeer = yield* readVersion(
+        yield* fs.readFileString(location)
+      );
+
+      assert.equal(
+        range,
+        range.startsWith("^")
+          ? `^${installedPeer.version}`
+          : installedPeer.version,
+        `Test the declared minimum for ${peer}`
+      );
+    }
 
     return manifest;
   }

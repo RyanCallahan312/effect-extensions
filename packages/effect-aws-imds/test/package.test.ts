@@ -8,7 +8,7 @@ import { Effect } from "effect";
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 it.live(
-  "typechecks and loads the published entry points from the npm tarball",
+  "typechecks and loads all tarball exports with minimum and current peers",
   () =>
     Effect.gen(function* consumer() {
       const manifest = yield* packedConsumer(root, "@rc312/effect-aws-imds");

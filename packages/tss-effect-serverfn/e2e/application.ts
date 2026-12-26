@@ -19,7 +19,8 @@ const startApplication = Effect.fn("Browser.startApplication")(
     const directory = new URL(`../examples/${target.app}/`, import.meta.url);
     const root = fileURLToPath(directory);
 
-    const listen = { host: "127.0.0.1", port: 0, strictPort: true };
+    // Compat: Older Vite 8 releases fall back to a free dev port when asked for port zero.
+    const listen = { host: "127.0.0.1", port: 0 };
 
     if (target.mode === "preview") {
       return yield* Effect.acquireRelease(
