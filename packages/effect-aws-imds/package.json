@@ -42,7 +42,7 @@
     "vitest": "catalog:testing"
   },
   "peerDependencies": {
-    "effect": "^4.2.2"
+    "effect": "^4.0.4"
   },
   "engines": {
     "node": ">=22.19.0"

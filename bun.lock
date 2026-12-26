@@ -35,7 +35,7 @@
         "vitest": "catalog:testing",
       },
       "peerDependencies": {
-        "effect": "^4.2.2",
+        "effect": "^4.0.4",
       },
     },
     "packages/effect-aws-imds/examples/instance-info": {
