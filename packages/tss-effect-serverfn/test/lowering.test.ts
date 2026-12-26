@@ -442,6 +442,98 @@ describe("binding-aware lowering", () => {
     })
   );
 
+  it.effect(
+    "retries a failed dependency parse without another watch event",
+    () =>
+      Effect.gen(function* recoverModule() {
+        const code =
+          'import { factory } from "./factory.js"; factory().handler(() => program);';
+
+        let reads = 0;
+
+        const plugin = compilerPlugin(() =>
+          Effect.sync(() => {
+            reads += 1;
+
+            return Buffer.from(
+              reads === 1
+                ? "export const factory = ;"
+                : `${imports}\nexport const factory = base;`
+            );
+          })
+        );
+
+        expect(
+          yield* Effect.flip(lower(code, plugin, resolveFixture))
+        ).toMatchObject({
+          code: "BABEL_PARSE_ERROR",
+        });
+
+        for (const input of [code, `${code}\n`]) {
+          expect(yield* lower(input, plugin, resolveFixture)).toHaveProperty(
+            "code",
+            expect.stringContaining("effectHandler(() => program)")
+          );
+        }
+
+        expect(reads).toBe(2);
+      })
+  );
+
+  it.effect(
+    "resolves a repeated dependency once per transform and honors each Vite environment",
+    () =>
+      Effect.gen(function* resolveRepeated() {
+        const code = `import { factory } from "./factory.js";
+        factory().validator(input).handler(read);
+        factory().validator(input).handler(write);`;
+
+        const plugin = compilerPlugin((file) =>
+          Effect.succeed(
+            Buffer.from(
+              file.endsWith("/server.ts")
+                ? `${imports}\nexport const factory = base;`
+                : "export const factory = () => other;"
+            )
+          )
+        );
+
+        const resolutions: string[] = [];
+
+        const transform = (environment: string) =>
+          lower(code, plugin, (source, importer) => {
+            resolutions.push(`${environment}:${source}`);
+
+            return { id: `${importer}/${environment}.ts` };
+          });
+
+        const output = yield* transform("server");
+        expect(output?.code.match(/effectHandler\(/gu)).toHaveLength(2);
+        expect(output?.code.match(/prepareInput\(/gu)).toHaveLength(2);
+        expect(yield* transform("client")).toBeUndefined();
+        expect(resolutions).toEqual([
+          "server:./factory.js",
+          "client:./factory.js",
+        ]);
+      })
+  );
+
+  it.effect.each([
+    "base().handler()",
+    "base().handler(a, b)",
+    "base().validator(...args)",
+  ])(
+    "fails before Start compilation for invalid builder arguments in %s",
+    (expression) =>
+      Effect.gen(function* invalidArguments() {
+        const failure = yield* Effect.flip(lower(`${imports}\n${expression};`));
+        expect(failure).toHaveProperty(
+          "message",
+          expect.stringContaining("one schema or handler expression")
+        );
+      })
+  );
+
   it.effect.each(["at read dispatch", "while the read is suspended"])(
     "retains the updated module when watchChange fires %s",
     (timing) =>

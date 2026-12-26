@@ -2,7 +2,9 @@ import * as babel from "@babel/core";
 import * as t from "@babel/types";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import type { FileSystem } from "effect/FileSystem";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -15,8 +17,20 @@ const isBuilderMethod = Schema.is(
   Schema.Literals(["middleware", "validator", "handler"])
 );
 
+const isCandidate = Schema.is(Schema.Literals(["validator", "handler"]));
+const isFactoryName = Schema.is(Schema.Literal("createEffectServerFn"));
+const isValidator = Schema.is(Schema.Literal("validator"));
+
 const noTransform = undefined;
 const compilerConcurrency = 4;
+
+class Resolution extends Schema.Class<
+  Resolution,
+  { readonly brand: unique symbol }
+>("Resolution")({
+  importer: Schema.String,
+  source: Schema.String,
+}) {}
 
 class CompilerDiagnostic extends Schema.TaggedError<
   CompilerDiagnostic,
@@ -43,9 +57,9 @@ const parseModule = Effect.fnUntraced(function* parseModule(
   code: string,
   id: string
 ) {
-  const ast = yield* Effect.tryPromise({
+  const ast = yield* Effect.try({
     catch: foreignFailure,
-    try: babel.parseAsync.bind(babel, code, {
+    try: babel.parseSync.bind(babel, code, {
       babelrc: false,
       configFile: false,
       filename: id,
@@ -201,7 +215,7 @@ const createFactoryResolver = (
       seen: ReadonlySet<string>
     ): Effect.fn.Return<boolean, CompilerFailure> {
       if (source === "@rc312/tss-effect-serverfn") {
-        return Schema.is(Schema.Literal("createEffectServerFn"))(name);
+        return isFactoryName(name);
       }
 
       const id = yield* resolve(source, importer);
@@ -345,9 +359,7 @@ const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
 
       if (
         t.isMemberExpression(callee) &&
-        Schema.is(Schema.Literals(["validator", "handler"]))(
-          staticName(callee.property) ?? ""
-        )
+        isCandidate(staticName(callee.property) ?? "")
       ) {
         candidates.push(path);
       }
@@ -400,7 +412,7 @@ const lowerBuilderCalls = (
       );
     }
 
-    const helper = Schema.is(Schema.Literal("validator"))(callee.property.name)
+    const helper = isValidator(callee.property.name)
       ? "prepareInput"
       : "effectHandler";
 
@@ -442,10 +454,8 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
   const moduleSlots = Semaphore.makeUnsafe(compilerConcurrency);
 
   const modules = Effect.runSync(
-    Cache.make({
-      // Why: Parsed modules live until Vite invalidates them, not until a timer fires.
-      capacity: Number.POSITIVE_INFINITY,
-      lookup: (id: string) =>
+    Cache.makeWith(
+      (id: string) =>
         // Why: Publish the pending entry before a read can trigger watch invalidation.
         Effect.andThen(Effect.yieldNow, () =>
           readFile(id).pipe(
@@ -456,7 +466,13 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
             (operation) => moduleSlots.withPermit(operation)
           )
         ),
-    })
+      {
+        // Why: Bound retained syntax trees. An interrupted write must not poison the next transform.
+        capacity: 256,
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) ? Duration.infinity : Duration.zero,
+      }
+    )
   );
 
   const lower = Effect.fnUntraced(function* lower(
@@ -472,9 +488,20 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       try: () => collectBuilderCalls(program),
     });
 
+    if (candidates.length === 0) {
+      return noTransform;
+    }
+
+    // Why: Different environments can resolve identical import specifiers to different modules.
+    const resolutions = yield* Cache.make({
+      capacity: 256,
+      lookup: ({ source, importer }: Resolution) => resolve(source, importer),
+    });
+
     const isFactory = createFactoryResolver(
       (moduleId) => Cache.get(modules, moduleId),
-      resolve
+      (source, importer) =>
+        Cache.get(resolutions, new Resolution({ source, importer }))
     );
 
     // Why: Finish binding analysis before mutating paths shared by nested builder calls.
@@ -499,9 +526,11 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       return noTransform;
     }
 
-    const result = yield* Effect.tryPromise({
+    const result = yield* Effect.try({
       catch: foreignFailure,
-      try: babel.transformFromAstAsync.bind(babel, ast, code, {
+      try: babel.transformFromAstSync.bind(babel, ast, code, {
+        // Invariant: Only the current input is mutated. Cached dependencies are read-only.
+        cloneInputAst: false,
         babelrc: false,
         configFile: false,
         filename: cleanId,
