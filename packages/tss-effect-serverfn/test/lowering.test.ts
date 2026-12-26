@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
-import { beforeAll, describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   Cause,
   Deferred,
@@ -17,7 +17,6 @@ import {
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { createServer, normalizePath } from "vite";
-import type { Plugin, ViteDevServer } from "vite";
 
 import { compilerPlugin } from "../src/internal/vite-plugin.ts";
 import { tryNative, nativeFailure } from "./native-failure.ts";
@@ -27,33 +26,19 @@ const id = normalizePath(
   fileURLToPath(new URL("fixtures/compiler-gate/virtual.ts", import.meta.url))
 );
 
-let server: ViteDevServer;
-let serverRead: FileSystem.FileSystem["readFile"];
-
-const acquireServer = (plugins: Plugin[] = []) =>
-  Effect.acquireRelease(
-    tryNative(
-      async () =>
-        await createServer({
-          configFile: false,
-          plugins,
-          server: { middlewareMode: true, ws: false },
-        })
-    ),
-    closeViteServer
-  );
-
-beforeAll(() =>
-  acquireServer().pipe(
-    Effect.tap((vite) =>
-      Effect.gen(function* init() {
-        server = vite;
-        serverRead = (yield* FileSystem.FileSystem).readFile;
-      })
-    ),
-    Effect.provide(NodeFileSystem.layer)
-  )
+const viteServer = tryNative(
+  async () =>
+    await createServer({
+      configFile: false,
+      server: { middlewareMode: true, ws: false },
+    })
 );
+
+const readFile: FileSystem.FileSystem["readFile"] = (path) =>
+  FileSystem.FileSystem.pipe(
+    Effect.flatMap((fs) => fs.readFile(path)),
+    Effect.provide(NodeFileSystem.layer)
+  );
 
 const imports =
   'import { createEffectServerFn as base } from "@rc312/tss-effect-serverfn";';
@@ -66,12 +51,9 @@ const lower = (
   resolve: (
     source: string,
     importer: string
-  ) => { id: string } | null | Promise<{ id: string } | null> = async (
-    source,
-    importer
-  ) => await server.environments.ssr.pluginContainer.resolveId(source, importer)
+  ) => { id: string } | null | Promise<{ id: string } | null> = () => null
 ) => {
-  const transformPlugin = plugin ?? compilerPlugin(serverRead);
+  const transformPlugin = plugin ?? compilerPlugin(readFile);
 
   const context = {
     resolve: async (source: string, importer: string) =>
@@ -84,8 +66,8 @@ const lower = (
 };
 
 describe("binding-aware lowering", () => {
-  it.effect(
-    "awaits Vite shutdown and preserves a rejected close hook as the sole defect",
+  it.live(
+    "awaits Vite shutdown and preserves a rejected close as the sole defect",
     () =>
       Effect.gen(function* rejectedClose() {
         const runClose = yield* FiberSet.makeRuntimePromise();
@@ -95,18 +77,22 @@ describe("binding-aware lowering", () => {
         const scope = yield* Scope.fork(yield* Scope.Scope);
 
         yield* Scope.provide(
-          acquireServer([
-            {
-              closeServer: async () =>
-                await runClose(
-                  entered.open.pipe(
-                    Effect.andThen(release.await),
-                    Effect.andThen(Effect.fail(rejection))
-                  )
-                ),
-              name: "reject-close",
-            },
-          ]),
+          Effect.acquireRelease(
+            viteServer.pipe(
+              Effect.map((vite) => ({
+                async close() {
+                  await vite.close();
+                  await runClose(
+                    entered.open.pipe(
+                      Effect.andThen(release.await),
+                      Effect.andThen(Effect.fail(rejection))
+                    )
+                  );
+                },
+              }))
+            ),
+            closeViteServer
+          ),
           scope
         );
 
@@ -157,7 +143,7 @@ describe("binding-aware lowering", () => {
       })
   );
 
-  it.effect(
+  it.live(
     "recognizes namespace imports and transparent configured factory re-exports",
     () =>
       Effect.gen(function* configuredFactories() {
@@ -170,8 +156,16 @@ describe("binding-aware lowering", () => {
           expect.stringContaining("effectHandler")
         );
 
+        const vite = yield* Effect.acquireRelease(viteServer, closeViteServer);
+
         const reexport = yield* lower(
-          'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);'
+          'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);',
+          undefined,
+          async (source, importer) =>
+            await vite.environments.ssr.pluginContainer.resolveId(
+              source,
+              importer
+            )
         );
 
         expect(reexport).toHaveProperty(
@@ -424,7 +418,7 @@ describe("binding-aware lowering", () => {
     })
   );
 
-  it.effect("returns Node's ENOENT when a resolved module is missing", () =>
+  it.live("returns Node's ENOENT when a resolved module is missing", () =>
     Effect.gen(function* missingFile() {
       const resolvedId = `${id}.missing.ts`;
 

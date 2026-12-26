@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { mock } from "node:test";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -20,6 +19,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { tryNative, nativeFailure } from "./native-failure.ts";
+import { observeStartErrors, observeStderr } from "./start-diagnostics.ts";
 import {
   acquireFixtureServer,
   buildStartFixture,
@@ -114,7 +114,7 @@ const endpoint = (html: string, name: string) => {
 };
 
 describe("generated Start HTTP handler", () => {
-  it.effect(
+  it.live(
     "joins the generated handler and disposes its runtime before removing the fixture",
     () =>
       Effect.gen(function* interruptTransport() {
@@ -139,13 +139,7 @@ describe("generated Start HTTP handler", () => {
 
         let runtimeEvents: string[] = [];
 
-        const report = yield* Effect.acquireRelease(
-          Effect.sync(() => mock.method(console, "error", () => {})),
-          (spy) =>
-            Effect.sync(() => {
-              spy.mock.restore();
-            })
-        );
+        const reported = yield* observeStartErrors;
 
         const owner = yield* Effect.gen(function* generatedRequest() {
           const root = yield* copyStartFixture("held-fetch-");
@@ -258,13 +252,11 @@ describe("generated Start HTTP handler", () => {
         });
         expect(runtimeEvents).toEqual(settled);
         expect(yield* fs.exists(root)).toBe(false);
-        expect(report.mock.calls.map((entry) => entry.arguments)).toEqual([
-          [signal.reason],
-        ]);
+        expect(reported()).toEqual([[signal.reason]]);
       }).pipe(Effect.provide(NodeServices.layer))
   );
 
-  it.effect(
+  it.live(
     "joins pending builder configuration before removing the fixture",
     () =>
       Effect.gen(function* interruptBuilder() {
@@ -337,27 +329,15 @@ describe("generated Start HTTP handler", () => {
       }).pipe(Effect.provide(NodeServices.layer))
   );
 
-  it.effect.each(["src", "dist"])(
+  it.live.each(["src", "dist"])(
     "executes %s through the real provider and RPC serializer",
     (directory) =>
       Effect.gen(function* generatedStart() {
         const root = yield* copyStartFixture("start-");
 
-        const report = yield* Effect.acquireRelease(
-          Effect.sync(() => mock.method(console, "error", () => {})),
-          (spy) =>
-            Effect.sync(() => {
-              spy.mock.restore();
-            })
-        );
+        const reported = yield* observeStartErrors;
 
-        const stderr = yield* Effect.acquireRelease(
-          Effect.sync(() => mock.method(process.stderr, "write")),
-          (spy) =>
-            Effect.sync(() => {
-              spy.mock.restore();
-            })
-        );
+        const stderrWrites = yield* observeStderr;
 
         yield* buildStartFixture({
           configFile: false,
@@ -495,7 +475,7 @@ describe("generated Start HTTP handler", () => {
         expect(yield* rejected("notFound", "missing")).toMatchObject({
           isNotFound: true,
         });
-        expect(report.mock.callCount()).toBe(0);
+        expect(reported()).toEqual([]);
 
         const testScope = yield* Effect.scope;
 
@@ -540,10 +520,8 @@ describe("generated Start HTTP handler", () => {
         expect(client).not.toContain("never-send-this");
         expect(client).not.toContain("http-fixture/Notes");
         // Start logs the request abort reason; nothing else should reach stderr.
-        expect(report.mock.calls.map((entry) => entry.arguments)).toEqual([
-          [request.signal.reason],
-        ]);
-        expect(stderr.mock.callCount()).toBe(0);
+        expect(reported()).toEqual([[request.signal.reason]]);
+        expect(stderrWrites()).toBe(0);
       }).pipe(Effect.provide(NodeServices.layer)),
     60_000
   );

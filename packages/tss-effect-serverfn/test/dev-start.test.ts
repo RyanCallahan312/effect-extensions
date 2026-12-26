@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
-import { mock } from "node:test";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -25,6 +24,7 @@ import { createServer, isRunnableDevEnvironment } from "vite";
 
 import { effectServerFns } from "../src/vite.ts";
 import { tryNative } from "./native-failure.ts";
+import { observeStartErrors } from "./start-diagnostics.ts";
 import {
   acquireFixtureServer,
   closeViteServer,
@@ -139,7 +139,7 @@ const reloadDevFixture = Effect.fnUntraced(function* reloadDevFixture(
   return { call, originalApp, reloadedApp };
 });
 
-it.effect(
+it.live(
   "executes the API through Start's dev provider after invalidation",
   () =>
     Effect.gen(function* devStart() {
@@ -174,17 +174,11 @@ it.effect(
   60_000
 );
 
-it.effect(
+it.live(
   "cancels an active reloaded RPC before releasing its runtime and directory",
   () =>
     Effect.gen(function* interruptReloadedRequest() {
-      const report = yield* Effect.acquireRelease(
-        Effect.sync(() => mock.method(console, "error", () => {})),
-        (spy) =>
-          Effect.sync(() => {
-            spy.mock.restore();
-          })
-      );
+      const reported = yield* observeStartErrors;
 
       const fs = yield* FileSystem.FileSystem;
 
@@ -276,9 +270,7 @@ it.effect(
         present: true,
       });
       expect(events).toEqual(settled);
-      expect(report.mock.calls.map((entry) => entry.arguments)).toMatchObject([
-        [{ name: "AbortError" }],
-      ]);
+      expect(reported()).toMatchObject([[{ name: "AbortError" }]]);
       expect(yield* fs.exists(root)).toBe(false);
     }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
   60_000

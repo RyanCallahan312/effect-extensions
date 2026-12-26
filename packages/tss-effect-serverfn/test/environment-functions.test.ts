@@ -114,7 +114,7 @@ const buildEnvironment = (root: string) => {
   });
 };
 
-it.effect(
+it.live(
   "compiles Effect utilities for both environments with Start's real plugin",
   () =>
     Effect.gen(function* environmentFunctions() {
@@ -126,7 +126,7 @@ it.effect(
   60_000
 );
 
-it.effect("joins module evaluation before removing its relative imports", () =>
+it.live("joins module evaluation before removing its relative imports", () =>
   Effect.gen(function* interruptImport() {
     const fs = yield* FileSystem.FileSystem;
     const entered = yield* Deferred.make<string>();
