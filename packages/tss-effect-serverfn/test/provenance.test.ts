@@ -1,9 +1,12 @@
 import { describe, it } from "@effect/vitest";
-import { Cause, Effect } from "effect";
+import { Cause, Effect, FiberSet, Option } from "effect";
 import * as Schema from "effect/Schema";
 import { expect } from "vitest";
 
-import { bootstrapFailure, cacheBoundary } from "../src/bootstrap.server.ts";
+import {
+  bootstrapFailure,
+  makeBoundaryLoader,
+} from "../src/bootstrap.server.ts";
 import {
   acceptServerFnErrorEvent,
   failureRegistry,
@@ -14,25 +17,50 @@ import {
 
 describe("failure provenance", () => {
   it.effect(
-    "retries a failed import and shares one successful load across requests",
+    "shares imports, isolates bootstrap failures, and retries the next request",
     () =>
       Effect.gen(function* retryBoundary() {
         const module = { execute: Effect.void };
+        const original = new Error("private import failure");
         let imports = 0;
+        const run = yield* FiberSet.makeRuntimePromise();
 
-        const load = yield* cacheBoundary(
-          Effect.suspend(() => {
+        const load = yield* makeBoundaryLoader(
+          async () => {
             imports += 1;
 
-            return imports === 1
-              ? Effect.fail("unavailable")
-              : Effect.as(Effect.yieldNow, module);
-          })
+            return await run(
+              imports === 1 ? Effect.fail(original) : Effect.succeed(module)
+            );
+          },
+          { hot: false }
         );
 
-        expect(yield* Effect.flip(load)).toBe("unavailable");
+        const fallback = { code: "INTERNAL" };
+        const request = load(fallback);
 
-        const requests = yield* Effect.all([load, load, load], {
+        const [first, second] = yield* Effect.all(
+          [Effect.flip(request), Effect.flip(request)],
+          { concurrency: 2 }
+        );
+
+        expect(first).toEqual(fallback);
+        expect(second).toEqual(fallback);
+        expect(first).not.toBe(second);
+
+        for (const failure of [first, second]) {
+          expect(
+            Cause.findErrorOption(
+              getServerFnFailureCause(failure) ?? Cause.empty
+            )
+          ).toEqual(Option.some(original));
+          expect(acceptServerFnErrorEvent(failure)).toBe(true);
+          expect(acceptServerFnErrorEvent(failure)).toBe(false);
+        }
+
+        expect(imports).toBe(1);
+
+        const requests = yield* Effect.all([request, request, request], {
           concurrency: 3,
         });
 
@@ -40,8 +68,30 @@ describe("failure provenance", () => {
           expect(result).toBe(module);
         }
 
-        expect(yield* load).toBe(module);
+        expect(yield* request).toBe(module);
         expect(imports).toBe(2);
+      })
+  );
+
+  it.effect(
+    "asks the dev module runner for the current boundary after a hot update",
+    () =>
+      Effect.gen(function* reloadBoundary() {
+        let generation = 1;
+
+        const run = yield* FiberSet.makeRuntimePromise();
+
+        const load = yield* makeBoundaryLoader(
+          async () => await run(Effect.succeed({ generation })),
+          {
+            hot: true,
+          }
+        );
+
+        const request = load({ code: "INTERNAL" });
+        expect(yield* request).toEqual({ generation: 1 });
+        generation += 1;
+        expect(yield* request).toEqual({ generation: 2 });
       })
   );
 
