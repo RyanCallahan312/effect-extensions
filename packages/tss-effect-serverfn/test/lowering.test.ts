@@ -197,6 +197,38 @@ describe("binding-aware lowering", () => {
     })
   );
 
+  it.effect(
+    "keeps generic arrows in TypeScript modules distinct from JSX",
+    () =>
+      Effect.gen(function* genericArrow() {
+        const output = yield* lower(
+          `${imports}\nconst make = <A>(request: (value: A) => A) => request; export const call = base().handler(make(read));`
+        );
+
+        expect(output?.code).toContain("effectHandler(make(read))");
+      })
+  );
+
+  it.effect("recognizes quoted factory names in named re-exports", () =>
+    Effect.gen(function* quotedNames() {
+      const plugin = compilerPlugin(() =>
+        Effect.succeed(
+          Buffer.from(
+            'export { "createEffectServerFn" as configured } from "@rc312/tss-effect-serverfn";'
+          )
+        )
+      );
+
+      const output = yield* lower(
+        'import { configured } from "./exports.js"; configured().handler(() => work);',
+        plugin,
+        resolveFixture
+      );
+
+      expect(output?.code).toContain("effectHandler(() => work)");
+    })
+  );
+
   it.effect("follows explicit re-exports before export stars", () =>
     Effect.gen(function* explicitReexports() {
       const plugin = compilerPlugin((file) =>

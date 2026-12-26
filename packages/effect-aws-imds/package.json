@@ -36,6 +36,7 @@
     "@effect/platform-node": "catalog:effect",
     "@effect/vitest": "catalog:testing",
     "@types/node": "catalog:typescript",
+    "@vitest/coverage-v8": "catalog:testing",
     "effect": "catalog:effect",
     "vitest": "catalog:testing"
   },

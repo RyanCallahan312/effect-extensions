@@ -49,7 +49,11 @@ const parseModule = Effect.fnUntraced(function* parseModule(
       babelrc: false,
       configFile: false,
       filename: id,
-      parserOpts: { plugins: ["typescript", "jsx"] },
+      parserOpts: {
+        plugins: /\.[cm]?ts$/u.test(id)
+          ? ["typescript"]
+          : ["typescript", "jsx"],
+      },
       sourceType: "module",
     }),
   });
@@ -115,7 +119,7 @@ const createFactoryResolver = (
 ) => {
   const trace = {
     factory: Effect.fnUntraced(function* factory(
-      path: babel.NodePath<t.Node | null | undefined>,
+      path: babel.NodePath<t.Node | null>,
       id: string,
       seen: ReadonlySet<string> = new Set()
     ): Effect.fn.Return<boolean, CompilerFailure> {
@@ -180,7 +184,8 @@ const createFactoryResolver = (
         new Set([...seen, key])
       );
 
-      if (found && !binding.constant) {
+      // Compat: Babel 8 marks named imports as live. Reject assignments in the declaring module.
+      if (found && binding.constantViolations.length > 0) {
         return yield* new CompilerDiagnostic({
           message: `Mutable Effect factory binding ${path.node.name} in ${id}; use const`,
         });
@@ -232,7 +237,9 @@ const createFactoryResolver = (
             return statement.node.source
               ? yield* trace.imported(
                   statement.node.source.value,
-                  specifier.node.local.name,
+                  t.isIdentifier(specifier.node.local)
+                    ? specifier.node.local.name
+                    : specifier.node.local.value,
                   id,
                   next
                 )
@@ -508,7 +515,23 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       result.code !== null &&
       result.code.length > 0
     ) {
-      return { code: result.code, map: result.map ?? null };
+      const { map } = result;
+
+      // Compat: Vite accepts mutable map arrays. Babel 8 exposes readonly arrays.
+      return {
+        code: result.code,
+        map: map
+          ? {
+              ...map,
+              names: [...map.names],
+              sources: [...map.sources],
+              sourcesContent: map.sourcesContent
+                ? [...map.sourcesContent]
+                : undefined,
+              ignoreList: map.ignoreList ? [...map.ignoreList] : undefined,
+            }
+          : null,
+      };
     }
 
     return noTransform;

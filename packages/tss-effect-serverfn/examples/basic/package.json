@@ -15,16 +15,16 @@
   "dependencies": {
     "@example/playground": "workspace:*",
     "@rc312/tss-effect-serverfn": "workspace:*",
-    "@tanstack/react-router": "1.170.44",
-    "@tanstack/react-start": "1.169.2",
+    "@tanstack/react-router": "catalog:web",
+    "@tanstack/react-start": "catalog:web",
     "effect": "catalog:effect",
-    "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react": "catalog:web",
+    "react-dom": "catalog:web"
   },
   "devDependencies": {
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "@vitejs/plugin-react": "^6.0.0",
-    "vite": "^8.3.4"
+    "@types/react": "catalog:web",
+    "@types/react-dom": "catalog:web",
+    "@vitejs/plugin-react": "catalog:web",
+    "vite": "catalog:web"
   }
 }
