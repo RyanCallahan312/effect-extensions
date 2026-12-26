@@ -97,41 +97,38 @@ describe("session token refresh", () => {
 });
 
 describe("session token lifetime", () => {
-  for (const [ttl, header] of [
-    ["500 millis", "1"],
-    ["90 seconds", "90"],
-    ["90999 millis", "90"],
-    ["6 hours", "21600"],
-    ["7 hours", "21600"],
-  ] as const) {
-    it.effect(`requests ${header} seconds for a ${ttl} token TTL`, () => {
-      const imds = fakeImds({ get: () => text("ok") });
+  it.effect.each([
+    { ttl: "500 millis", header: "1", refresh: 500 },
+    { ttl: "39999 millis", header: "39", refresh: 19_500 },
+    { ttl: "60 seconds", header: "60", refresh: 30_000 },
+    { ttl: "61 seconds", header: "61", refresh: 31_000 },
+    { ttl: "90999 millis", header: "90", refresh: 60_000 },
+    { ttl: "7 hours", header: "21600", refresh: 21_570_000 },
+  ] as const)(
+    "requests $header seconds for $ttl and renews exactly at $refresh ms",
+    ({ ttl, header, refresh }) => {
+      const imds = fakeImds({
+        get: (request) => text(request.headers[TOKEN_HEADER] ?? ""),
+        put: tokenPerAttempt,
+      });
 
-      return Effect.gen(function* requestedTtl() {
-        yield* AwsImds.get(PATH);
-
+      return Effect.gen(function* refreshThreshold() {
+        expect(yield* AwsImds.get(PATH)).toBe("token-1");
         expect(imds.requests[0]?.headers[TTL_HEADER]).toBe(header);
+        yield* TestClock.adjust(`${refresh - 1} millis`);
+        expect(yield* AwsImds.get(PATH)).toBe("token-1");
+        yield* TestClock.adjust("1 millis");
+        expect(yield* AwsImds.get(PATH)).toBe("token-2");
+        expect(methods(imds.requests)).toEqual([
+          "PUT",
+          "GET",
+          "GET",
+          "PUT",
+          "GET",
+        ]);
       }).pipe(Effect.provide(imds.layer({ tokenTtl: ttl })));
-    });
-  }
-
-  it.effect("refreshes a short-lived token halfway through its TTL", () => {
-    const imds = fakeImds({
-      get: (request) => text(request.headers[TOKEN_HEADER] ?? ""),
-      put: tokenPerAttempt,
-    });
-
-    return Effect.gen(function* halfway() {
-      // A 40 second token refreshes after max(40 - 30, 40 / 2) = 20 seconds.
-      expect(yield* AwsImds.get(PATH)).toBe("token-1");
-
-      yield* TestClock.adjust("19 seconds");
-      expect(yield* AwsImds.get(PATH)).toBe("token-1");
-
-      yield* TestClock.adjust("2 seconds");
-      expect(yield* AwsImds.get(PATH)).toBe("token-2");
-    }).pipe(Effect.provide(imds.layer({ tokenTtl: "40 seconds" })));
-  });
+    }
+  );
 
   it.effect(
     "keeps the default six-hour token until 30 seconds before expiry",

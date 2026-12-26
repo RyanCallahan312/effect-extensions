@@ -1,5 +1,3 @@
-import assert from "node:assert/strict";
-
 import { describe, it } from "@effect/vitest";
 import { sleepWitness } from "@extensions/tooling/sleep-witness";
 import { createMiddleware } from "@tanstack/react-start";
@@ -146,6 +144,57 @@ const forkRequest = <A, E>(
   );
 
 describe("native execution boundary", () => {
+  it.effect.prop(
+    "keeps nested diagnostics and delivery ownership local to each concurrent failure",
+    {
+      requestIds: Schema.Tuple([Schema.Int, Schema.Int]),
+      details: Schema.Array(Schema.String),
+      label: Schema.String,
+    },
+    ({ requestIds, details, label }) =>
+      Effect.gen(function* concurrentFailures() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        const publicError = Schema.Struct({
+          code: Schema.Literal("DENIED"),
+          issues: Schema.Array(Schema.Struct({ label: Schema.String })),
+        });
+
+        const failures = requestIds.map((id) => ({
+          code: "DENIED",
+          id,
+          issues: [{ label, privateDetails: details }],
+          stack: "sensitive",
+        }));
+
+        const outputs = yield* Effect.forEach(
+          failures,
+          (failure) =>
+            runProgramEffect(runtime, Effect.fail(failure), { publicError }),
+          { concurrency: 2 }
+        );
+
+        const [first, second] = outputs;
+        expect(first?.error).not.toBe(second?.error);
+
+        for (const [index, output] of outputs.entries()) {
+          const original = failures[index];
+          const cause = getServerFnFailureCause(output.error) ?? Cause.empty;
+
+          expect(output.error).toStrictEqual({
+            code: "DENIED",
+            issues: [{ label }],
+          });
+          expect(Option.getOrUndefined(Cause.findErrorOption(cause))).toBe(
+            original
+          );
+          expect(acceptServerFnErrorEvent(output.error)).toBe(true);
+          expect(acceptServerFnErrorEvent(output.error)).toBe(false);
+        }
+      }),
+    { arbitrary: { seed: 42, runs: 64 } }
+  );
+
   it.effect(
     "encodes native tagged errors and keeps their Cause server-local",
     () =>
@@ -728,7 +777,7 @@ describe("native execution boundary", () => {
         const [stop, resolver] = held;
 
         if (stop === undefined || resolver === undefined) {
-          assert.fail("Configuration race did not start");
+          expect.fail("Configuration race did not start");
         }
 
         if (reason === "disconnect followed by revocation") {
@@ -1710,7 +1759,7 @@ describe("native execution boundary", () => {
         !("exit" in status) ||
         !Exit.isFailure(status.exit)
       ) {
-        assert.fail("Operation span did not end with a failure");
+        expect.fail("Operation span did not end with a failure");
       }
 
       expect(Cause.findErrorOption(status.exit.cause)).toEqual(
