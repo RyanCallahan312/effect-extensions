@@ -11,9 +11,9 @@
     }
   },
   "tasks": {
-    "//#lint": {
+    "//#lint:workspace": {
       "dependsOn": [
-        "^build",
+        "@rc312/effect-aws-imds#build",
         "@example/basic#build",
         "@example/services#build",
         "@rc312/tss-effect-serverfn#typecheck"
