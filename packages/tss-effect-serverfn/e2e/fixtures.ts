@@ -3,6 +3,7 @@ import type { ConsoleMessage, Locator, Page, Response } from "@playwright/test";
 import { Deferred, Effect, FiberSet, Schema } from "effect";
 
 import { tryNative, nativeFailure } from "../test/native-failure.ts";
+import { useApplication } from "./application.ts";
 import { bindRpcProbes } from "./hold-next-rpc.ts";
 
 const decodeJsonObject = Schema.decodeUnknownSync(
@@ -142,7 +143,18 @@ export const browserErrorsFixture = async (
   );
 };
 
-export const testWithRun = base.extend<{ run: Run }>({ run: runFixture });
+export const testWithRun = base.extend<{ run: Run }, { appUrl: string }>({
+  appUrl: [
+    async ({ playwright: _playwright }, use, worker) => {
+      await Effect.runPromise(useApplication(worker.project, use));
+    },
+    { scope: "worker", timeout: 60_000 },
+  ],
+  baseURL: async ({ appUrl }, use) => {
+    await use(appUrl);
+  },
+  run: runFixture,
+});
 
 export const test = testWithRun.extend<{
   browserErrors: string[];

@@ -36,7 +36,7 @@
     "bench": "node bench/serverfn.ts",
     "build": "tsrs -b tsconfig.json",
     "dev": "tsrs -b tsconfig.json --watch",
-    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.mjs && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
+    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.ts && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
     "test": "vitest run",
     "prepack": "bun run build",
     "test:e2e": "playwright test"

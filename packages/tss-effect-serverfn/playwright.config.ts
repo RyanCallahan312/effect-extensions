@@ -1,25 +1,19 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const apps = [
-  { name: "basic", port: 4310 },
-  { name: "services", port: 4312 },
-] as const;
-
-const targets = apps.flatMap((app) => [
-  { app: app.name, mode: "dev", port: app.port },
-  { app: app.name, mode: "preview", port: app.port + 1 },
-]);
+const targets = ["basic", "services"].flatMap((app) =>
+  ["dev", "preview"].map((mode) => ({ app, mode }))
+);
 
 export default defineConfig({
   expect: { timeout: 10_000 },
   forbidOnly: true,
   fullyParallel: false,
-  projects: targets.map(({ app, mode, port }) => ({
+  projects: targets.map(({ app, mode }) => ({
     name: `${app}-${mode}`,
-    // Why: Both spec files mutate the same in-memory note on each services server.
-    workers: app === "services" ? 1 : 2,
+    metadata: { app, mode },
+    // Why: Each worker owns one instance, including the example's in-memory state.
+    workers: 1,
     testMatch: [`${app}.spec.ts`, "request-lifetime.spec.ts"],
-    use: { baseURL: `http://127.0.0.1:${port}` },
   })),
   reporter: [["list"], ["html", { open: "never" }]],
   retries: 0,
@@ -30,13 +24,5 @@ export default defineConfig({
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
   },
-  webServer: targets.map(({ app, mode, port }) => ({
-    command: `vite ${mode} --host 127.0.0.1 --port ${port} --strictPort`,
-    cwd: `examples/${app}`,
-    gracefulShutdown: { signal: "SIGTERM", timeout: 5000 },
-    reuseExistingServer: false,
-    timeout: 60_000,
-    url: `http://127.0.0.1:${port}`,
-  })),
-  workers: 2,
+  workers: targets.length,
 });
