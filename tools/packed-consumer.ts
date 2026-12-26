@@ -351,8 +351,10 @@ export const packedConsumer = Effect.fn("Consumer.packedConsumer")(
         yield* fs.readFileString(location)
       );
 
+      const [minimumRange] = range.split(" || ");
+
       assert.equal(
-        range,
+        minimumRange,
         range.startsWith("^")
           ? `^${installedPeer.version}`
           : installedPeer.version,

@@ -42,7 +42,7 @@
     "test:e2e": "node e2e/run.ts"
   },
   "dependencies": {
-    "@babel/core": "^8.0.0",
+    "@babel/core": "^7.29.7 || ^8.0.0",
     "@effect/platform-node-shared": "4.2.2",
     "@standard-schema/spec": "^1.0.0"
   },
