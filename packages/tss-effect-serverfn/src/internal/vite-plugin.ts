@@ -556,8 +556,8 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
               sources: [...map.sources],
               sourcesContent: map.sourcesContent
                 ? [...map.sourcesContent]
-                : undefined,
-              ignoreList: map.ignoreList ? [...map.ignoreList] : undefined,
+                : map.sources.map(() => null),
+              ignoreList: map.ignoreList ? [...map.ignoreList] : [],
             }
           : null,
       };

@@ -132,14 +132,18 @@ describe("binding-aware lowering", () => {
     "keeps schema evaluation outside the handler and produces source maps",
     () =>
       Effect.gen(function* sourceMaps() {
-        const output = yield* lower(
-          `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`
-        );
+        const source = `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`;
+        const output = yield* lower(source);
 
         assert.ok(output);
         expect(output.code).toContain("prepareInput(makeSchema())");
         expect(output.code).toContain("effectHandler(() => program)");
-        expect(output.map).toMatchObject({ sources: [id] });
+        expect(output.map).toMatchObject({
+          sources: [id],
+          sourcesContent: [source],
+          version: 3,
+        });
+        expect(output.map?.mappings.length).toBeGreaterThan(0);
         expect(yield* lower(output.code)).toBeUndefined();
       })
   );
