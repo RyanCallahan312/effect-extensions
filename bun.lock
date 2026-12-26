@@ -24,7 +24,7 @@
     },
     "packages/effect-aws-imds": {
       "name": "@rc312/effect-aws-imds",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "devDependencies": {
         "@effect/platform-node": "catalog:effect",
         "@effect/vitest": "catalog:testing",
@@ -61,7 +61,7 @@
     },
     "packages/tss-effect-serverfn": {
       "name": "@rc312/tss-effect-serverfn",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "dependencies": {
         "@babel/core": "^7.29.7 || ^8.0.0",
         "@effect/platform-node-shared": "4.2.2",

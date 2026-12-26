@@ -1,5 +1,15 @@
 # @rc312/tss-effect-serverfn
 
+## 0.3.4
+
+### Patch Changes
+
+- 593a44e: Support Babel 8 in the Vite plugin and retain compatibility with Babel 7.29.7 and later 7.x releases. Resolve quoted factory re-exports and parse generic TypeScript functions without treating them as JSX. Reassigned builder bindings still fail compilation. Resolve each dependency once per transform, retry failed parses, and bound the plugin's cache of parsed modules. Use Babel's own syntax tree helpers to keep compiler types aligned. Support React Start 1.169.0, Router Core 1.171.36, and Vite 8.0.0 or later in their respective major versions.
+- bc0ecaa: Build both libraries against Effect 4.2.2 and resolve internal imports through each package's published JavaScript and declarations. The existing public entry points are unchanged.
+- 02c44da: Reduce per-request work by reusing schema decoders and guards, sharing successful server module imports outside hot reload, and releasing the disconnect listener directly when middleware finishes. Runtime lookup, input decoding, cancellation, and failure reporting remain request-local. Keep the server's diagnostic schema out of generated browser bundles.
+- 8f1e497: Verify that cancellation in development and preview closes the request scope exactly once. Concurrent RPCs preserve each caller’s original `Accept-Encoding` header and ordinary preview requests retain their compression behavior.
+- ffeee66: Use Effect 4.2.2 or later in the 4.x series to match the Node platform integration shipped with the Vite plugin.
+
 ## 0.3.3
 
 ### Patch Changes
