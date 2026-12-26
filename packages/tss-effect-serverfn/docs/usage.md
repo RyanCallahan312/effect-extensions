@@ -350,7 +350,7 @@ export { NameUnavailable as publicError } from "./errors";
 
 Fail in application code with `yield* new NameUnavailable({ message: "Choose another name" })`. The Promise client rejects with the encoded record, containing `_tag` and `message`. For several error types, configure a native `Schema.Union`.
 
-Only a single typed business failure accepted by the public schema is exposed. Encoding uses `Schema.encodeUnknownEffect`, supports application services, and strips undeclared fields. Every declared field is approved for disclosure. Keep `fallbackFailure` a trusted serializable record available before application loading.
+Only a single typed business failure accepted by the public schema is exposed. Encoding uses `Schema.encodeUnknownEffect` and supports application services. Struct schemas strip undeclared fields. A custom encoder controls the entire public record, so return only fields approved for disclosure. Keep `fallbackFailure` a trusted serializable record available before application loading.
 
 Defects, mixed Causes, runtime/configuration failures, encoder faults, and cleanup defects use the fallback. Original Causes remain server-local. Public records use Start's built-in serializable types; custom registered serializers remain available for successful results.
 
