@@ -29,18 +29,20 @@
     "build": "tsrs -b tsconfig.json",
     "dev": "tsrs -b tsconfig.json --watch",
     "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json",
-    "test": "vitest run && node --test test/*.test.mjs",
+    "test": "vitest run --coverage",
     "prepack": "bun run build"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:effect",
     "@effect/vitest": "catalog:testing",
+    "@extensions/tooling": "workspace:*",
     "@types/node": "catalog:typescript",
+    "@vitest/coverage-v8": "catalog:testing",
     "effect": "catalog:effect",
     "vitest": "catalog:testing"
   },
   "peerDependencies": {
-    "effect": "^4.2.2"
+    "effect": "^4.0.4"
   },
   "engines": {
     "node": ">=22.19.0"

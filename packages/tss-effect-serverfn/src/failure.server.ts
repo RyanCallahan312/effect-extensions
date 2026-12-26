@@ -17,10 +17,12 @@ import {
   ownFailure,
 } from "#provenance.server.ts";
 
+const isResponse = Schema.is(Schema.instanceOf(Response));
+const isInput = Schema.is(Schema.Literal("input"));
+const isExecution = Schema.is(Schema.Literal("execution"));
+
 const isControlFlow = (value: Cause.UnknownError["cause"]) =>
-  Schema.is(Schema.instanceOf(Response))(value) ||
-  isRedirect(value) ||
-  isNotFound(value);
+  isResponse(value) || isRedirect(value) || isNotFound(value);
 
 /**
  * Extract a typed failure only when it is the Cause's sole reason.
@@ -179,9 +181,7 @@ export const projectFailure = Effect.fnUntraced(function* projectFailure<
       return Option.isSome(single)
         ? {
             ignored: ErrorReporter.isIgnored(single.value),
-            invalidInput:
-              Schema.is(Schema.Literal("input"))(phase) &&
-              Schema.isSchemaError(single.value),
+            invalidInput: isInput(phase) && Schema.isSchemaError(single.value),
             passthrough:
               isControlFlow(single.value) || isOwnedFailure(single.value),
             value: single.value,
@@ -213,7 +213,7 @@ export const projectFailure = Effect.fnUntraced(function* projectFailure<
 
     const { publicError } = configuration;
 
-    if (Schema.is(Schema.Literal("execution"))(phase) && publicError) {
+    if (isExecution(phase) && publicError) {
       const encodingExit = yield* Effect.exit(
         Effect.suspend(() =>
           Schema.encodeUnknownEffect(publicError, {

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
-import { beforeAll, describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   Cause,
   Deferred,
@@ -17,7 +17,6 @@ import {
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { createServer, normalizePath } from "vite";
-import type { Plugin, ViteDevServer } from "vite";
 
 import { compilerPlugin } from "../src/internal/vite-plugin.ts";
 import { tryNative, nativeFailure } from "./native-failure.ts";
@@ -27,33 +26,19 @@ const id = normalizePath(
   fileURLToPath(new URL("fixtures/compiler-gate/virtual.ts", import.meta.url))
 );
 
-let server: ViteDevServer;
-let serverRead: FileSystem.FileSystem["readFile"];
-
-const acquireServer = (plugins: Plugin[] = []) =>
-  Effect.acquireRelease(
-    tryNative(
-      async () =>
-        await createServer({
-          configFile: false,
-          plugins,
-          server: { middlewareMode: true, ws: false },
-        })
-    ),
-    closeViteServer
-  );
-
-beforeAll(() =>
-  acquireServer().pipe(
-    Effect.tap((vite) =>
-      Effect.gen(function* init() {
-        server = vite;
-        serverRead = (yield* FileSystem.FileSystem).readFile;
-      })
-    ),
-    Effect.provide(NodeFileSystem.layer)
-  )
+const viteServer = tryNative(
+  async () =>
+    await createServer({
+      configFile: false,
+      server: { middlewareMode: true, ws: false },
+    })
 );
+
+const readFile: FileSystem.FileSystem["readFile"] = (path) =>
+  FileSystem.FileSystem.pipe(
+    Effect.flatMap((fs) => fs.readFile(path)),
+    Effect.provide(NodeFileSystem.layer)
+  );
 
 const imports =
   'import { createEffectServerFn as base } from "@rc312/tss-effect-serverfn";';
@@ -66,12 +51,9 @@ const lower = (
   resolve: (
     source: string,
     importer: string
-  ) => { id: string } | null | Promise<{ id: string } | null> = async (
-    source,
-    importer
-  ) => await server.environments.ssr.pluginContainer.resolveId(source, importer)
+  ) => { id: string } | null | Promise<{ id: string } | null> = () => null
 ) => {
-  const transformPlugin = plugin ?? compilerPlugin(serverRead);
+  const transformPlugin = plugin ?? compilerPlugin(readFile);
 
   const context = {
     resolve: async (source: string, importer: string) =>
@@ -84,8 +66,8 @@ const lower = (
 };
 
 describe("binding-aware lowering", () => {
-  it.effect(
-    "awaits Vite shutdown and preserves a rejected close hook as the sole defect",
+  it.live(
+    "awaits Vite shutdown and preserves a rejected close as the sole defect",
     () =>
       Effect.gen(function* rejectedClose() {
         const runClose = yield* FiberSet.makeRuntimePromise();
@@ -95,18 +77,22 @@ describe("binding-aware lowering", () => {
         const scope = yield* Scope.fork(yield* Scope.Scope);
 
         yield* Scope.provide(
-          acquireServer([
-            {
-              closeServer: async () =>
-                await runClose(
-                  entered.open.pipe(
-                    Effect.andThen(release.await),
-                    Effect.andThen(Effect.fail(rejection))
-                  )
-                ),
-              name: "reject-close",
-            },
-          ]),
+          Effect.acquireRelease(
+            viteServer.pipe(
+              Effect.map((vite) => ({
+                async close() {
+                  await vite.close();
+                  await runClose(
+                    entered.open.pipe(
+                      Effect.andThen(release.await),
+                      Effect.andThen(Effect.fail(rejection))
+                    )
+                  );
+                },
+              }))
+            ),
+            closeViteServer
+          ),
           scope
         );
 
@@ -132,28 +118,38 @@ describe("binding-aware lowering", () => {
     "keeps schema evaluation outside the handler and produces source maps",
     () =>
       Effect.gen(function* sourceMaps() {
-        const output = yield* lower(
-          `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`
-        );
+        const source = `${imports}\nexport const call = base().validator(makeSchema()).handler(() => program);`;
+        const output = yield* lower(source);
 
         assert.ok(output);
         expect(output.code).toContain("prepareInput(makeSchema())");
         expect(output.code).toContain("effectHandler(() => program)");
-        expect(output.map).toMatchObject({ sources: [id] });
+        expect(output.map).toMatchObject({
+          sources: [id],
+          sourcesContent: [source],
+          version: 3,
+        });
+        expect(output.map?.mappings.length).toBeGreaterThan(0);
         expect(yield* lower(output.code)).toBeUndefined();
       })
   );
 
-  it.effect(
-    "respects shadowed bindings and leaves ordinary handlers alone",
-    () =>
-      Effect.gen(function* shadowedBindings() {
-        const code = `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`;
-        expect(yield* lower(code)).toBeUndefined();
-      })
+  it.effect.each([
+    {
+      kind: "a shadowed factory name",
+      code: `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`,
+    },
+    {
+      kind: "a client assigned after its declaration",
+      code: "let client: Client; export const connect = (next: Client) => { client = next }; export const listen = () => client.handler(onMessage);",
+    },
+  ])("leaves ordinary handlers alone for $kind", ({ code }) =>
+    Effect.gen(function* unrelatedHandlers() {
+      expect(yield* lower(code)).toBeUndefined();
+    })
   );
 
-  it.effect(
+  it.live(
     "recognizes namespace imports and transparent configured factory re-exports",
     () =>
       Effect.gen(function* configuredFactories() {
@@ -166,8 +162,16 @@ describe("binding-aware lowering", () => {
           expect.stringContaining("effectHandler")
         );
 
+        const vite = yield* Effect.acquireRelease(viteServer, closeViteServer);
+
         const reexport = yield* lower(
-          'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);'
+          'import { createEffectServerFn } from "./factory.js"; export const call = createEffectServerFn().handler(() => program);',
+          undefined,
+          async (source, importer) =>
+            await vite.environments.ssr.pluginContainer.resolveId(
+              source,
+              importer
+            )
         );
 
         expect(reexport).toHaveProperty(
@@ -194,6 +198,46 @@ describe("binding-aware lowering", () => {
         "message",
         expect.stringMatching(/unsupported|not supported/iu)
       );
+    })
+  );
+
+  it.effect(
+    "keeps generic arrows in TypeScript modules distinct from JSX",
+    () =>
+      Effect.gen(function* genericArrow() {
+        const output = yield* lower(
+          `${imports}\nconst make = <A>(request: (value: A) => A) => request; export const call = base().handler(make(read));`
+        );
+
+        expect(output?.code).toContain("effectHandler(make(read))");
+      })
+  );
+
+  it.effect.each([
+    {
+      kind: "a quoted re-export",
+      declaration:
+        'export { "createEffectServerFn" as configured } from "@rc312/tss-effect-serverfn";',
+      binding: "configured",
+    },
+    {
+      kind: "a local alias with a quoted export name",
+      declaration: `${imports}\nconst local = base().middleware([owner]); export { local as "configured builder" };`,
+      binding: '"configured builder" as configured',
+    },
+  ])("traces $kind to the original builder", ({ declaration, binding }) =>
+    Effect.gen(function* quotedNames() {
+      const plugin = compilerPlugin(() =>
+        Effect.succeed(Buffer.from(declaration))
+      );
+
+      const output = yield* lower(
+        `import { ${binding} } from "./exports.js"; configured().handler(() => work);`,
+        plugin,
+        resolveFixture
+      );
+
+      expect(output?.code).toContain("effectHandler(() => work)");
     })
   );
 
@@ -388,7 +432,27 @@ describe("binding-aware lowering", () => {
     })
   );
 
-  it.effect("returns Node's ENOENT when a resolved module is missing", () =>
+  it.effect(
+    "returns a virtual filesystem error when there is no underlying Node exception",
+    () =>
+      Effect.gen(function* virtualFileError() {
+        const fs = FileSystem.makeNoop({});
+        const missing = yield* Effect.flip(fs.readFile("/src/absent.ts"));
+        const plugin = compilerPlugin(() => Effect.fail(missing));
+
+        const failure = yield* Effect.flip(
+          lower(
+            'import { factory } from "./absent.js"; factory().handler(() => program);',
+            plugin,
+            resolveFixture
+          )
+        );
+
+        expect(failure).toBe(missing);
+      })
+  );
+
+  it.live("returns Node's ENOENT when a resolved module is missing", () =>
     Effect.gen(function* missingFile() {
       const resolvedId = `${id}.missing.ts`;
 
@@ -408,6 +472,98 @@ describe("binding-aware lowering", () => {
         syscall: "open",
       });
     })
+  );
+
+  it.effect(
+    "retries a failed dependency parse without another watch event",
+    () =>
+      Effect.gen(function* recoverModule() {
+        const code =
+          'import { factory } from "./factory.js"; factory().handler(() => program);';
+
+        let reads = 0;
+
+        const plugin = compilerPlugin(() =>
+          Effect.sync(() => {
+            reads += 1;
+
+            return Buffer.from(
+              reads === 1
+                ? "export const factory = ;"
+                : `${imports}\nexport const factory = base;`
+            );
+          })
+        );
+
+        expect(
+          yield* Effect.flip(lower(code, plugin, resolveFixture))
+        ).toMatchObject({
+          code: "BABEL_PARSE_ERROR",
+        });
+
+        for (const input of [code, `${code}\n`]) {
+          expect(yield* lower(input, plugin, resolveFixture)).toHaveProperty(
+            "code",
+            expect.stringContaining("effectHandler(() => program)")
+          );
+        }
+
+        expect(reads).toBe(2);
+      })
+  );
+
+  it.effect(
+    "resolves a repeated dependency once per transform and honors each Vite environment",
+    () =>
+      Effect.gen(function* resolveRepeated() {
+        const code = `import { factory } from "./factory.js";
+        factory().validator(input).handler(read);
+        factory().validator(input).handler(write);`;
+
+        const plugin = compilerPlugin((file) =>
+          Effect.succeed(
+            Buffer.from(
+              file.endsWith("/server.ts")
+                ? `${imports}\nexport const factory = base;`
+                : "export const factory = () => other;"
+            )
+          )
+        );
+
+        const resolutions: string[] = [];
+
+        const transform = (environment: string) =>
+          lower(code, plugin, (source, importer) => {
+            resolutions.push(`${environment}:${source}`);
+
+            return { id: `${importer}/${environment}.ts` };
+          });
+
+        const output = yield* transform("server");
+        expect(output?.code.match(/effectHandler\(/gu)).toHaveLength(2);
+        expect(output?.code.match(/prepareInput\(/gu)).toHaveLength(2);
+        expect(yield* transform("client")).toBeUndefined();
+        expect(resolutions).toEqual([
+          "server:./factory.js",
+          "client:./factory.js",
+        ]);
+      })
+  );
+
+  it.effect.each([
+    "base().handler()",
+    "base().handler(a, b)",
+    "base().validator(...args)",
+  ])(
+    "fails before Start compilation for invalid builder arguments in %s",
+    (expression) =>
+      Effect.gen(function* invalidArguments() {
+        const failure = yield* Effect.flip(lower(`${imports}\n${expression};`));
+        expect(failure).toHaveProperty(
+          "message",
+          expect.stringContaining("one schema or handler expression")
+        );
+      })
   );
 
   it.effect.each(["at read dispatch", "while the read is suspended"])(

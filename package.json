@@ -4,21 +4,25 @@
   "workspaces": [
     "packages/*",
     "packages/*/examples/*",
+    "packages/*/test/minimum",
     "tools"
   ],
   "type": "module",
   "scripts": {
+    "bench": "turbo run build --filter=@rc312/tss-effect-serverfn && bun run --cwd packages/tss-effect-serverfn bench",
     "build": "turbo run build",
     "dev": "turbo run dev",
-    "lint": "ultracite check --max-warnings 0 && bun run check-suppressions packages tools",
+    "lint": "turbo run lint:workspace",
+    "lint:workspace": "ultracite check --max-warnings 0 && bun run check-suppressions packages tools",
     "format": "ultracite fix",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:e2e": "turbo run build --filter=@example/basic --filter=@example/services && bun run --cwd packages/tss-effect-serverfn test:e2e",
-    "check": "turbo run lint typecheck skill:docs skill:examples skill:tests && bun run boundaries && bun run test",
+    "test:full": "turbo run lint:workspace typecheck skill:docs skill:examples skill:tests test test:e2e && bun run boundaries",
+    "check": "turbo run lint:workspace typecheck skill:docs skill:examples skill:tests && bun run boundaries && bun run test",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "bun run check && bun run build && changeset publish",
+    "release": "bun run test:full && bun run build && changeset publish",
     "fix": "ultracite fix",
     "prepare": "effect-tsgo patch --tsrs --no-typescript",
     "boundaries": "turbo boundaries",
@@ -57,17 +61,18 @@
       "@effect/platform-node-shared": "4.2.2"
     },
     "typescript": {
-      "@effect/tsgo": "0.79.0",
+      "@effect/tsgo": "0.80.0",
+      "@types/babel__core": "7.20.5",
       "@types/bun": "1.5.0",
       "tsrs": "7.1.0",
-      "@types/node": "26.6.5"
+      "@types/node": "26.6.12"
     },
     "quality": {
       "@rc312/oxlint-rules": "0.4.0",
       "oxc-parser": "0.164.0",
       "oxfmt": "0.84.0",
       "oxlint": "1.99.0",
-      "ultracite": "8.4.1"
+      "ultracite": "8.4.2"
     },
     "tooling": {
       "@changesets/cli": "3.2.0",
@@ -77,7 +82,29 @@
     "testing": {
       "@effect/vitest": "4.2.2",
       "vitest": "5.1.2",
-      "@playwright/test": "1.66.1"
+      "@playwright/test": "1.66.1",
+      "@vitest/coverage-v8": "5.1.2"
+    },
+    "web": {
+      "@tanstack/react-start": "1.170.3",
+      "@tanstack/react-router": "1.172.1",
+      "@tanstack/router-core": "1.173.1",
+      "@tanstack/start-storage-context": "1.167.44",
+      "@types/react": "19.3.4",
+      "@types/react-dom": "19.3.0",
+      "@vitejs/plugin-react": "6.4.0",
+      "react": "19.3.1",
+      "react-dom": "19.3.1",
+      "vite": "8.4.6"
+    },
+    "minimum": {
+      "effect": "4.0.4",
+      "@tanstack/react-start": "1.169.0",
+      "@tanstack/react-router": "1.170.43",
+      "@tanstack/router-core": "1.171.36",
+      "vite": "8.0.0",
+      "@babel/core": "7.29.7",
+      "@standard-schema/spec": "1.0.0"
     }
   },
   "intent": {

@@ -13,6 +13,6 @@
       "#*.tsx": ["./src/*.tsx"]
     }
   },
-  "include": ["src", "test/**/*.ts", "vitest.config.ts"],
+  "include": ["src", "bench/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
   "exclude": ["test/type-fixtures/**"]
 }

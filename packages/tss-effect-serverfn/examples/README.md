@@ -47,7 +47,7 @@ From the **repository root**:
 
 - Read the [composition guide](../docs/composition.md) alongside `basic` (its **Composition** selector compares `gen`, `pipe`, `flow`, `Effect.fn`, and `Effect.all + let`) and `services` (piped `tap`/`flatMap`/`map` with optional `catchTag` recovery).
 - See the [usage reference](../docs/usage.md) for runtime lifecycle, middleware, cancellation, and error-boundary details.
-- Run the Playwright suite against both apps (dev and preview on ports `4310`–`4313`) from the repo root:
+- Run the Playwright suite from the repository root. Each app runs in development and preview on separate loopback ports assigned at startup.
   ```sh
   bun run --cwd packages/tss-effect-serverfn playwright install chromium
   bun run test:e2e

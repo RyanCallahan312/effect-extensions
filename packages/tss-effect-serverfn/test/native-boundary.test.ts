@@ -1,14 +1,18 @@
-import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 
 import { describe, it } from "@effect/vitest";
+import { sleepWitness } from "@extensions/tooling/sleep-witness";
 import { createMiddleware } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
 import { notFound, redirect } from "@tanstack/router-core";
 import {
   Cause,
   Result,
   identity,
   Context,
+  Clock,
   Deferred,
+  Duration,
   Effect,
   ErrorReporter,
   Exit,
@@ -29,6 +33,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { execute } from "../src/boundary.server.ts";
+import { effectHandler } from "../src/compiler-runtime.ts";
 import { createEffectMiddleware } from "../src/effect-middleware.ts";
 import type { FailureReport } from "../src/effect-middleware.ts";
 import { executionKey } from "../src/execution.ts";
@@ -143,6 +148,57 @@ const forkRequest = <A, E>(
   );
 
 describe("native execution boundary", () => {
+  it.effect.prop(
+    "keeps nested diagnostics and delivery ownership local to each concurrent failure",
+    {
+      requestIds: Schema.Tuple([Schema.Int, Schema.Int]),
+      details: Schema.Array(Schema.String),
+      label: Schema.String,
+    },
+    ({ requestIds, details, label }) =>
+      Effect.gen(function* concurrentFailures() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        const publicError = Schema.Struct({
+          code: Schema.Literal("DENIED"),
+          issues: Schema.Array(Schema.Struct({ label: Schema.String })),
+        });
+
+        const failures = requestIds.map((id) => ({
+          code: "DENIED",
+          id,
+          issues: [{ label, privateDetails: details }],
+          stack: "sensitive",
+        }));
+
+        const outputs = yield* Effect.forEach(
+          failures,
+          (failure) =>
+            runProgramEffect(runtime, Effect.fail(failure), { publicError }),
+          { concurrency: 2 }
+        );
+
+        const [first, second] = outputs;
+        expect(first?.error).not.toBe(second?.error);
+
+        for (const [index, output] of outputs.entries()) {
+          const original = failures[index];
+          const cause = getServerFnFailureCause(output.error) ?? Cause.empty;
+
+          expect(output.error).toStrictEqual({
+            code: "DENIED",
+            issues: [{ label }],
+          });
+          expect(Option.getOrUndefined(Cause.findErrorOption(cause))).toBe(
+            original
+          );
+          expect(acceptServerFnErrorEvent(output.error)).toBe(true);
+          expect(acceptServerFnErrorEvent(output.error)).toBe(false);
+        }
+      }),
+    { arbitrary: { seed: 42, runs: 64 } }
+  );
+
   it.effect(
     "encodes native tagged errors and keeps their Cause server-local",
     () =>
@@ -264,6 +320,7 @@ describe("native execution boundary", () => {
         const original = new Missing({ message: "private source" });
         const reports: FailureReport[] = [];
         let closed = false;
+        const closedAtEncoding: boolean[] = [];
 
         const codec = Schema.Struct({
           code: Schema.String,
@@ -283,7 +340,7 @@ describe("native execution boundary", () => {
                 ),
               encode: () =>
                 Effect.gen(function* encodePublic() {
-                  expect(closed).toBe(true);
+                  closedAtEncoding.push(closed);
 
                   if (fault) {
                     return yield* Effect.fail("private encoding failure").pipe(
@@ -325,6 +382,7 @@ describe("native execution boundary", () => {
             getServerFnFailureCause(output.error) ?? Cause.empty
           )
         ).toEqual(Option.some(original));
+        expect(closedAtEncoding).toEqual([true]);
         expect(reports).toHaveLength(1);
         expect(Cause.hasDies(reports[0]?.processingCause ?? Cause.empty)).toBe(
           fault
@@ -358,6 +416,42 @@ describe("native execution boundary", () => {
 
       expect(defect.error).toEqual(fallback);
     })
+  );
+
+  it.effect(
+    "preserves the original cause when copying an approved record throws",
+    () =>
+      Effect.gen(function* failedProjection() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        let reads = 0;
+
+        const failure = {
+          get code(): string {
+            reads += 1;
+            throw new Error("private projection fault");
+          },
+        };
+
+        const publicError = Schema.declare<typeof failure>(
+          (value): value is typeof failure => value === failure
+        );
+
+        const output = yield* runProgramEffect(runtime, Effect.fail(failure), {
+          publicError,
+        });
+
+        expect(reads).toBe(1);
+        expect(output.error).toEqual(fallback);
+        expect(getServerFnFailureDisposition(output.error)).toEqual({
+          capture: true,
+          handled: false,
+        });
+        const reason = getServerFnFailureCause(output.error)?.reasons[0];
+        expect(
+          reason && Cause.isFailReason(reason) ? reason.error : undefined
+        ).toBe(failure);
+      })
   );
 
   it.effect.each(["execution", "preparation"])(
@@ -566,6 +660,90 @@ describe("native execution boundary", () => {
     })
   );
 
+  it.effect(
+    "fails closed when intervening middleware drops the execution capability",
+    () =>
+      Effect.gen(function* droppedContext() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+        let resolved = false;
+
+        const owner = createEffectMiddleware({
+          fallbackFailure: fallback,
+          resolve: () => {
+            resolved = true;
+
+            return { runPromiseExit: runtime.runPromiseExit };
+          },
+        });
+
+        const handle = effectHandler(() => Effect.succeed("private"));
+
+        const target = createMiddleware({ type: "function" })
+          .middleware([owner])
+          .server(async ({ context, next, data }) => {
+            const forwarded = { ...context };
+            Reflect.deleteProperty(forwarded, executionKey);
+            const result = await handle({ context: forwarded, data });
+
+            return { ...(await next()), result };
+          });
+
+        const output = yield* executeEffect([target]);
+        expect(output.error).toEqual(fallback);
+        expect(
+          Cause.pretty(getServerFnFailureCause(output.error) ?? Cause.empty)
+        ).toContain("Effect server functions require createEffectMiddleware");
+        expect(resolved).toBe(false);
+      })
+  );
+
+  it.effect.each(["success", "failure"])(
+    "releases the request's abort listener before Start resumes after %s",
+    (outcome) =>
+      Effect.gen(function* detachAbortHandler() {
+        const observations: number[] = [];
+
+        const observer = createMiddleware({ type: "function" }).server(
+          async ({ next }) => {
+            const { signal } = getRequest();
+            observations.push(getEventListeners(signal, "abort").length);
+
+            try {
+              return await next();
+            } finally {
+              observations.push(getEventListeners(signal, "abort").length);
+            }
+          }
+        );
+
+        const runtime = yield* makeTestRuntime(Layer.empty);
+
+        const owner = createEffectMiddleware({
+          fallbackFailure: fallback,
+          resolve: () => ({ runPromiseExit: runtime.runPromiseExit }),
+        });
+
+        const target = createMiddleware({ type: "function" })
+          .middleware([owner])
+          .server(async ({ context, next }) => {
+            const result = await context[executionKey].run(
+              outcome === "success"
+                ? Effect.succeed(42)
+                : Effect.fail("private")
+            );
+
+            return { ...(await next()), result };
+          });
+
+        const output = yield* executeEffect([observer, target]);
+        expect(output.error ?? output.result).toEqual(
+          outcome === "success" ? 42 : fallback
+        );
+        expect(observations).toHaveLength(2);
+        expect(observations[1]).toEqual(observations[0]);
+      })
+  );
+
   it.effect.each(["connected", "disconnected"])(
     "revokes the execution capability when %s native middleware returns",
     (connectionState) =>
@@ -725,7 +903,7 @@ describe("native execution boundary", () => {
         const [stop, resolver] = held;
 
         if (stop === undefined || resolver === undefined) {
-          assert.fail("Configuration race did not start");
+          expect.fail("Configuration race did not start");
         }
 
         if (reason === "disconnect followed by revocation") {
@@ -928,7 +1106,7 @@ describe("native execution boundary", () => {
       const business = yield* Latch.make();
       const cleanupStarted = yield* Latch.make();
       const finishCleanup = yield* Latch.make();
-      const cleaned = yield* Latch.make();
+      const cleaned = yield* Deferred.make<boolean>();
 
       const lateAbort =
         stage === "business with cleanup defect and later Request abort";
@@ -1061,8 +1239,7 @@ describe("native execution boundary", () => {
               Effect.gen(function* cleanup() {
                 yield* cleanupStarted.open;
                 yield* finishCleanup.await;
-                expect(incoming.signal.aborted).toBe(lateAbort);
-                yield* cleaned.open;
+                yield* Deferred.succeed(cleaned, incoming.signal.aborted);
 
                 if (cleanupDefect) {
                   return yield* Effect.fail("private cleanup defect").pipe(
@@ -1113,12 +1290,13 @@ describe("native execution boundary", () => {
           yield* Scope.close(connection, Exit.void);
           expect(request.signal.aborted).toBe(true);
           yield* Effect.yieldNow;
-          expect(cleaned.isOpen()).toBe(false);
+          expect(yield* Deferred.isDone(cleaned)).toBe(false);
         }
 
         expect(yield* Deferred.isDone(release)).toBe(false);
         expect(pending.pollUnsafe()).toBeUndefined();
         yield* finishCleanup.open;
+        expect(yield* Deferred.await(cleaned)).toBe(lateAbort);
       }
 
       if (finalizing) {
@@ -1155,7 +1333,7 @@ describe("native execution boundary", () => {
       }
 
       expect(business.isOpen()).toBe(active || finalizing);
-      expect(cleaned.isOpen()).toBe(active);
+      expect(yield* Deferred.isDone(cleaned)).toBe(active);
       expect(builds).toBe(stage === "configuration" ? 0 : 1);
       expect(rejection.cause).toEqual(fallback);
       expect(waiterInterrupted.isOpen()).toBe(stage === "runtime");
@@ -1503,6 +1681,52 @@ describe("native execution boundary", () => {
       })
   );
 
+  it.effect(
+    "rejects a success when the client disconnects during request-scope cleanup",
+    () =>
+      Effect.gen(function* disconnectDuringRelease() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+        const finalizing = yield* Latch.make();
+        const release = yield* Deferred.make<true>();
+        const reports: FailureReport[] = [];
+
+        const program = Effect.gen(function* result() {
+          yield* Effect.addFinalizer(() =>
+            finalizing.open.pipe(Effect.andThen(Deferred.await(release)))
+          );
+
+          return "success";
+        });
+
+        const pending = yield* forkRequest(
+          (request) =>
+            runProgramEffect(
+              runtime,
+              program,
+              {
+                reportFailure: (report) =>
+                  Effect.sync(() => {
+                    reports.push(report);
+                  }),
+              },
+              request
+            ),
+          release
+        );
+
+        yield* finalizing.await;
+        yield* pending.disconnect;
+        expect(pending.fiber.pollUnsafe()).toBeUndefined();
+        yield* Deferred.succeed(release, true);
+        const output = yield* Fiber.join(pending.fiber);
+        expect(output.result).toBeUndefined();
+        const cause = getServerFnFailureCause(output.error) ?? Cause.empty;
+        expect(Cause.hasInterruptsOnly(cause)).toBe(true);
+        expect(acceptServerFnErrorEvent(output.error)).toBe(false);
+        expect(reports).toEqual([]);
+      })
+  );
+
   it.effect("keeps finalizer defects in the terminal Cause", () =>
     Effect.gen(function* finalizerDefect() {
       const runtime = yield* makeTestRuntime(Layer.empty);
@@ -1707,7 +1931,7 @@ describe("native execution boundary", () => {
         !("exit" in status) ||
         !Exit.isFailure(status.exit)
       ) {
-        assert.fail("Operation span did not end with a failure");
+        expect.fail("Operation span did not end with a failure");
       }
 
       expect(Cause.findErrorOption(status.exit.cause)).toEqual(
@@ -1720,7 +1944,14 @@ describe("native execution boundary", () => {
     "bounds awaited reporting with application virtual time and aborts foreign work",
     () =>
       Effect.gen(function* reportTimeout() {
-        const runtime = yield* makeTestRuntime(TestClock.layer());
+        const witness = yield* sleepWitness(
+          Duration.equals(Duration.seconds(5))
+        );
+
+        const runtime = yield* makeTestRuntime(
+          Layer.succeed(Clock.Clock, witness.clock)
+        );
+
         const entered = yield* Deferred.make<AbortSignal>();
 
         const pending = yield* runProgramEffect(
@@ -1736,10 +1967,11 @@ describe("native execution boundary", () => {
 
         const signal = yield* Deferred.await(entered);
         expect(signal.aborted).toBe(false);
-        yield* Effect.provideContext(
-          TestClock.adjust("5 seconds"),
-          yield* runtime.contextEffect
-        );
+        yield* witness.next;
+        yield* TestClock.adjust("4999 millis");
+        expect(signal.aborted).toBe(false);
+        expect(pending.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 millis");
         const output = yield* Fiber.join(pending);
         expect(output.error).toEqual(fallback);
         expect(signal.aborted).toBe(true);

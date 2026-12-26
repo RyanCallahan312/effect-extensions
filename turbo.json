@@ -11,8 +11,13 @@
     }
   },
   "tasks": {
-    "//#lint": {
-      "dependsOn": ["^build"],
+    "//#lint:workspace": {
+      "dependsOn": [
+        "@rc312/effect-aws-imds#build",
+        "@example/basic#build",
+        "@example/services#build",
+        "@rc312/tss-effect-serverfn#typecheck"
+      ],
       "outputs": [],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -37,6 +42,7 @@
       "outputs": []
     },
     "//#skill:examples": {
+      "cache": false,
       "inputs": [
         ".agents/skills/**",
         "tools/**",
@@ -58,7 +64,8 @@
         "AGENTS.md",
         "README.md"
       ],
-      "outputs": []
+      "outputs": [],
+      "cache": false
     },
     "build": {
       "dependsOn": ["^build"],
@@ -79,11 +86,16 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "outputs": []
+      "outputs": [],
+      "cache": false
     },
     "@rc312/tss-effect-serverfn#typecheck": {
       "dependsOn": ["build"],
       "outputs": ["test/type-fixtures/routeTree.gen.ts"]
+    },
+    "@rc312/tss-effect-serverfn#test:e2e": {
+      "dependsOn": ["@example/basic#build", "@example/services#build"],
+      "cache": false
     }
   }
 }

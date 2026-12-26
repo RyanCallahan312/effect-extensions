@@ -4,15 +4,26 @@ Write TanStack React Start server functions with **Effect Schemas and Effect han
 
 ## Requirements
 
-- **Node.js** `>=22.19.0`
-- **Peer dependencies**: `@tanstack/react-start@^1.169.2`, `@tanstack/router-core@^1.171.37`, `effect@^4.1.7`, and optionally `vite@^8.3.4` (see [`package.json`](package.json))
+| Dependency | Supported range |
+| --- | --- |
+| Node.js | `>=22.19.0` (22.19+ on the 22.x line or 24.11+ with Babel 8) |
+| Effect | `effect@^4.2.2` |
+| TanStack React Start | `@tanstack/react-start@^1.169.0` |
+| TanStack Router Core | `@tanstack/router-core@^1.171.36` |
+| Vite | `vite@^8.0.0` when using the compiler plugin |
+
+The plugin supports Babel 7.29.7 and later 7.x releases as well as Babel 8. Vite is optional for projects that import only the runtime and reporting hooks. Register the plugin in the app that compiles your endpoints.
+
+Use compatible Start and React Router releases. The tested pairs are Start 1.169.0 with React Router 1.170.43 and Start 1.170.3 with React Router 1.172.1. Both pass strict typechecking with React 19. React Router 1.172.1's `CatchBoundary` declarations fail against React 18 types even when imported on their own.
+
+With Start 1.169.0, TypeScript needs React Router's history declarations. Most apps already import `@tanstack/react-router` in their router module. In a standalone server project, include `import "@tanstack/react-router";` in a `.d.ts` file covered by your TypeScript config. This supplies the types without a runtime import.
 
 ## Quick start
 
-In an existing TanStack React Start app on Effect 4, install the package (when developing inside this monorepo, example apps consume it via `workspace:*`; changes on the current branch may not yet be published to npm):
+In an existing TanStack React Start app, install the adapter and Effect. The [package manifest](package.json) lists the peer requirements.
 
 ```sh
-bun add @rc312/tss-effect-serverfn 'effect@^4.1.7'
+bun add @rc312/tss-effect-serverfn 'effect@^4.2.2'
 ```
 
 ### 1. Register the Vite plugin
@@ -166,6 +177,6 @@ When a callback returns an `Effect`, these three helpers return it lazily withou
 
 - [Usage reference](docs/usage.md) — `ManagedRuntime`, middleware, cancellation, public errors, reporting, and compiler rules
 - [Composition guide](docs/composition.md) — `pipe`, `flow`, `Effect.fn`, do notation, and `catchTag` recovery
-- [Runnable examples](examples/README.md) — `basic` and `services` TanStack Start apps
-- [Browser E2E tests](e2e/README.md) — Playwright dev/preview test matrix and debugging
-- [Package development](docs/development.md) — workspace scripts, TypeScript setup, and release process
+- [Runnable examples](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/examples/README.md) — `basic` and `services` TanStack Start apps
+- [Browser E2E tests](https://github.com/RyanCallahan312/effect-extensions/blob/main/packages/tss-effect-serverfn/e2e/README.md) — Playwright dev/preview test matrix and debugging
+- [Package development](docs/development.md) — test coverage, performance benchmarks, TypeScript setup, and releases

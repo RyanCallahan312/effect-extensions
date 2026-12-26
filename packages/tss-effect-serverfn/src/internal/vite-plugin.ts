@@ -1,8 +1,9 @@
 import * as babel from "@babel/core";
-import * as t from "@babel/types";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import type { FileSystem } from "effect/FileSystem";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -15,8 +16,20 @@ const isBuilderMethod = Schema.is(
   Schema.Literals(["middleware", "validator", "handler"])
 );
 
+const isCandidate = Schema.is(Schema.Literals(["validator", "handler"]));
+const isFactoryName = Schema.is(Schema.Literal("createEffectServerFn"));
+const isValidator = Schema.is(Schema.Literal("validator"));
+
 const noTransform = undefined;
 const compilerConcurrency = 4;
+
+class Resolution extends Schema.Class<
+  Resolution,
+  { readonly brand: unique symbol }
+>("Resolution")({
+  importer: Schema.String,
+  source: Schema.String,
+}) {}
 
 class CompilerDiagnostic extends Schema.TaggedError<
   CompilerDiagnostic,
@@ -31,25 +44,58 @@ const foreignFailure = (cause: unknown) => new Cause.UnknownError(cause);
 const unwrapFailure = (failure: CompilerFailure) =>
   Cause.isUnknownError(failure) ? failure.cause : new Error(failure.message);
 
-const staticName = (node: t.Node) => {
-  if (t.isIdentifier(node)) {
+const moduleName = (node: babel.types.Identifier | babel.types.StringLiteral) =>
+  babel.types.isIdentifier(node) ? node.name : node.value;
+
+const staticName = (node: babel.types.Node) => {
+  if (babel.types.isIdentifier(node)) {
     return node.name;
   }
 
-  return t.isStringLiteral(node) ? node.value : undefined;
+  return babel.types.isStringLiteral(node) ? node.value : undefined;
+};
+
+type BabelMap = NonNullable<
+  NonNullable<ReturnType<typeof babel.transformFromAstSync>>["map"]
+>;
+
+const isIgnoreList = Schema.is(Schema.Array(Schema.Int));
+
+// Compat: Babel 7 omits ignoreList, Babel 8 exposes readonly arrays, and Vite 8.0 needs mutable sourcesContent.
+const viteSourceMap = (map: BabelMap) => {
+  const { sourceRoot, ...rest } = map;
+
+  const normalized = {
+    ...rest,
+    names: [...map.names],
+    sources: [...map.sources],
+    sourcesContent: map.sourcesContent
+      ? [...map.sourcesContent]
+      : map.sources.map(() => null),
+    ignoreList:
+      "ignoreList" in map && isIgnoreList(map.ignoreList)
+        ? [...map.ignoreList]
+        : [],
+  };
+
+  return sourceRoot === undefined ? normalized : { ...normalized, sourceRoot };
 };
 
 const parseModule = Effect.fnUntraced(function* parseModule(
   code: string,
   id: string
 ) {
-  const ast = yield* Effect.tryPromise({
+  const ast = yield* Effect.try({
     catch: foreignFailure,
-    try: babel.parseAsync.bind(babel, code, {
+    try: babel.parseSync.bind(babel, code, {
       babelrc: false,
       configFile: false,
       filename: id,
-      parserOpts: { plugins: ["typescript", "jsx"] },
+      parserOpts: {
+        plugins: /\.[cm]?ts$/u.test(id)
+          ? ["typescript"]
+          : ["typescript", "jsx"],
+      },
       sourceType: "module",
     }),
   });
@@ -57,7 +103,7 @@ const parseModule = Effect.fnUntraced(function* parseModule(
   const program = yield* Effect.try({
     catch: foreignFailure,
     try: () => {
-      let path: babel.NodePath<t.Program> | undefined;
+      let path: babel.NodePath<babel.types.Program> | undefined;
 
       if (ast) {
         babel.traverse(ast, {
@@ -115,7 +161,7 @@ const createFactoryResolver = (
 ) => {
   const trace = {
     factory: Effect.fnUntraced(function* factory(
-      path: babel.NodePath<t.Node | null | undefined>,
+      path: babel.NodePath<babel.types.Node | null>,
       id: string,
       seen: ReadonlySet<string> = new Set()
     ): Effect.fn.Return<boolean, CompilerFailure> {
@@ -144,14 +190,18 @@ const createFactoryResolver = (
 
         return yield* trace.imported(
           path.parentPath.node.source.value,
-          t.isIdentifier(imported) ? imported.name : imported.value,
+          moduleName(imported),
           id,
           seen
         );
       }
 
       if (path.isVariableDeclarator()) {
-        return yield* trace.factory(path.get("init"), id, seen);
+        const init = path.get("init");
+
+        return init.isExpression()
+          ? yield* trace.factory(init, id, seen)
+          : false;
       }
 
       if (
@@ -180,7 +230,8 @@ const createFactoryResolver = (
         new Set([...seen, key])
       );
 
-      if (found && !binding.constant) {
+      // Compat: Babel 8 marks named imports as live. Reject assignments in the declaring module.
+      if (found && binding.constantViolations.length > 0) {
         return yield* new CompilerDiagnostic({
           message: `Mutable Effect factory binding ${path.node.name} in ${id}; use const`,
         });
@@ -196,7 +247,7 @@ const createFactoryResolver = (
       seen: ReadonlySet<string>
     ): Effect.fn.Return<boolean, CompilerFailure> {
       if (source === "@rc312/tss-effect-serverfn") {
-        return Schema.is(Schema.Literal("createEffectServerFn"))(name);
+        return isFactoryName(name);
       }
 
       const id = yield* resolve(source, importer);
@@ -232,7 +283,7 @@ const createFactoryResolver = (
             return statement.node.source
               ? yield* trace.imported(
                   statement.node.source.value,
-                  specifier.node.local.name,
+                  moduleName(specifier.node.local),
                   id,
                   next
                 )
@@ -266,7 +317,7 @@ const createFactoryResolver = (
     }),
 
     member: Effect.fnUntraced(function* member(
-      path: babel.NodePath<t.MemberExpression>,
+      path: babel.NodePath<babel.types.MemberExpression>,
       id: string,
       seen: ReadonlySet<string>
     ): Effect.fn.Return<boolean, CompilerFailure> {
@@ -275,7 +326,7 @@ const createFactoryResolver = (
       if (yield* trace.factory(object, id, seen)) {
         if (
           path.node.computed ||
-          !t.isIdentifier(path.node.property) ||
+          !babel.types.isIdentifier(path.node.property) ||
           !isBuilderMethod(path.node.property.name)
         ) {
           return yield* new CompilerDiagnostic({
@@ -292,7 +343,7 @@ const createFactoryResolver = (
 
       if (
         !path.node.computed &&
-        t.isIdentifier(path.node.property) &&
+        babel.types.isIdentifier(path.node.property) &&
         binding !== undefined &&
         binding.path.isImportNamespaceSpecifier() &&
         binding.path.parentPath.isImportDeclaration()
@@ -314,7 +365,10 @@ const createFactoryResolver = (
 
 /** Check helper import identity, rather than its local name, to keep lowering idempotent. */
 const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
-  if (!argument.isCallExpression() || !t.isIdentifier(argument.node.callee)) {
+  if (
+    !argument.isCallExpression() ||
+    !babel.types.isIdentifier(argument.node.callee)
+  ) {
     return false;
   }
 
@@ -323,24 +377,22 @@ const isAlreadyLowered = (argument: babel.NodePath, helper: string) => {
   return (
     binding !== undefined &&
     binding.path.isImportSpecifier() &&
-    t.isIdentifier(binding.path.node.imported, { name: helper }) &&
+    babel.types.isIdentifier(binding.path.node.imported, { name: helper }) &&
     binding.path.parentPath.isImportDeclaration() &&
     binding.path.parentPath.node.source.value === runtimeModule
   );
 };
 
 /** Collect syntactic candidates; binding analysis must approve them before rewriting. */
-const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
-  const candidates: babel.NodePath<t.CallExpression>[] = [];
+const collectBuilderCalls = (program: babel.NodePath<babel.types.Program>) => {
+  const candidates: babel.NodePath<babel.types.CallExpression>[] = [];
   program.traverse({
     CallExpression(path) {
       const { callee } = path.node;
 
       if (
-        t.isMemberExpression(callee) &&
-        Schema.is(Schema.Literals(["validator", "handler"]))(
-          staticName(callee.property) ?? ""
-        )
+        babel.types.isMemberExpression(callee) &&
+        isCandidate(staticName(callee.property) ?? "")
       ) {
         candidates.push(path);
       }
@@ -358,19 +410,19 @@ const collectBuilderCalls = (program: babel.NodePath<t.Program>) => {
  * @returns Whether any nodes changed, or a diagnostic for unsupported methods or arguments.
  */
 const lowerBuilderCalls = (
-  calls: readonly babel.NodePath<t.CallExpression>[],
-  program: babel.NodePath<t.Program>,
+  calls: readonly babel.NodePath<babel.types.CallExpression>[],
+  program: babel.NodePath<babel.types.Program>,
   id: string
 ) => {
-  const helpers = new Map<string, t.Identifier>();
+  const helpers = new Map<string, babel.types.Identifier>();
 
   for (const call of calls) {
     const { callee } = call.node;
 
     if (
-      !t.isMemberExpression(callee) ||
+      !babel.types.isMemberExpression(callee) ||
       callee.computed ||
-      !t.isIdentifier(callee.property)
+      !babel.types.isIdentifier(callee.property)
     ) {
       return Result.fail(
         new CompilerDiagnostic({
@@ -393,7 +445,7 @@ const lowerBuilderCalls = (
       );
     }
 
-    const helper = Schema.is(Schema.Literal("validator"))(callee.property.name)
+    const helper = isValidator(callee.property.name)
       ? "prepareInput"
       : "effectHandler";
 
@@ -408,7 +460,7 @@ const lowerBuilderCalls = (
       helpers.set(helper, local);
     }
 
-    argument.replaceWith(t.callExpression(local, [argument.node]));
+    argument.replaceWith(babel.types.callExpression(local, [argument.node]));
   }
 
   if (helpers.size === 0) {
@@ -417,11 +469,11 @@ const lowerBuilderCalls = (
 
   program.unshiftContainer(
     "body",
-    t.importDeclaration(
+    babel.types.importDeclaration(
       Array.from(helpers, ([name, local]) =>
-        t.importSpecifier(local, t.identifier(name))
+        babel.types.importSpecifier(local, babel.types.identifier(name))
       ),
-      t.stringLiteral(runtimeModule)
+      babel.types.stringLiteral(runtimeModule)
     )
   );
 
@@ -435,10 +487,8 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
   const moduleSlots = Semaphore.makeUnsafe(compilerConcurrency);
 
   const modules = Effect.runSync(
-    Cache.make({
-      // Why: Parsed modules live until Vite invalidates them, not until a timer fires.
-      capacity: Number.POSITIVE_INFINITY,
-      lookup: (id: string) =>
+    Cache.makeWith(
+      (id: string) =>
         // Why: Publish the pending entry before a read can trigger watch invalidation.
         Effect.andThen(Effect.yieldNow, () =>
           readFile(id).pipe(
@@ -449,7 +499,13 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
             (operation) => moduleSlots.withPermit(operation)
           )
         ),
-    })
+      {
+        // Why: Bound retained syntax trees. An interrupted write must not poison the next transform.
+        capacity: 256,
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) ? Duration.infinity : Duration.zero,
+      }
+    )
   );
 
   const lower = Effect.fnUntraced(function* lower(
@@ -465,9 +521,20 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       try: () => collectBuilderCalls(program),
     });
 
+    if (candidates.length === 0) {
+      return noTransform;
+    }
+
+    // Why: Different environments can resolve identical import specifiers to different modules.
+    const resolutions = yield* Cache.make({
+      capacity: 256,
+      lookup: ({ source, importer }: Resolution) => resolve(source, importer),
+    });
+
     const isFactory = createFactoryResolver(
       (moduleId) => Cache.get(modules, moduleId),
-      resolve
+      (source, importer) =>
+        Cache.get(resolutions, new Resolution({ source, importer }))
     );
 
     // Why: Finish binding analysis before mutating paths shared by nested builder calls.
@@ -492,9 +559,11 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       return noTransform;
     }
 
-    const result = yield* Effect.tryPromise({
+    const result = yield* Effect.try({
       catch: foreignFailure,
-      try: babel.transformFromAstAsync.bind(babel, ast, code, {
+      try: babel.transformFromAstSync.bind(babel, ast, code, {
+        // Invariant: Only the current input is mutated. Cached dependencies are read-only.
+        cloneInputAst: false,
         babelrc: false,
         configFile: false,
         filename: cleanId,
@@ -508,7 +577,9 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
       result.code !== null &&
       result.code.length > 0
     ) {
-      return { code: result.code, map: result.map ?? null };
+      const { map } = result;
+
+      return { code: result.code, map: map ? viteSourceMap(map) : null };
     }
 
     return noTransform;

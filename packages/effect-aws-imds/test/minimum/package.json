@@ -1,0 +1,9 @@
+{
+  "name": "@fixture/imds-minimum",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "catalog:typescript",
+    "effect": "catalog:minimum"
+  }
+}

@@ -35,7 +35,7 @@ bun install
 
 `bun run version-packages` (`changeset version`) consumes pending `.changeset/*.md` files, bumps `package.json` versions, and prepends entries to each affected package's `CHANGELOG.md`. Running `bun install` refreshes `bun.lock` for the updated workspace versions.
 
-Before committing the version bump:
+Install Chromium with `bun run --cwd packages/tss-effect-serverfn playwright install chromium` once per Playwright version. Run `bun run test:full` on the versioned tree before committing the bump.
 
 - Review the updated `package.json` and `CHANGELOG.md` diffs.
 - If any package `CHANGELOG.md` contains a pending `Unreleased` section, reconcile and merge those notes into the newly generated version section so no stale or duplicate `Unreleased` entries remain.
@@ -51,4 +51,4 @@ Authenticate with npm (`npm login`), then publish from the repository root:
 bun run release
 ```
 
-`bun run release` checks and builds the workspace. Changesets publishes only packages whose current version is not yet on npm and creates git tags for the released versions. Push the commits and tags to `main` after publishing.
+`bun run release` runs the full suite, including Chromium and isolated consumers of both versioned tarballs, then verifies the workspace build. Changesets publishes only packages whose current version is not yet on npm and creates git tags for the released versions. Push the commits and tags to `main` after publishing.

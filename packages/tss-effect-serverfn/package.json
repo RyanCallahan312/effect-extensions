@@ -33,42 +33,44 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
+    "bench": "node bench/serverfn.ts",
     "build": "tsrs -b tsconfig.json",
     "dev": "tsrs -b tsconfig.json --watch",
-    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.mjs && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
-    "test": "vitest run && node --test test/*.test.mjs",
+    "typecheck": "tsrs --noEmit -p tsconfig.json --tsBuildInfoFile .cache/typecheck.tsbuildinfo && tsrs -p tsconfig.test.json && node test/generate-type-fixture.ts && tsrs -p tsconfig.fixtures.json && tsrs -p e2e/tsconfig.json",
+    "test": "vitest run --coverage",
     "prepack": "bun run build",
-    "test:e2e": "playwright test"
+    "test:e2e": "node e2e/run.ts"
   },
   "dependencies": {
-    "@babel/core": "^7.29.7",
-    "@babel/types": "^7.29.8",
+    "@babel/core": "^7.29.7 || ^8.0.0",
     "@effect/platform-node-shared": "4.2.2",
-    "@standard-schema/spec": "^1.1.0"
+    "@standard-schema/spec": "^1.0.0"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:effect",
     "@effect/vitest": "catalog:testing",
     "@extensions/tooling": "workspace:*",
     "@playwright/test": "catalog:testing",
-    "@tanstack/react-router": "1.170.44",
-    "@tanstack/react-start": "1.169.2",
-    "@tanstack/router-core": "1.171.37",
-    "@tanstack/start-storage-context": "^1.167.39",
-    "@types/babel__core": "^7.20.5",
+    "@tanstack/react-router": "catalog:web",
+    "@tanstack/react-start": "catalog:web",
+    "@tanstack/router-core": "catalog:web",
+    "@tanstack/start-storage-context": "catalog:web",
+    "@types/babel__core": "catalog:typescript",
     "@types/node": "catalog:typescript",
-    "@types/react": "^19.2.0",
+    "@types/react": "catalog:web",
+    "@types/react-dom": "catalog:web",
+    "@vitest/coverage-v8": "catalog:testing",
     "effect": "catalog:effect",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "vite": "^8.3.4",
+    "react": "catalog:web",
+    "react-dom": "catalog:web",
+    "vite": "catalog:web",
     "vitest": "catalog:testing"
   },
   "peerDependencies": {
-    "@tanstack/react-start": "^1.169.2",
-    "@tanstack/router-core": "^1.171.37",
+    "@tanstack/react-start": "^1.169.0",
+    "@tanstack/router-core": "^1.171.36",
     "effect": "^4.2.2",
-    "vite": "^8.3.4"
+    "vite": "^8.0.0"
   },
   "peerDependenciesMeta": {
     "vite": {

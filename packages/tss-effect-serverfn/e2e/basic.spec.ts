@@ -5,10 +5,14 @@ import type { Page, Request, Response } from "@playwright/test";
 import { Cause, Deferred, Effect, Exit, Fiber, Latch, Scope } from "effect";
 
 import { tryNative, nativeFailure } from "../test/native-failure.ts";
+import { observeStartErrors } from "../test/start-diagnostics.ts";
 import {
   browserErrorsFixture,
   click,
+  clickForRequest,
   clickForResponse,
+  expectEnabled,
+  goto,
   closePage,
   expectStatus,
   expectUrl,
@@ -819,70 +823,97 @@ test("an unmounted redirect cannot navigate away after its response arrives", as
 
 test("runs client-only and isomorphic Effects in the browser", async ({
   page,
+  run,
 }) => {
-  await page.goto("/");
-  const check = page.getByRole("button", { name: "Check browser utilities" });
-  await expect(check).toBeEnabled();
+  await run(
+    Effect.gen(function* checkClient() {
+      yield* goto(page, "/");
 
-  const rpcCalls: string[] = [];
+      const check = page.getByRole("button", {
+        name: "Check browser utilities",
+      });
 
-  const record = (request: Request) => {
-    if (request.url().includes("/_serverFn/")) {
-      rpcCalls.push(request.url());
-    }
-  };
+      yield* expectEnabled(check);
 
-  page.on("request", record);
+      const rpcCalls: string[] = [];
 
-  try {
-    await check.click();
-    await expect(page.getByLabel("Browser utilities")).toHaveText("browser /");
-    expect(rpcCalls).toEqual([]);
-  } finally {
-    page.off("request", record);
-  }
+      const record = (request: Request) => {
+        if (request.url().includes("/_serverFn/")) {
+          rpcCalls.push(request.url());
+        }
+      };
+
+      yield* Effect.acquireRelease(
+        Effect.sync(() => page.on("request", record)),
+        () => Effect.sync(() => page.off("request", record))
+      );
+      yield* click(check);
+      yield* expectStatus(page.getByLabel("Browser utilities"), "browser /");
+      expect(rpcCalls).toEqual([]);
+    }).pipe(Effect.scoped)
+  );
 });
 
 test("native Promise cancellation interrupts a live RPC and closes its request scope", async ({
   page,
+  run,
 }) => {
-  await page.goto("/cancellation");
-  const check = page.getByRole("button", { name: "Check server" });
-  const status = page.locator("output");
+  await run(
+    Effect.gen(function* cancelLiveRequest() {
+      yield* goto(page, "/cancellation");
+      const check = page.getByRole("button", { name: "Check server" });
+      const status = page.locator("output");
 
-  const [request] = await Promise.all([
-    page.waitForRequest(
-      (rpc) => rpc.method() === "POST" && rpc.url().includes("/_serverFn/")
-    ),
-    page.getByRole("button", { name: "Start request" }).click(),
-  ]);
+      const request = yield* clickForRequest(
+        page,
+        "request",
+        (rpc) => rpc.method() === "POST" && rpc.url().includes("/_serverFn/"),
+        page.getByRole("button", { name: "Start request" })
+      );
 
-  // Full Playwright request headers can block until the POST settles.
-  // Check that Start sees Chromium's gzip support instead of the preview override.
-  const encoding = expect.stringContaining("gzip");
+      // Why: Full Playwright headers can block until the POST settles. Query Start independently.
+      const encoding = expect.stringContaining("gzip");
 
-  const observe = async () => {
-    await check.click();
+      const observe = async () => {
+        await check.click();
+        const value = await status.textContent();
 
-    const value = await status.textContent();
+        return value !== null && value !== "" && value !== "null"
+          ? await readRenderedJson(status)
+          : null;
+      };
 
-    return value !== null && value !== "" && value !== "null"
-      ? await readRenderedJson(status)
-      : null;
-  };
+      yield* tryNative(async () => {
+        await expect.poll(observe).toEqual({
+          aborted: false,
+          disconnected: false,
+          encoding,
+          finalizers: 0,
+        });
+      });
 
-  await expect
-    .poll(observe)
-    .toEqual({ aborted: false, disconnected: false, encoding, finalizers: 0 });
+      const reported = yield* observeStartErrors;
 
-  const [failed] = await Promise.all([
-    page.waitForEvent("requestfailed", (rpc) => rpc === request),
-    page.getByRole("button", { name: "Cancel request" }).click(),
-  ]);
+      const failed = yield* clickForRequest(
+        page,
+        "requestfailed",
+        (rpc) => rpc === request,
+        page.getByRole("button", { name: "Cancel request" })
+      );
 
-  expect(failed.failure()?.errorText).toContain("ERR_ABORTED");
-  await expect(page.getByText("Cancelled", { exact: true })).toBeVisible();
-  await expect
-    .poll(observe)
-    .toEqual({ aborted: true, disconnected: true, encoding, finalizers: 1 });
+      expect(failed.failure()?.errorText).toContain("ERR_ABORTED");
+      yield* tryNative(async () => {
+        await expect(
+          page.getByText("Cancelled", { exact: true })
+        ).toBeVisible();
+        await expect.poll(observe).toEqual({
+          aborted: true,
+          disconnected: true,
+          encoding,
+          finalizers: 1,
+        });
+      });
+      expect(reported()).toMatchObject([[{ name: "AbortError" }]]);
+    }).pipe(Effect.scoped)
+  );
 });

@@ -1,5 +1,6 @@
 import { describe, it } from "@effect/vitest";
 import { Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect";
+import { TestSchema } from "effect/testing";
 import { expect } from "vitest";
 
 import * as AwsImds from "../src/index.ts";
@@ -33,6 +34,62 @@ const awsDocumentationExample = {
 };
 
 describe("IdentityDocument schema", () => {
+  const documentAsserts = new TestSchema.Asserts(AwsImds.IdentityDocument);
+
+  it.effect.prop(
+    "decodes missing nullable fields and encodes canonical UTC dates without unknown keys",
+    {
+      account: Schema.Int.check(
+        Schema.isBetween({ minimum: 0, maximum: 999_999_999_999 })
+      ),
+      architecture: Schema.Literals(["i386", "x86_64", "arm64"]),
+      products: Schema.NullOr(Schema.Array(Schema.String)),
+      launched: Schema.Int.check(
+        Schema.isBetween({ minimum: 0, maximum: 2_000_000_000_000 })
+      ),
+    },
+    ({ account, architecture, products, launched }) =>
+      Effect.gen(function* wireContract() {
+        const pendingTime = new Date(launched);
+
+        const input = {
+          accountId: String(account).padStart(12, "0"),
+          architecture,
+          availabilityZone: "eu-west-1a",
+          imageId: "ami-00001234",
+          instanceId: "i-0123456789abcdef0",
+          instanceType: "m7g.large",
+          marketplaceProductCodes: products,
+          privateIp: "10.0.0.8",
+          region: "eu-west-1",
+          version: "2017-09-30",
+        };
+
+        const expected = {
+          ...input,
+          billingProducts: null,
+          devpayProductCodes: null,
+          kernelId: null,
+          ramdiskId: null,
+          pendingTime,
+        };
+
+        yield* documentAsserts.decoding().succeedEffect(
+          {
+            ...input,
+            pendingTime: pendingTime.toISOString().replace("Z", "+00:00"),
+            newField: { id: account },
+          },
+          expected
+        );
+        yield* documentAsserts.encoding().succeedEffect(expected, {
+          ...expected,
+          pendingTime: pendingTime.toISOString(),
+        });
+      }),
+    { arbitrary: { seed: 42, runs: 100 } }
+  );
+
   it("decodes the example document from the AWS documentation", () => {
     const decoded = Schema.decodeUnknownSync(AwsImds.IdentityDocument)(
       awsDocumentationExample
@@ -105,6 +162,62 @@ describe("IdentityDocument schema", () => {
 });
 
 describe("InstanceIdentity service", () => {
+  it.effect.each(["success", "invalid document"])(
+    "does not let a late %s overwrite or evict a newer document after clearCache",
+    (late) =>
+      Effect.gen(function* staleDocument() {
+        const entered = yield* Latch.make();
+        const release = yield* Latch.make();
+
+        const imds = fakeImds({
+          put: (_request, attempt) => text(`token-${attempt}`),
+          get: (_request, attempt) =>
+            attempt === 1
+              ? entered.open.pipe(
+                  Effect.andThen(release.await),
+                  Effect.andThen(() =>
+                    text(late === "success" ? JSON.stringify(wire) : "{}")
+                  )
+                )
+              : text(JSON.stringify({ ...wire, instanceId: "i-2222" })),
+        });
+
+        yield* Effect.gen(function* refresh() {
+          const old = yield* AwsImds.identityDocument.pipe(
+            Effect.exit,
+            Effect.forkChild
+          );
+
+          yield* entered.await;
+          yield* AwsImds.clearCache;
+
+          const current = yield* AwsImds.identityDocument.pipe(
+            Effect.ensuring(release.open)
+          );
+
+          const previous = yield* Fiber.join(old);
+
+          if (late === "success") {
+            expect((yield* previous).instanceId).toBe(wire.instanceId);
+          } else {
+            const error = yield* Effect.flip(previous);
+            expect(error).toBeInstanceOf(AwsImds.AwsImdsMetadataError);
+            expect(error).toMatchObject({
+              path: "/latest/dynamic/instance-identity/document",
+            });
+          }
+
+          expect(current.instanceId).toBe("i-2222");
+          expect(yield* AwsImds.identityDocument).toBe(current);
+          expect(
+            imds.requests.map(
+              ({ headers }) => headers["x-aws-ec2-metadata-token"]
+            )
+          ).toEqual([undefined, "token-1", undefined, "token-2"]);
+        }).pipe(Effect.provide(imds.layer()));
+      })
+  );
+
   it.effect(
     "finishes and caches a shared document read after its first caller leaves",
     () => {

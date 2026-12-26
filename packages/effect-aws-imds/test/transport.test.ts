@@ -1,5 +1,6 @@
 import { describe, it } from "@effect/vitest";
-import { Effect, Fiber, Layer, Schedule } from "effect";
+import { sleepWitness } from "@extensions/tooling/sleep-witness";
+import { Duration, Effect, Fiber, Layer, Schedule } from "effect";
 import { HttpClient } from "effect/http";
 import { TestClock } from "effect/testing";
 import { expect } from "vitest";
@@ -18,19 +19,29 @@ import type { Route } from "./fixtures.ts";
 const PATH = "/latest/meta-data/instance-id";
 const TOKEN_HEADER_ATTRIBUTE = "http.request.header.x-aws-ec2-metadata-token";
 
-// Runs `effect` in the background, advances virtual time well past any
-// retry delay, and returns its result or failure.
-const runToCompletion = Effect.fnUntraced(function* advanceUntilDone<A, E, R>(
-  effect: Effect.Effect<A, E, R>
-) {
-  const fiber = yield* Effect.forkChild(effect);
+const runWithBackoff = Effect.fn("Test.runWithBackoff")(
+  function* runWithBackoff<A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+    retries: number
+  ) {
+    const witness = yield* sleepWitness(
+      Duration.isLessThan(Duration.seconds(1))
+    );
 
-  for (let step = 0; step < 20; step += 1) {
-    yield* TestClock.adjust("1 second");
+    const fiber = yield* Effect.forkChild(witness.provide(effect));
+
+    for (let index = 0; index < retries; index += 1) {
+      const delay = yield* witness.next;
+      const millis = Duration.toMillis(delay);
+
+      expect(millis).toBeGreaterThanOrEqual(40 * 2 ** index);
+      expect(millis).toBeLessThanOrEqual(60 * 2 ** index);
+      yield* TestClock.adjust(delay);
+    }
+
+    return yield* Fiber.join(fiber);
   }
-
-  return yield* Fiber.join(fiber);
-});
+);
 
 describe("status classification", () => {
   it.effect("releases an unread 503 response before the next attempt", () => {
@@ -67,7 +78,7 @@ describe("status classification", () => {
       });
 
       return Effect.gen(function* transient() {
-        expect(yield* runToCompletion(AwsImds.get(PATH))).toBe("i-123");
+        expect(yield* runWithBackoff(AwsImds.get(PATH), 1)).toBe("i-123");
         expect(count(imds.requests, "GET")).toBe(2);
       }).pipe(Effect.provide(imds.layer()));
     });
@@ -96,12 +107,14 @@ describe("status classification", () => {
     });
 
     return Effect.gen(function* retryAfter() {
-      const fiber = yield* Effect.forkChild(AwsImds.get(PATH));
+      const witness = yield* sleepWitness(Duration.equals(Duration.seconds(2)));
+      const fiber = yield* Effect.forkChild(witness.provide(AwsImds.get(PATH)));
 
-      yield* TestClock.adjust("1900 millis");
+      yield* witness.next;
+      yield* TestClock.adjust("1999 millis");
       expect(count(imds.requests, "GET")).toBe(1);
 
-      yield* TestClock.adjust("200 millis");
+      yield* TestClock.adjust("1 millis");
       expect(yield* Fiber.join(fiber)).toBe("i-123");
       expect(count(imds.requests, "GET")).toBe(2);
     }).pipe(Effect.provide(imds.layer()));
@@ -116,7 +129,7 @@ describe("transport failures", () => {
     });
 
     return Effect.gen(function* dropped() {
-      expect(yield* runToCompletion(AwsImds.get(PATH))).toBe("i-123");
+      expect(yield* runWithBackoff(AwsImds.get(PATH), 1)).toBe("i-123");
       expect(count(imds.requests, "GET")).toBe(2);
     }).pipe(Effect.provide(imds.layer()));
   });
@@ -125,7 +138,7 @@ describe("transport failures", () => {
     const imds = fakeImds({ get: () => dropConnection });
 
     return Effect.gen(function* persistentDrop() {
-      const error = yield* Effect.flip(runToCompletion(AwsImds.get(PATH)));
+      const error = yield* Effect.flip(runWithBackoff(AwsImds.get(PATH), 2));
 
       expect(error).toBeInstanceOf(AwsImds.AwsImdsMetadataError);
       expect(count(imds.requests, "GET")).toBe(3);
@@ -135,30 +148,54 @@ describe("transport failures", () => {
   });
 });
 
+const interrupted = Effect.sync(
+  () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error("connection reset during body"));
+        },
+      })
+    )
+);
+
+const recoverBody: Route = (_request, attempt) =>
+  attempt === 1 ? interrupted : text("complete");
+
 describe("response bodies", () => {
   for (const method of ["PUT", "GET"] as const) {
+    it.effect(
+      `omits the successful HTTP status after exhausting ${method} body retries`,
+      () => {
+        const imds = fakeImds({
+          get: () => interrupted,
+          put: () => (method === "PUT" ? interrupted : text("token-1")),
+        });
+
+        return Effect.gen(function* failedDownload() {
+          const error = yield* Effect.flip(AwsImds.get(PATH));
+          expect(error).toBeInstanceOf(
+            method === "PUT"
+              ? AwsImds.AwsImdsTokenError
+              : AwsImds.AwsImdsMetadataError
+          );
+          expect(error).not.toHaveProperty("status");
+          expect(count(imds.requests, method)).toBe(2);
+          expect(JSON.stringify(error)).not.toContain("token-1");
+        }).pipe(
+          Effect.provide(imds.layer({ retrySchedule: Schedule.recurs(1) }))
+        );
+      }
+    );
+
     it.effect(`retries an interrupted ${method} response body`, () => {
-      const interrupted: Effect.Effect<Response> = Effect.sync(
-        () =>
-          new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.error(new Error("connection reset during body"));
-              },
-            })
-          )
-      );
-
-      const route: Route = (_request, attempt) =>
-        attempt === 1 ? interrupted : text("complete");
-
       const imds = fakeImds({
-        get: method === "GET" ? route : () => text("complete"),
-        put: method === "PUT" ? route : () => text("token-1"),
+        get: method === "GET" ? recoverBody : () => text("complete"),
+        put: method === "PUT" ? recoverBody : () => text("token-1"),
       });
 
       return Effect.gen(function* interruptedBody() {
-        expect(yield* runToCompletion(AwsImds.get(PATH))).toBe("complete");
+        expect(yield* runWithBackoff(AwsImds.get(PATH), 1)).toBe("complete");
         expect(count(imds.requests, method)).toBe(2);
         expect(count(imds.requests, method === "PUT" ? "GET" : "PUT")).toBe(1);
       }).pipe(Effect.provide(imds.layer()));
@@ -182,7 +219,7 @@ describe("retry policy", () => {
     const imds = fakeImds({ get: () => text("busy", 503) });
 
     return Effect.gen(function* defaults() {
-      const error = yield* Effect.flip(runToCompletion(AwsImds.get(PATH)));
+      const error = yield* Effect.flip(runWithBackoff(AwsImds.get(PATH), 2));
 
       expect(error).toMatchObject({ status: 503 });
       expect(count(imds.requests, "GET")).toBe(3);
@@ -196,7 +233,11 @@ describe("retry policy", () => {
         const imds = fakeImds({ get: () => text("busy", 503) });
 
         return Effect.gen(function* bounded() {
-          yield* Effect.flip(runToCompletion(AwsImds.get(PATH)));
+          const failure = yield* Effect.flip(
+            runWithBackoff(AwsImds.get(PATH), retries)
+          );
+
+          expect(failure).toMatchObject({ path: PATH, status: 503 });
 
           expect(count(imds.requests, "GET")).toBe(retries + 1);
         }).pipe(
@@ -208,29 +249,6 @@ describe("retry policy", () => {
     );
   }
 
-  it.effect("backs off exponentially from 50 ms with ±20% jitter", () => {
-    const imds = fakeImds({ get: () => text("busy", 503) });
-
-    return Effect.gen(function* backoff() {
-      const fiber = yield* Effect.forkChild(Effect.flip(AwsImds.get(PATH)));
-
-      // First retry after 40–60 ms, second 80–120 ms after that.
-      yield* TestClock.adjust("39 millis");
-      expect(count(imds.requests, "GET")).toBe(1);
-
-      yield* TestClock.adjust("22 millis");
-      expect(count(imds.requests, "GET")).toBe(2);
-
-      yield* TestClock.adjust("58 millis");
-      expect(count(imds.requests, "GET")).toBe(2);
-
-      yield* TestClock.adjust("62 millis");
-      expect(count(imds.requests, "GET")).toBe(3);
-
-      yield* Fiber.join(fiber);
-    }).pipe(Effect.provide(imds.layer()));
-  });
-
   it.effect("accepts any bounded Schedule as the retry policy", () => {
     const imds = fakeImds({
       get: (_request, attempt) =>
@@ -238,18 +256,23 @@ describe("retry policy", () => {
     });
 
     return Effect.gen(function* customSchedule() {
-      const fiber = yield* Effect.forkChild(AwsImds.get(PATH));
+      const witness = yield* sleepWitness(Duration.equals(Duration.seconds(1)));
+      const fiber = yield* Effect.forkChild(witness.provide(AwsImds.get(PATH)));
 
+      yield* witness.next;
       yield* TestClock.adjust("999 millis");
       expect(count(imds.requests, "GET")).toBe(1);
 
-      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("1 millis");
+      yield* witness.next;
+      expect(count(imds.requests, "GET")).toBe(2);
       yield* TestClock.adjust("1 second");
       expect(yield* Fiber.join(fiber)).toBe("i-123");
       expect(count(imds.requests, "GET")).toBe(3);
     }).pipe(
       Effect.provide(
         imds.layer({
+          attemptTimeout: "2 seconds",
           retrySchedule: Schedule.spaced("1 second").pipe(
             Schedule.upTo({ times: 5 })
           ),

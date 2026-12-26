@@ -295,6 +295,7 @@ test("keeps service implementation out of delivered browser JavaScript", async (
         const source = yield* tryNative(async () => await script.text());
         expect(source).not.toContain("services-private-diagnostic");
         expect(source).not.toContain("example/Notes");
+        expect(source).not.toContain("processingCause");
       }
     }).pipe(Effect.scoped)
   );

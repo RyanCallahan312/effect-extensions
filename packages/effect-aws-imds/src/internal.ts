@@ -7,7 +7,7 @@ const failureDetails = (cause: Error) => {
     ? cause.response?.status
     : undefined;
 
-  return status === undefined
+  return status === undefined || (status >= 200 && status < 300)
     ? { message: cause.message }
     : { message: cause.message, status };
 };

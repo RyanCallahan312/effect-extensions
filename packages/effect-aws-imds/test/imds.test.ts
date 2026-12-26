@@ -1,12 +1,15 @@
 import { describe, it } from "@effect/vitest";
+import { sleepWitness } from "@extensions/tooling/sleep-witness";
 import {
   Config,
   ConfigProvider,
+  Duration,
   Effect,
   Fiber,
   Layer,
   Option,
   Redacted,
+  Schedule,
   Schema,
 } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
@@ -286,16 +289,22 @@ describe("AwsImds", () => {
     });
 
     return Effect.gen(function* retryTimedOutAttempt() {
+      yield* AwsImds.AwsImdsToken.use((token) => token.get);
+      const witness = yield* sleepWitness(Duration.equals(Duration.seconds(1)));
+
       const fiber = yield* AwsImds.get("/latest/meta-data/instance-id").pipe(
+        witness.provide,
         Effect.forkChild
       );
 
-      yield* TestClock.adjust("1 second");
-      yield* TestClock.adjust("1 second");
+      yield* witness.next;
+      yield* TestClock.adjust("999 millis");
+      expect(methods(imds.requests)).toEqual(["PUT", "GET"]);
+      yield* TestClock.adjust("1 millis");
 
       expect(yield* Fiber.join(fiber)).toBe("i-1234567890abcdef0");
       expect(methods(imds.requests)).toEqual(["PUT", "GET", "GET"]);
-    }).pipe(Effect.provide(imds.layer()));
+    }).pipe(Effect.provide(imds.layer({ retrySchedule: Schedule.recurs(1) })));
   });
 
   it.effect(
@@ -307,20 +316,23 @@ describe("AwsImds", () => {
       });
 
       return Effect.gen(function* failWhenUnreachable() {
+        const witness = yield* sleepWitness(
+          Duration.equals(Duration.seconds(1))
+        );
+
         const fiber = yield* Effect.flip(
           AwsImds.get("/latest/meta-data/ami-id")
-        ).pipe(Effect.forkChild);
+        ).pipe(witness.provide, Effect.forkChild);
 
-        for (let step = 0; step < 5; step += 1) {
-          yield* TestClock.adjust("1 second");
-        }
+        yield* witness.advance;
+        yield* witness.advance;
 
         expect(yield* Fiber.join(fiber)).toBeInstanceOf(
           AwsImds.AwsImdsTokenError
         );
         expect(methods(imds.requests)).toEqual(["PUT", "PUT"]);
       }).pipe(
-        Effect.provide(imds.layer({ retrySchedule: AwsImds.retryPolicy(1) }))
+        Effect.provide(imds.layer({ retrySchedule: Schedule.recurs(1) }))
       );
     }
   );
@@ -335,12 +347,17 @@ describe("AwsImds", () => {
       });
 
       return Effect.gen(function* slowTokenAndRead() {
+        const witness = yield* sleepWitness(
+          Duration.equals(Duration.millis(700))
+        );
+
         const fiber = yield* AwsImds.get("/latest/meta-data/ami-id").pipe(
+          witness.provide,
           Effect.forkChild
         );
 
-        yield* TestClock.adjust("700 millis");
-        yield* TestClock.adjust("700 millis");
+        yield* witness.advance;
+        yield* witness.advance;
 
         expect(yield* Fiber.join(fiber)).toBe("ok");
         expect(methods(imds.requests)).toEqual(["PUT", "GET"]);

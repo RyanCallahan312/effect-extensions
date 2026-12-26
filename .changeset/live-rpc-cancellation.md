@@ -2,4 +2,4 @@
 "@rc312/tss-effect-serverfn": patch
 ---
 
-Fix cancellation of pending Start server functions in Vite preview by bypassing response compression for RPCs. The native Promise API is unchanged.
+Verify that cancellation in development and preview closes the request scope exactly once. Concurrent RPCs preserve each caller’s original `Accept-Encoding` header and ordinary preview requests retain their compression behavior.
