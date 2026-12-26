@@ -41,7 +41,7 @@ The full suite runs builds, lint, type checks, skill tests and examples, package
 
 Each package builds an npm tarball, checks its public exports, declarations, maps and documentation, and runs isolated Node and strict TypeScript consumers with minimum and current dependencies. A third Start consumer imports the runtime without Vite. The `minimum` catalog pins older releases intentionally. Keep those fixtures aligned with the ranges in the published manifests when updating dependencies.
 
-Open `packages/<name>/.cache/coverage/index.html` for source coverage. The IMDS suite requires 100% of lines, statements, functions and branches. The Start suite requires 98% of lines, statements and functions and 92% of branches. Coverage complements the [browser checks](packages/tss-effect-serverfn/e2e/README.md) for real requests, cancellation and client bundle contents.
+Open `packages/<name>/.cache/coverage/index.html` for source coverage. The IMDS suite requires 100% of lines, statements, functions and branches. The Start suite requires 99% of lines, statements and functions and 94% of branches. Coverage complements the [browser checks](packages/tss-effect-serverfn/e2e/README.md) for real requests, cancellation and client bundle contents.
 
 For focused checks, run `bun run lint`, `bun run typecheck`, `bun run check:effect-skill`, or `bun run boundaries`. After a build, run one file with `bun run --cwd packages/effect-aws-imds vitest run test/token.test.ts` or `bun run --cwd packages/tss-effect-serverfn vitest run test/lowering.test.ts`.
 
@@ -64,6 +64,6 @@ Packages are versioned and published manually with Changesets (nothing publishes
 1. `bun run changeset` — record a changeset and commit it with your change.
 2. `bun run version-packages` — consume changesets, bump versions, and update changelogs, then run `bun install` to refresh `bun.lock`.
 3. Run `bun run test:full` on the versioned tree. Review the generated changelogs and the packed contents before publishing.
-4. `bun run release` — check and build the workspace, then publish through Changesets.
+4. `bun run release` — rerun the full suite and build before Changesets publishes the new versions.
 
 See [`.changeset/README.md`](.changeset/README.md) for the full authoring, check, versioning, and publishing workflow.

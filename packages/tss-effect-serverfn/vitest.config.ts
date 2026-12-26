@@ -19,7 +19,7 @@ export default defineConfig({
       reportsDirectory: ".cache/coverage",
       include: ["src/**/*.ts"],
       reporter: ["text-summary", "json-summary", "html"],
-      thresholds: { statements: 98, branches: 92, functions: 98, lines: 98 },
+      thresholds: { statements: 99, branches: 94, functions: 99, lines: 99 },
     },
     include: ["test/**/*.test.ts"],
     testTimeout: 15_000,
