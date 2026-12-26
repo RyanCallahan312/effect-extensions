@@ -55,6 +55,7 @@
     "@tanstack/react-start": "catalog:web",
     "@tanstack/router-core": "catalog:web",
     "@tanstack/start-storage-context": "catalog:web",
+    "@types/babel__core": "catalog:typescript",
     "@types/node": "catalog:typescript",
     "@types/react": "catalog:web",
     "@types/react-dom": "catalog:web",

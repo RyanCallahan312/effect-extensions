@@ -44,12 +44,41 @@ const foreignFailure = (cause: unknown) => new Cause.UnknownError(cause);
 const unwrapFailure = (failure: CompilerFailure) =>
   Cause.isUnknownError(failure) ? failure.cause : new Error(failure.message);
 
+const moduleName = (node: babel.types.Identifier | babel.types.StringLiteral) =>
+  babel.types.isIdentifier(node) ? node.name : node.value;
+
 const staticName = (node: babel.types.Node) => {
   if (babel.types.isIdentifier(node)) {
     return node.name;
   }
 
   return babel.types.isStringLiteral(node) ? node.value : undefined;
+};
+
+type BabelMap = NonNullable<
+  NonNullable<ReturnType<typeof babel.transformFromAstSync>>["map"]
+>;
+
+const isIgnoreList = Schema.is(Schema.Array(Schema.Int));
+
+// Compat: Babel 7 omits ignoreList, Babel 8 exposes readonly arrays, and Vite 8.0 needs mutable sourcesContent.
+const viteSourceMap = (map: BabelMap) => {
+  const { sourceRoot, ...rest } = map;
+
+  const normalized = {
+    ...rest,
+    names: [...map.names],
+    sources: [...map.sources],
+    sourcesContent: map.sourcesContent
+      ? [...map.sourcesContent]
+      : map.sources.map(() => null),
+    ignoreList:
+      "ignoreList" in map && isIgnoreList(map.ignoreList)
+        ? [...map.ignoreList]
+        : [],
+  };
+
+  return sourceRoot === undefined ? normalized : { ...normalized, sourceRoot };
 };
 
 const parseModule = Effect.fnUntraced(function* parseModule(
@@ -161,14 +190,18 @@ const createFactoryResolver = (
 
         return yield* trace.imported(
           path.parentPath.node.source.value,
-          babel.types.isIdentifier(imported) ? imported.name : imported.value,
+          moduleName(imported),
           id,
           seen
         );
       }
 
       if (path.isVariableDeclarator()) {
-        return yield* trace.factory(path.get("init"), id, seen);
+        const init = path.get("init");
+
+        return init.isExpression()
+          ? yield* trace.factory(init, id, seen)
+          : false;
       }
 
       if (
@@ -250,9 +283,7 @@ const createFactoryResolver = (
             return statement.node.source
               ? yield* trace.imported(
                   statement.node.source.value,
-                  babel.types.isIdentifier(specifier.node.local)
-                    ? specifier.node.local.name
-                    : specifier.node.local.value,
+                  moduleName(specifier.node.local),
                   id,
                   next
                 )
@@ -548,21 +579,7 @@ export const compilerPlugin = (readFile: FileSystem["readFile"]) => {
     ) {
       const { map } = result;
 
-      // Compat: Vite accepts mutable map arrays. Babel 8 exposes readonly arrays.
-      return {
-        code: result.code,
-        map: map
-          ? {
-              ...map,
-              names: [...map.names],
-              sources: [...map.sources],
-              sourcesContent: map.sourcesContent
-                ? [...map.sourcesContent]
-                : map.sources.map(() => null),
-              ignoreList: map.ignoreList ? [...map.ignoreList] : [],
-            }
-          : null,
-      };
+      return { code: result.code, map: map ? viteSourceMap(map) : null };
     }
 
     return noTransform;

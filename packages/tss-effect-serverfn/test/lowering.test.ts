@@ -134,13 +134,19 @@ describe("binding-aware lowering", () => {
       })
   );
 
-  it.effect(
-    "respects shadowed bindings and leaves ordinary handlers alone",
-    () =>
-      Effect.gen(function* shadowedBindings() {
-        const code = `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`;
-        expect(yield* lower(code)).toBeUndefined();
-      })
+  it.effect.each([
+    {
+      kind: "a shadowed factory name",
+      code: `${imports}\nexport const unrelated = (base) => base().handler(() => 1);`,
+    },
+    {
+      kind: "a client assigned after its declaration",
+      code: "let client: Client; export const connect = (next: Client) => { client = next }; export const listen = () => client.handler(onMessage);",
+    },
+  ])("leaves ordinary handlers alone for $kind", ({ code }) =>
+    Effect.gen(function* unrelatedHandlers() {
+      expect(yield* lower(code)).toBeUndefined();
+    })
   );
 
   it.live(
@@ -424,6 +430,26 @@ describe("binding-aware lowering", () => {
         loc: { column: 16, line: 1 },
       });
     })
+  );
+
+  it.effect(
+    "returns a virtual filesystem error when there is no underlying Node exception",
+    () =>
+      Effect.gen(function* virtualFileError() {
+        const fs = FileSystem.makeNoop({});
+        const missing = yield* Effect.flip(fs.readFile("/src/absent.ts"));
+        const plugin = compilerPlugin(() => Effect.fail(missing));
+
+        const failure = yield* Effect.flip(
+          lower(
+            'import { factory } from "./absent.js"; factory().handler(() => program);',
+            plugin,
+            resolveFixture
+          )
+        );
+
+        expect(failure).toBe(missing);
+      })
   );
 
   it.live("returns Node's ENOENT when a resolved module is missing", () =>
