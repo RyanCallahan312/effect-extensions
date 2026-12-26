@@ -33,6 +33,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 
 import { execute } from "../src/boundary.server.ts";
+import { effectHandler } from "../src/compiler-runtime.ts";
 import { createEffectMiddleware } from "../src/effect-middleware.ts";
 import type { FailureReport } from "../src/effect-middleware.ts";
 import { executionKey } from "../src/execution.ts";
@@ -619,6 +620,43 @@ describe("native execution boundary", () => {
         "second",
       ]);
     })
+  );
+
+  it.effect(
+    "fails closed when intervening middleware drops the execution capability",
+    () =>
+      Effect.gen(function* droppedContext() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+        let resolved = false;
+
+        const owner = createEffectMiddleware({
+          fallbackFailure: fallback,
+          resolve: () => {
+            resolved = true;
+
+            return { runPromiseExit: runtime.runPromiseExit };
+          },
+        });
+
+        const handle = effectHandler(() => Effect.succeed("private"));
+
+        const target = createMiddleware({ type: "function" })
+          .middleware([owner])
+          .server(async ({ context, next, data }) => {
+            const forwarded = { ...context };
+            Reflect.deleteProperty(forwarded, executionKey);
+            const result = await handle({ context: forwarded, data });
+
+            return { ...(await next()), result };
+          });
+
+        const output = yield* executeEffect([target]);
+        expect(output.error).toEqual(fallback);
+        expect(
+          Cause.pretty(getServerFnFailureCause(output.error) ?? Cause.empty)
+        ).toContain("Effect server functions require createEffectMiddleware");
+        expect(resolved).toBe(false);
+      })
   );
 
   it.effect.each(["success", "failure"])(
@@ -1602,6 +1640,52 @@ describe("native execution boundary", () => {
           expect(output.error).toEqual(fallback);
           expect(reports.map((report) => report.cause)).toEqual([cause]);
         }
+      })
+  );
+
+  it.effect(
+    "rejects a success when the client disconnects during request-scope cleanup",
+    () =>
+      Effect.gen(function* disconnectDuringRelease() {
+        const runtime = yield* makeTestRuntime(Layer.empty);
+        const finalizing = yield* Latch.make();
+        const release = yield* Deferred.make<true>();
+        const reports: FailureReport[] = [];
+
+        const program = Effect.gen(function* result() {
+          yield* Effect.addFinalizer(() =>
+            finalizing.open.pipe(Effect.andThen(Deferred.await(release)))
+          );
+
+          return "success";
+        });
+
+        const pending = yield* forkRequest(
+          (request) =>
+            runProgramEffect(
+              runtime,
+              program,
+              {
+                reportFailure: (report) =>
+                  Effect.sync(() => {
+                    reports.push(report);
+                  }),
+              },
+              request
+            ),
+          release
+        );
+
+        yield* finalizing.await;
+        yield* pending.disconnect;
+        expect(pending.fiber.pollUnsafe()).toBeUndefined();
+        yield* Deferred.succeed(release, true);
+        const output = yield* Fiber.join(pending.fiber);
+        expect(output.result).toBeUndefined();
+        const cause = getServerFnFailureCause(output.error) ?? Cause.empty;
+        expect(Cause.hasInterruptsOnly(cause)).toBe(true);
+        expect(acceptServerFnErrorEvent(output.error)).toBe(false);
+        expect(reports).toEqual([]);
       })
   );
 

@@ -85,7 +85,7 @@ export const buildStartFixture = Effect.fnUntraced(function* buildStartFixture(
   );
 });
 
-export const closeViteServer = (server: ViteDevServer) =>
+export const closeViteServer = (server: Pick<ViteDevServer, "close">) =>
   tryNative(async () => {
     await server.close();
   }).pipe(Effect.mapError(nativeFailure), Effect.orDie);

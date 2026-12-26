@@ -6,6 +6,7 @@ import { expect } from "vitest";
 import { bootstrapFailure, cacheBoundary } from "../src/bootstrap.server.ts";
 import {
   acceptServerFnErrorEvent,
+  failureRegistry,
   getServerFnFailureCause,
   getServerFnFailureDisposition,
   ownFailure,
@@ -43,6 +44,28 @@ describe("failure provenance", () => {
         expect(imports).toBe(2);
       })
   );
+
+  it("keeps in-flight diagnostic identities across HMR and isolates unrelated server instances", () => {
+    const data = { effectServerFnProvenance: { failures: "obsolete" } };
+    const first = failureRegistry(data);
+    const failure = { code: "MISSING" };
+    const cause = Cause.fail("private");
+    first.failures.set(failure, {
+      cause,
+      accepted: true,
+      disposition: "boundary",
+    });
+
+    const reloaded = failureRegistry(data);
+    expect(reloaded.failures.get(failure)).toEqual({
+      cause,
+      accepted: true,
+      disposition: "boundary",
+    });
+    expect(reloaded.failures.has({ ...failure })).toBe(false);
+    expect(failureRegistry({}).failures.has(failure)).toBe(false);
+    expect(failureRegistry(undefined).failures.has(failure)).toBe(false);
+  });
 
   it("sanitizes bootstrap faults even outside request scope", () => {
     const fallback = { code: "INTERNAL" };

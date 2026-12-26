@@ -16,6 +16,10 @@ interface FailureState {
   readonly accepted: boolean;
 }
 
+const HotData = Schema.Struct({
+  effectServerFnProvenance: Schema.mutableKey(Schema.optional(Schema.Unknown)),
+});
+
 const makeRegistry = () => ({
   failures: new WeakMap<object, FailureState>(),
 });
@@ -25,34 +29,34 @@ const makeRegistry = () => ({
  * Weak keys avoid retaining completed failures; Vite's HMR data keeps in-flight
  * rejections recognizable when this module is replaced.
  */
-const registry: ReturnType<typeof makeRegistry> = (() => {
-  if (import.meta.hot !== undefined) {
-    const data: unknown = import.meta.hot.data;
-
-    if (!Predicate.isObject(data)) {
-      return makeRegistry();
-    }
-
-    const key = "effectServerFnProvenance";
-    const stored = data[key];
-
-    if (
-      Predicate.hasProperty(stored, "failures") &&
-      Schema.is(Schema.instanceOf(WeakMap<object, FailureState>))(
-        stored.failures
-      )
-    ) {
-      return { failures: stored.failures };
-    }
-
-    const initial = makeRegistry();
-    data[key] = initial;
-
-    return initial;
+export const failureRegistry = (
+  data: typeof HotData.Type | undefined
+): ReturnType<typeof makeRegistry> => {
+  if (data === undefined) {
+    return makeRegistry();
   }
 
-  return makeRegistry();
-})();
+  const key = "effectServerFnProvenance";
+  const stored = data[key];
+
+  if (
+    Predicate.hasProperty(stored, "failures") &&
+    Schema.is(Schema.instanceOf(WeakMap<object, FailureState>))(stored.failures)
+  ) {
+    return { failures: stored.failures };
+  }
+
+  const initial = makeRegistry();
+  data[key] = initial;
+
+  return initial;
+};
+
+const hotData: unknown = import.meta.hot?.data;
+
+const registry = failureRegistry(
+  Schema.is(HotData)(hotData) ? hotData : undefined
+);
 
 const getFailureState = (error: Cause.UnknownError["cause"]) =>
   Predicate.isObject(error) ? registry.failures.get(error) : undefined;
