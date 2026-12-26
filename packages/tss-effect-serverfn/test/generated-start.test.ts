@@ -519,6 +519,10 @@ describe("generated Start HTTP handler", () => {
 
         expect(client).not.toContain("never-send-this");
         expect(client).not.toContain("http-fixture/Notes");
+        expect(
+          client.includes("processingCause"),
+          "server failure report schema"
+        ).toBe(false);
         // Start logs the request abort reason; nothing else should reach stderr.
         expect(reported()).toEqual([[request.signal.reason]]);
         expect(stderrWrites()).toBe(0);
