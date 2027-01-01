@@ -7,7 +7,7 @@ Write TanStack React Start server functions with **Effect Schemas and Effect han
 | Dependency | Supported range |
 | --- | --- |
 | Node.js | `>=22.19.0` (22.19+ on the 22.x line or 24.11+ with Babel 8) |
-| Effect | `effect@^4.2.2` |
+| Effect | `effect@^4.2.3` |
 | TanStack React Start | `@tanstack/react-start@^1.169.0` |
 | TanStack Router Core | `@tanstack/router-core@^1.171.36` |
 | Vite | `vite@^8.0.0` when using the compiler plugin |
@@ -23,7 +23,7 @@ With Start 1.169.0, TypeScript needs React Router's history declarations. Most a
 In an existing TanStack React Start app, install the adapter and Effect. The [package manifest](package.json) lists the peer requirements.
 
 ```sh
-bun add @rc312/tss-effect-serverfn 'effect@^4.2.2'
+bun add @rc312/tss-effect-serverfn 'effect@^4.2.3'
 ```
 
 ### 1. Register the Vite plugin

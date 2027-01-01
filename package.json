@@ -55,10 +55,10 @@
   "packageManager": "bun@1.5.0",
   "catalogs": {
     "effect": {
-      "@effect/platform-bun": "4.2.2",
-      "effect": "4.2.2",
-      "@effect/platform-node": "4.2.2",
-      "@effect/platform-node-shared": "4.2.2"
+      "@effect/platform-bun": "4.2.3",
+      "effect": "4.2.3",
+      "@effect/platform-node": "4.2.3",
+      "@effect/platform-node-shared": "4.2.3"
     },
     "typescript": {
       "@effect/tsgo": "0.80.0",
@@ -80,7 +80,7 @@
       "turbo": "2.11.17"
     },
     "testing": {
-      "@effect/vitest": "4.2.2",
+      "@effect/vitest": "4.2.3",
       "vitest": "5.1.2",
       "@playwright/test": "1.66.1",
       "@vitest/coverage-v8": "5.1.2"
