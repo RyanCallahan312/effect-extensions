@@ -1,5 +1,11 @@
 # @rc312/tss-effect-serverfn
 
+## 0.3.5
+
+### Patch Changes
+
+- 004ffa4: Update the Node platform integration shipped with the Vite plugin to 4.2.3 and align the minimum supported Effect version with it.
+
 ## 0.3.4
 
 ### Patch Changes
